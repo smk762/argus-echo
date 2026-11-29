@@ -61,6 +61,7 @@ import httpx
 import numpy as np
 import structlog
 from argus_cortex import settings as suite_settings
+from argus_cortex.fs import PathRefused, safe_join, safe_name
 from argus_cortex.limits import TooLarge, read_upload
 from argus_cortex.service import DependencyCheck, install_health
 from fastapi import FastAPI, File, Form, UploadFile
@@ -436,9 +437,13 @@ def _prune_media() -> None:
 
 @app.get("/media/{name}")
 async def media(name: str):
-    if not _MEDIA_NAME_RE.fullmatch(name) or not (DATA_DIR / name).is_file():
+    try:
+        path = safe_join(DATA_DIR, safe_name(name, pattern=_MEDIA_NAME_RE), label="media name")
+    except PathRefused:
         return JSONResponse(status_code=404, content={"error": "not found"})
-    return FileResponse(DATA_DIR / name, media_type="audio/wav")
+    if not path.is_file():
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    return FileResponse(path, media_type="audio/wav")
 
 
 # ── Voices ────────────────────────────────────────────────────────────────────
