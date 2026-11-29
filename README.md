@@ -3,7 +3,7 @@
 [![dragonhound.dev](https://img.shields.io/badge/dragonhound.dev-argus--echo-1d5f74)](https://dragonhound.dev/packages/echo/)
 [![Docs](https://img.shields.io/badge/docs-docs.dragonhound.dev-2a4a7a)](https://docs.dragonhound.dev/packages/echo/)
 
-The Argus suite's speech servers: three text-to-speech engines behind one HTTP contract, so a client switches
+The Argus suite's speech servers: four text-to-speech engines behind one HTTP contract, so a client switches
 engine by changing a URL, and a speech-to-text engine:
 
 | Engine | Model | VRAM | Strengths |
@@ -11,6 +11,7 @@ engine by changing a URL, and a speech-to-text engine:
 | **xtts** | [Coqui XTTS-v2](https://huggingface.co/coqui/XTTS-v2) | ~2 GB | **The suite's cloning engine**: multi-clip cloning, 58 built-in speakers, 17 languages, low-latency streaming. Weights non-commercial (CPML) |
 | **miso** | [Miso TTS 8B](https://huggingface.co/MisoLabs/MisoTTS) | ~17 GB | Most natural and expressive, English only; one-shot cloning, but no built-in voices |
 | **qwen** | [Qwen3-TTS](https://huggingface.co/Qwen) 0.6B / 1.7B | small | Built-in speakers, steered by an instruction or a voice description (1.7B) |
+| **grok** | [Grok Voice](https://docs.x.ai/developers/model-capabilities/audio/text-to-speech) (xAI API) | none (hosted) | 28 multilingual voices, speech tags; runs on xAI's servers, billed per character to your `XAI_API_KEY` |
 | **whisper** | [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) (faster-whisper) | ~3 GB | Speech to text: 99 languages, word timestamps, live streaming with VAD |
 
 **Clone voices on XTTS.** It's the suite's one cloning engine (argus-echo#51): it has the most built-in speakers,
@@ -22,7 +23,7 @@ too; Qwen3-TTS (Apache-2.0) is the fallback if that ever matters.
 Plus **Wyoming bridges** that put any engine, text to speech or speech to text, in front of Home Assistant or
 anything else that speaks [Wyoming](https://github.com/OHF-Voice/wyoming).
 
-Every engine loads its model on first use, unloads it when idle, and serves argus-cortex's resident contract
+Every local engine loads its model on first use, unloads it when idle, and serves argus-cortex's resident contract
 (`/health`, `/admin/{unload,evict,wake}`), so [argus-iris](https://github.com/smk762/argus-iris) can share a GPU
 between them and other services. [argus-mask](https://github.com/smk762/argus-mask) uses them to give its faces a
 voice.
@@ -72,10 +73,10 @@ warning.
 
 Each engine container carries the suite's discovery labels (`argus.peer`, `argus.service`, `argus.health`,
 `argus.port`), which argus-iris's agents read to list the suite's services. The peer names, which are what callers
-ask for (`ARGUS_<PEER>_URL`), are `miso`, `xtts`, `tts` (Qwen) and `whisper`.
+ask for (`ARGUS_<PEER>_URL`), are `miso`, `xtts`, `tts` (Qwen), `whisper` and `grok`.
 
-Ports: Miso `8140`, XTTS `8141`, Qwen `8142`, Whisper `8144`; Wyoming bridges `10240` (XTTS), `10241` (Miso),
-`10242` (Qwen) and `10243` (Whisper), see [Home Assistant](docs/voice-cloning.md#home-assistant). They are published on
+Ports: Miso `8140`, XTTS `8141`, Qwen `8142`, Whisper `8144`, Grok `8145`; Wyoming bridges `10240` (XTTS), `10241`
+(Miso), `10242` (Qwen), `10243` (Whisper) and `10244` (Grok), see [Home Assistant](docs/voice-cloning.md#home-assistant). They are published on
 `ECHO_BIND`, which defaults to `127.0.0.1`; set it to `0.0.0.0` or a LAN address to serve other machines. Miso downloads its ~33 GB checkpoint into `HF_HOME` on first use; the XTTS and Qwen images bake their
 weights in at build time.
 
@@ -85,6 +86,7 @@ Check an engine (read-only; `--speak` also streams a sentence, which loads the m
 uvx argus-echo check http://localhost:8140
 uvx argus-echo check http://localhost:8141 --speak "Hello there." --speaker "Claribel Dervla"
 uvx argus-echo check http://localhost:8144 --transcribe       # speech to text: a bundled 11 s clip
+uvx argus-echo check http://localhost:8145 --speak "Hello." --speaker eve   # Grok: billed by xAI
 ```
 
 Or by hand:
@@ -99,12 +101,14 @@ curl -s localhost:8140/synthesise/stream -H 'content-type: application/json' \
 Generated WAVs and clones go to S3 (MinIO or any S3-compatible store): set `S3_ENDPOINT_URL` and the credentials
 in `.env`. Each engine has **its own bucket** (`voice-miso`, `voice-xtts`, `voice-qwen` by default), because all
 three store clones under the same keys in different formats. Create the buckets before first use. Miso can store
-on local disk instead (`MISO_STORAGE_BACKEND=local`, the default) and serves those files itself.
+on local disk instead (`MISO_STORAGE_BACKEND=local`, the default) and serves those files itself. Grok keeps no
+clones (xAI stores its custom voices) and keeps its WAVs on local disk for a day by default.
 
 ## Security
 
 `/admin/*` is closed until `ARGUS_ADMIN_TOKEN` is set (`openssl rand -hex 32`). **Every other route is open**,
 clone creation and deletion included: keep the ports on a trusted network or behind an authenticating gateway.
+On the grok engine an open port also lets anyone spend your xAI credit.
 Clone a real person's voice only with their consent. Details: [docs/api.md#security](docs/api.md#security).
 
 ## Documentation
@@ -115,6 +119,7 @@ Clone a real person's voice only with their consent. Details: [docs/api.md#secur
 | [docs/miso-api.md](docs/miso-api.md), [docs/miso-config.md](docs/miso-config.md) | Miso's full API and every `MISO_*` setting |
 | [docs/xtts.md](docs/xtts.md) | XTTS-v2 settings and licence |
 | [docs/qwen.md](docs/qwen.md) | Qwen3-TTS settings and differences |
+| [docs/grok.md](docs/grok.md) | Grok Voice (hosted by xAI): key, voices, custom voices, costs, settings |
 | [docs/whisper.md](docs/whisper.md) | Speech to text: model choice, licences, VRAM, settings |
 | [docs/new-engine.md](docs/new-engine.md) | Checklist for adding an engine (server, image, tests, wiring) |
 | [docs/voice-cloning.md](docs/voice-cloning.md) | What makes a good reference on each engine; Home Assistant |

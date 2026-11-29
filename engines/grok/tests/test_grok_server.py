@@ -1,0 +1,322 @@
+"""The Grok engine against a fake api.x.ai (an httpx MockTransport): no key, GPU or network needed."""
+
+import io
+import json
+import os
+import sys
+import wave
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import grok_server as gs  # noqa: E402
+import httpx  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+import structlog  # noqa: E402
+from argus_cortex.gpu_wire import ResidentHealth  # noqa: E402
+from argus_cortex.service import ServiceHealth  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+KEY = "xai-test-secret-key-0123456789"
+PCM = (np.array([0, 16384, -16384, 32767, -32768, 8192], dtype="<i2")).tobytes()
+
+
+class FakeXai:
+    """Records each request; answers per path from `routes`, a {(method, path): handler or Response} map."""
+
+    def __init__(self):
+        self.seen: list[httpx.Request] = []
+        self.routes: dict = {}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        answer = self.routes.get((request.method, request.url.path))
+        if answer is None:
+            return httpx.Response(404, json={"error": "no route"})
+        return answer(request) if callable(answer) else answer
+
+    def bodies(self, path: str) -> list[dict]:
+        return [json.loads(r.content) for r in self.seen if r.url.path == path]
+
+
+async def _chunks(parts):
+    for p in parts:
+        yield p
+
+
+@pytest.fixture
+def xai(monkeypatch, tmp_path):
+    fake = FakeXai()
+    monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(gs, "_voices_cache", (0.0, []))
+    monkeypatch.setenv("XAI_API_KEY", KEY)
+    return fake
+
+
+@pytest.fixture
+def client():
+    return TestClient(gs.app, raise_server_exceptions=False)
+
+
+def _tts_ok(parts=(PCM,)):
+    # Split chunks, odd lengths included, as a network delivers them.
+    return lambda request: httpx.Response(200, content=_chunks(list(parts)), headers={"content-type": "audio/pcm"})
+
+
+# ── health ──
+
+
+def test_health_is_resident_and_service_health_and_advertises_tts(xai, client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    ResidentHealth.model_validate(body)
+    health = ServiceHealth.model_validate(body)
+    assert (health.service, health.status, health.capability_names) == ("argus-echo", "ok", ("tts",))
+    assert body["capabilities"] == ["tts"]
+    assert (body["engine"], body["device"], body["hosted"]) == ("grok", "remote", True)
+    assert body["model_state"] == "cpu" and body["busy"] is False
+    assert "gpu" not in body  # no CUDA device: ResidentHealth omits the block
+    assert xai.seen == []  # /health never calls xAI
+
+
+def test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch):
+    monkeypatch.delenv("XAI_API_KEY")
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["status"], body["model_state"], body["error"]) == ("degraded", "error", "XAI_API_KEY is not set")
+    assert body["checks"]["api_key"]["ok"] is False
+
+
+# ── synthesis ──
+
+
+def test_stream_relays_pcm_as_24k_f32le_across_odd_chunk_splits(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:3], PCM[3:4], PCM[4:]])
+    r = client.post("/synthesise/stream", json={"text": "hello", "speaker": "ara", "language": "en-US"})
+    assert r.status_code == 200
+    assert (r.headers["x-sample-rate"], r.headers["x-audio-format"], r.headers["x-channels"]) == (
+        "24000",
+        "pcm_f32le",
+        "1",
+    )
+    samples = np.frombuffer(r.content, dtype="<f4")
+    np.testing.assert_allclose(samples, [0, 0.5, -0.5, 32767 / 32768, -1.0, 0.25])
+    (sent,) = xai.bodies("/v1/tts")
+    assert sent["voice_id"] == "ara" and sent["language"] == "en"
+    assert sent["output_format"] == {"codec": "pcm", "sample_rate": 24000}
+    assert sent["optimize_streaming_latency"] == gs.STREAM_LATENCY
+    assert xai.seen[0].headers["authorization"] == f"Bearer {KEY}"
+
+
+def test_a_clone_wins_over_a_speaker_and_the_default_voice_is_eve(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    client.post("/synthesise/stream", json={"text": "a", "speaker": "rex", "voice_clone_id": "nlbqfwie"})
+    client.post("/synthesise/stream", json={"text": "b"})
+    assert [b["voice_id"] for b in xai.bodies("/v1/tts")] == ["nlbqfwie", "eve"]
+
+
+def test_speed_is_clamped_to_xais_range_and_other_engines_fields_are_ignored(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    body = {"text": "a", "speed": 3.0, "voice_description": "deep", "emotion": "happy", "device": "cpu", "seed": 7}
+    assert client.post("/synthesise/stream", json=body).status_code == 200
+    client.post("/synthesise/stream", json={"text": "a", "speed": 0.2, "replace": {"Argus": "AR-gus"}})
+    first, second = xai.bodies("/v1/tts")
+    assert first["speed"] == 1.5 and "voice_description" not in first and "seed" not in first
+    assert second["speed"] == 0.7 and second["replace"] == {"Argus": "AR-gus"}
+
+
+def test_synthesise_stores_a_wav_and_serves_it(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:5], PCM[5:]])
+    r = client.post("/synthesise", json={"text": "hello", "seed": 3})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["format"] == "wav" and body["seed"] == 3
+    assert body["duration_seconds"] == round(6 / 24000, 3)
+    name = body["audio_url"].rsplit("/media/", 1)[1]
+    wav_bytes = client.get(f"/media/{name}").content
+    with wave.open(io.BytesIO(wav_bytes)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (24000, 1, 2)
+        assert w.readframes(w.getnframes()) == PCM
+    assert "optimize_streaming_latency" not in xai.bodies("/v1/tts")[0]
+
+
+def test_media_serves_only_names_it_made(xai, client, tmp_path):
+    (tmp_path / "secret.txt").write_text("x")
+    for name in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):
+        assert client.get(f"/media/{name}").status_code == 404
+
+
+def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "MEDIA_MAX_FILES", 2)
+    for i in range(4):
+        path = tmp_path / f"{i:032x}.wav"
+        path.write_bytes(b"x")
+        os.utime(path, (1_000_000_000 + i, 1_000_000_000 + i))
+    monkeypatch.setattr(gs, "MEDIA_TTL_S", 0)
+    gs._prune_media()
+    assert sorted(p.name for p in tmp_path.glob("*.wav")) == [f"{2:032x}.wav", f"{3:032x}.wav"]
+
+
+def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
+    monkeypatch.delenv("XAI_API_KEY")
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "hi"})
+        assert r.status_code == 503 and "XAI_API_KEY" in r.json()["error"]
+    assert client.get("/speakers").status_code == 503
+    assert xai.seen == []
+
+
+def test_bad_requests_are_refused_before_xai(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "MAX_CHARS", 10)
+    assert client.post("/synthesise/stream", json={"text": "x" * 11}).status_code == 413
+    assert client.post("/synthesise/stream", json={"text": "hi", "language": "xx"}).status_code == 422
+    assert client.post("/synthesise/stream", json={"text": "hi", "speaker": "../keys"}).status_code == 422
+    assert client.post("/synthesise/stream", json={"text": ""}).status_code == 422
+    assert xai.seen == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("en", "en"),
+        ("EN_gb", "en"),
+        ("pt", "pt-BR"),
+        ("pt-pt", "pt-PT"),
+        ("es", "es-ES"),
+        ("zh-CN", "zh"),
+        ("auto", "auto"),
+    ],
+)
+def test_languages_map_onto_xais_codes(raw, code):
+    assert gs.normalise_language(raw) == code
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected", "retry"),
+    [
+        (401, {}, 502, None),
+        (404, {}, 422, None),
+        (400, {}, 422, None),
+        (429, {"retry-after": "7"}, 503, "7"),
+        (500, {}, 503, "5"),
+    ],
+)
+def test_upstream_errors_map_to_contract_answers(xai, client, status, headers, expected, retry):
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(status, json={"error": "nope"}, headers=headers)
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "hi"})
+        assert r.status_code == expected
+        assert r.headers.get("retry-after") == retry
+
+
+def test_the_key_is_never_logged_or_returned(xai, client, capsys):
+    # xAI echoing the key back in an error body is the worst case; the engine still mustn't print its own header.
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(401, json={"error": "invalid key"})
+    xai.routes[("GET", "/v1/tts/voices")] = httpx.Response(500, text="boom")
+    with structlog.testing.capture_logs() as logs:
+        answers = [
+            client.post("/synthesise/stream", json={"text": "hi"}).text,
+            client.post("/synthesise", json={"text": "hi"}).text,
+            client.get("/speakers").text,
+            client.get("/health").text,
+        ]
+    out = capsys.readouterr()
+    assert logs  # the failures were logged
+    assert KEY not in json.dumps(logs, default=str) + "".join(answers) + out.out + out.err
+
+
+# ── voices ──
+
+
+def test_speakers_lists_xais_voices_without_loading_anything_and_caches_them(xai, client):
+    xai.routes[("GET", "/v1/tts/voices")] = httpx.Response(
+        200, json={"voices": [{"voice_id": "eve", "name": "Eve"}, {"voice_id": "rex", "name": "Rex"}]}
+    )
+    first = client.get("/speakers").json()["speakers"]
+    second = client.get("/speakers").json()["speakers"]
+    assert [s["name"] for s in first] == ["eve", "rex"] == [s["name"] for s in second]
+    assert first[0]["display_name"] == "Eve" and first[0]["default"] is True
+    assert len(xai.seen) == 1
+
+
+def test_clones_lists_custom_voices_across_pages(xai, client):
+    def page(request):
+        if request.url.params.get("pagination_token") == "p2":
+            return httpx.Response(200, json={"voices": [{"voice_id": "bbbbbbbb"}], "pagination_token": None})
+        return httpx.Response(
+            200, json={"voices": [{"voice_id": "aaaaaaaa", "name": "Narrator"}], "pagination_token": "p2"}
+        )
+
+    xai.routes[("GET", "/v1/custom-voices")] = page
+    clones = client.get("/clones").json()["clones"]
+    assert [(c["companion_id"], c["voice_clone_id"], c["name"]) for c in clones] == [
+        ("aaaaaaaa", "aaaaaaaa", "Narrator"),
+        ("bbbbbbbb", "bbbbbbbb", "bbbbbbbb"),
+    ]
+
+
+def test_clone_without_enterprise_is_403_pointing_at_the_console(xai, client):
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(403, json={"error": "enterprise only"})
+    r = client.post(
+        "/clone-voice", data={"companion_id": "narrator"}, files={"audio": ("a.wav", b"RIFF....", "audio/wav")}
+    )
+    assert r.status_code == 403
+    assert "console" in r.json()["error"] and "voice_clone_id" in r.json()["error"]
+
+
+def test_clone_with_enterprise_is_201_and_returns_xais_voice_id(xai, client):
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(
+        201, json={"voice_id": "nlbqfwie", "name": "Narrator", "language": "en", "created_at": "2026-11-29T00:00:00Z"}
+    )
+    r = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator", "voice_name": "Narrator", "language": "en"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+    )
+    assert r.status_code == 201
+    body = r.json()
+    assert (body["companion_id"], body["voice_clone_id"], body["requested_companion_id"]) == (
+        "nlbqfwie",
+        "nlbqfwie",
+        "narrator",
+    )
+    sent = xai.seen[0]
+    assert b'name="file"; filename="a.wav"' in sent.content and b"Narrator" in sent.content
+
+
+def test_clone_takes_exactly_one_clip_under_the_cap(xai, client, monkeypatch):
+    two = [("audio", ("a.wav", b"x", "audio/wav")), ("audio", ("b.wav", b"y", "audio/wav"))]
+    assert client.post("/clone-voice", data={"companion_id": "n"}, files=two).status_code == 422
+    monkeypatch.setattr(gs, "MAX_CLIP_BYTES", 4)
+    big = {"audio": ("a.wav", b"12345", "audio/wav")}
+    assert client.post("/clone-voice", data={"companion_id": "n"}, files=big).status_code == 413
+    assert xai.seen == []
+
+
+def test_delete_clone(xai, client):
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(200, json={"deleted": True})
+    assert client.delete("/clones/nlbqfwie").json()["status"] == "deleted"
+    assert client.delete("/clones/gone1234").status_code == 404
+
+
+def test_every_route_gives_its_slot_back(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    client.post("/synthesise/stream", json={"text": "a"})
+    client.post("/synthesise", json={"text": "a"})
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    client.post("/synthesise/stream", json={"text": "a"})
+    client.post("/synthesise", json={"text": "a"})
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+    assert client.get("/health").json()["busy"] is False
+
+
+def test_the_engine_takes_no_gpu_and_registers_with_no_broker():
+    # A hosted engine holds no VRAM: no iris resident, no broker registration, no admin lifecycle routes.
+    source = Path(gs.__file__).read_text()
+    assert "aregistered" not in source and "/admin/" not in source
+    tenant = (Path(gs.__file__).resolve().parents[2] / "gpu-tenant.yaml").read_text()
+    assert "argus-echo-grok" not in tenant

@@ -1,0 +1,10 @@
+# What the server and its tests need. The tests fake api.x.ai with an httpx MockTransport, so no key, GPU or network
+# is needed. CI (engines.yml) installs this file; the Dockerfile installs requirements.txt.
+argus-cortex[server]>=0.16.1,<0.17
+fastapi
+httpx
+structlog
+numpy
+python-multipart
+pydantic
+pytest

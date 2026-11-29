@@ -3,6 +3,7 @@
 #   docker compose --profile miso up -d                  # 24 GB GPU: Miso 8B (~17 GB VRAM)
 #   docker compose --profile xtts --profile qwen up -d   # 8 GB GPU: XTTS-v2 (~2 GB), Qwen3-TTS 0.6B
 #   docker compose --profile whisper up -d               # speech to text: Whisper large-v3-turbo (~3 GB VRAM)
+#   docker compose --profile grok up -d                  # hosted TTS: Grok Voice (xAI API, no GPU; needs XAI_API_KEY)
 #   docker compose --profile wyoming-xtts up -d          # Wyoming TTS bridge (CPU) in front of an engine
 #   docker compose --profile wyoming-whisper up -d       # Wyoming ASR bridge (CPU) in front of whisper
 #
@@ -11,7 +12,7 @@
 # ARGUS_ADMIN_TOKEN is set. Settings: .env.example; reference: docs/.
 #
 # Each engine container is labelled argus.peer, the name callers ask for (ARGUS_<PEER>_URL in argus_cortex.peers):
-# miso, xtts, tts (Qwen) and whisper. argus-iris's agents read the labels to list the suite's services.
+# miso, xtts, tts (Qwen), whisper and grok. argus-iris's agents read the labels to list the suite's services.
 # compose.suite.yaml (optional) mounts the suite settings file into the engines.
 
 x-gpu: &gpu
@@ -230,9 +231,46 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8031/health', timeout=5).read()"]
     <<: *gpu
 
+  # Hosted text to speech (the tts contract): a relay to xAI's Grok Voice API. No model, no GPU, no iris resident;
+  # every utterance is billed to XAI_API_KEY's team. /synthesise keeps WAVs under GROK_DATA_DIR (pruned by age and
+  # count) and serves them at /media/{name}.
+  grok:
+    profiles: [grok]
+    build:
+      context: ./engines/grok
+    image: ghcr.io/smk762/argus-echo-grok:${ECHO_TAG:-local}
+    container_name: argus-echo-grok
+    restart: unless-stopped
+    labels:
+      argus.peer: grok
+      argus.service: argus-echo
+      argus.health: /health
+      argus.port: "8031"
+    ports:
+      - "${ECHO_BIND:-127.0.0.1}:${GROK_PORT:-8145}:8031"
+    environment:
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
+      GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
+      GROK_MAX_CHARS: ${GROK_MAX_CHARS:-5000}
+      GROK_CONCURRENCY: ${GROK_CONCURRENCY:-8}
+      GROK_TEXT_NORMALIZATION: ${GROK_TEXT_NORMALIZATION:-0}
+      GROK_STREAM_LATENCY: ${GROK_STREAM_LATENCY:-1}
+      # The container cannot see its published address: set the URL clients fetch /synthesise's audio from.
+      GROK_PUBLIC_URL: ${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}
+      GROK_MEDIA_TTL_S: ${GROK_MEDIA_TTL_S:-86400}
+      GROK_MEDIA_MAX_FILES: ${GROK_MEDIA_MAX_FILES:-500}
+      ARGUS_PEER: grok  # the argus.peer label above, which a process cannot read; /health repeats it
+    volumes:
+      - ${GROK_DATA_DIR:-./data/grok}:/data
+    healthcheck:
+      <<: *health
+      start_period: 10s
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8031/health', timeout=5).read()"]
+
   # Wyoming TTS bridges (CPU). Each forwards to one engine's /synthesise/stream; point
   # *_ENGINE_URL elsewhere to bridge an engine on another host. Unset, the engine's suite-wide URL is used when
-  # this shell or .env sets it (ARGUS_XTTS_URL, ARGUS_MISO_URL, ARGUS_TTS_URL for Qwen, ARGUS_WHISPER_URL), else the
+  # this shell or .env sets it (ARGUS_XTTS_URL, ARGUS_MISO_URL, ARGUS_TTS_URL for Qwen, ARGUS_GROK_URL, ARGUS_WHISPER_URL), else the
   # engine in this compose project. The bridges serve Wyoming, not HTTP, so they carry no argus.peer label.
   wyoming-xtts:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-xtts]
@@ -285,6 +323,27 @@ services:
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
       WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGES: en,zh,ja,ko,de,fr,ru,pt,es,it
+
+  # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
+  wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
+    profiles: [wyoming-grok]
+    build:
+      context: ./engines/wyoming
+    image: ghcr.io/smk762/argus-echo-wyoming:${ECHO_TAG:-local}
+    container_name: argus-echo-wyoming-grok
+    restart: unless-stopped
+    ports:
+      - "${ECHO_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
+    environment:
+      TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
+      XTTS_DEFAULT_SPEAKER: ${WYOMING_GROK_SPEAKER:-eve}
+      WYOMING_TTS_LIST_SPEAKERS: "1"
+      WYOMING_TTS_PROGRAM_NAME: grok
+      WYOMING_TTS_PROGRAM_DESC: Grok Voice (xAI, hosted)
+      WYOMING_TTS_ATTRIBUTION_NAME: xAI
+      WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
+      WYOMING_TTS_LANGUAGE: en
+      WYOMING_TTS_LANGUAGES: en,ar,bn,zh,fr,de,hi,id,it,ja,ko,pt,ru,es,tr,vi
 
   # Wyoming ASR bridge (CPU, same image): buffers each utterance and posts it to the
   # whisper engine's POST /transcribe. Home Assistant adds it as a speech-to-text service.

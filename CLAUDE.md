@@ -4,7 +4,7 @@ Guidance for AI agents working in this repo. Human-facing usage lives in [README
 
 ## What this is
 
-The Argus suite's speech repo: text to speech (Miso TTS 8B, XTTS-v2, Qwen3-TTS), speech to text (Whisper large-v3-turbo) and, later, full-duplex dialogue. Echo has one HTTP contract per capability (`tts`, `stt`; docs/api.md), and each engine names the ones it serves in `/health` `capabilities`. A Wyoming bridge fronts the TTS engines. Each engine is a separate server with its own Python environment in `engines/<engine>/`; `src/argus_echo/` states the contracts in Python and checks a running engine against the capabilities it advertises. The engines were salvaged from smk762/voluptas (Miso) and smk762/agent-composer (`voice-stack/`), which still run them for older apps until those move to echo.
+The Argus suite's speech repo: text to speech (Miso TTS 8B, XTTS-v2, Qwen3-TTS, and Grok Voice hosted by xAI), speech to text (Whisper large-v3-turbo) and, later, full-duplex dialogue. Echo has one HTTP contract per capability (`tts`, `stt`; docs/api.md), and each engine names the ones it serves in `/health` `capabilities`. A Wyoming bridge fronts the TTS engines. Each engine is a separate server with its own Python environment in `engines/<engine>/`; `src/argus_echo/` states the contracts in Python and checks a running engine against the capabilities it advertises. The engines were salvaged from smk762/voluptas (Miso) and smk762/agent-composer (`voice-stack/`), which still run them for older apps until those move to echo.
 
 Shared code (admin bearer auth, upload caps, `ResidentHealth`, the tenant manifest) lives in **argus-cortex**; import it rather than re-implementing.
 
@@ -36,11 +36,13 @@ it **UNENFORCED** until something checks it. When a rule bites, add a check rath
 | An STT upload decoded before its byte, format and duration caps (it goes through `argus_cortex.limits.open_audio`) | `engines/whisper/tests/test_stt_server.py` (`test_upload_over_the_cap_is_413_and_never_loads`, `test_not_wav_or_flac_is_400`, `test_audio_over_the_duration_cap_is_413`) |
 | An STT stream holding the model lease while it waits for audio | **UNENFORCED** (by design in `_stream`; needs a test that an idle open stream lets keep-alive evict) |
 | `gpu-tenant.yaml` that iris would refuse | CI `engines` / `gpu-tenant` job |
-| An engine container without the `argus.peer` labels (`miso`, `xtts`, `tts` for Qwen, `whisper`), a labelled Wyoming bridge or one without its `# nosemgrep: service-peer-label` mark, or the suite file mounted in `compose.yaml` itself | `tests/test_repo_rules.py` (`test_every_engine_container_carries_the_discovery_labels`, `test_a_wyoming_bridge_is_not_labelled_as_a_peer`, `test_the_suite_file_mount_is_opt_in`) |
+| An engine container without the `argus.peer` labels (`miso`, `xtts`, `tts` for Qwen, `whisper`, `grok`), a labelled Wyoming bridge or one without its `# nosemgrep: service-peer-label` mark, or the suite file mounted in `compose.yaml` itself | `tests/test_repo_rules.py` (`test_every_engine_container_carries_the_discovery_labels`, `test_a_wyoming_bridge_is_not_labelled_as_a_peer`, `test_the_suite_file_mount_is_opt_in`) |
 | A GPU engine that doesn't register `gpu-tenant.yaml` with iris when `ARGUS_GPU_BROKER_URL` is set, or that registers (or waits on a broker) when it isn't | each engine's `test_broker_registration` (CI `engines`) |
 | A demote to the CPU that leaves model weights or allocator cache on the GPU (qwen-tts's speech tokenizer, cuBLAS's workspace) | `engines/qwen/tests/test_gpu_residue.py`, `engines/xtts/tests/test_gpu_residue.py` (fakes; the real-GPU figures are in #22's PR) |
 | An engine that synthesises with `enable_text_splitting=True` without spaCy in its image (coqui-tts doesn't declare it, so every utterance over the language's character limit fails) | `tests/test_repo_rules.py::test_an_engine_that_splits_text_installs_spacy` |
 | An XTTS, Qwen or Miso image install that resolves a package version at build time (every pip/uv install takes `-c` an exact-pin file: `constraints.txt`, Miso's `server-constraints.txt` beside `uv.lock`) | `tests/test_repo_rules.py::test_every_image_install_is_pinned_to_exact_versions` |
+| The xAI API key in a log line, an error body or `/health`, or sent anywhere but `GROK_API_BASE` (no redirects) | `engines/grok/tests/test_grok_server.py::test_the_key_is_never_logged_or_returned` (CI `engines`) |
+| The hosted Grok engine claiming GPU memory: an iris resident, broker registration or `/admin/*` lifecycle routes | `engines/grok/tests/test_grok_server.py::test_the_engine_takes_no_gpu_and_registers_with_no_broker` |
 | An engine that starts with an S3 configuration it can't use (empty or non-http endpoint, no bucket, no credentials) | `test_gpu_residue.py` `S3EndpointRefusedAtStartupTest` / `test_an_empty_or_unusable_endpoint_is_refused_at_startup` |
 
 ## Layout
@@ -49,6 +51,7 @@ it **UNENFORCED** until something checks it. When a rule bites, add a check rath
 - `src/argus_echo/check.py`, `cli.py` — `argus-echo check <url>`: read-only checks of a running engine, per advertised capability; `--speak` streams one utterance, `--transcribe` sends a bundled clip.
 - `engines/miso/` — Miso server plus the vendored upstream MisoTTS inference code (`models.py`, `moshi_compat.py`, `watermarking.py`, patched `generator.py`), locked by its own `uv.lock`. Flat test files.
 - `engines/xtts/`, `engines/qwen/` — single-file servers with `tests/` (torch stubbed).
+- `engines/grok/` — hosted TTS: relays the `tts` contract to xAI's `/v1/tts` with `XAI_API_KEY`. No model, GPU, iris resident or `/admin/*`; `tests/` fake api.x.ai with an httpx MockTransport.
 - `engines/whisper/` — speech to text (faster-whisper large-v3-turbo), single-file server with `tests/` (fake model and VAD).
 - `engines/wyoming/` — the Wyoming TTS bridge (CPU).
 - `docs/new-engine.md` — the checklist a new engine follows (copy from `engines/whisper/`).
@@ -72,7 +75,7 @@ Run one test: `uv run --no-sync pytest tests/test_x.py::test_name -q`.
 - **A change to a contract changes every engine of that capability.** Edit each engine that advertises it and `contract/<capability>.py` together, and say in docs/api.md which engines differ. A new engine adds its capabilities to `/health` and a `test_health` that validates them.
 - **`GET /speakers` loads the model on XTTS and Qwen** (it takes a model lease). Nothing read-only may call it on an unloaded engine; `check` skips it.
 - **Each engine calls `argus_cortex.settings.apply()` at import**, before it reads its configuration, so shared values may come from the suite file. Engine tests turn the file off in `conftest.py` (`ARGUS_ENV_FILE=off`).
-- **Engines keep their own environment variable prefixes** (`MISO_*`, `XTTS_*`, `TTS_*` for Qwen); compose maps `QWEN_*` onto Qwen's `TTS_*`.
+- **Engines keep their own environment variable prefixes** (`MISO_*`, `XTTS_*`, `TTS_*` for Qwen, `GROK_*`; Grok's key keeps xAI's own name, `XAI_API_KEY`); compose maps `QWEN_*` onto Qwen's `TTS_*`.
 - The engines are linted for errors only (ruff E9/F63/F7/F82); `engines/` is excluded from the package's ruff config until they are cleaned up.
 
 ## Branches

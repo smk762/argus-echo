@@ -6,7 +6,7 @@
 # A separate file because compose cannot make a bind mount optional: with it in compose.yaml, a host without a
 # suite file would not start. Each engine copies the file's values into its environment at startup, for whatever
 # its own environment leaves unset or blank (HF_TOKEN, the S3 credentials, ARGUS_ADMIN_TOKEN, the broker URL and
-# token), so anything set in .env or the environment still wins.
+# token, Grok's XAI_API_KEY), so anything set in .env or the environment still wins.
 #
 # Known limit (smk762/argus-cortex#218): the engines run as root, and argus-cortex reads the file only when root
 # owns it and nobody else can write it; a file owned by your own user is ignored with a warning, and the engine
@@ -32,5 +32,8 @@ services:
     volumes:
       - *suite-env
   whisper:
+    volumes:
+      - *suite-env
+  grok:
     volumes:
       - *suite-env

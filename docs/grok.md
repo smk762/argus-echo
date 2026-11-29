@@ -1,0 +1,121 @@
+# Grok Voice (hosted)
+
+The `grok` engine serves the [`tts` contract](api.md#text-to-speech) by relaying each request to xAI's Grok Voice
+API (`POST https://api.x.ai/v1/tts`). It is **hosted, not local**: no model and no GPU, nothing for argus-iris to
+place or unload. xAI renders the audio, and every character is billed to the team that owns `XAI_API_KEY`
+($15 per million characters as of 2026-11). Clients switch to it by URL, as with Miso, XTTS and Qwen.
+
+When to use it: you want xAI's voices (28 built-in voices, all multilingual), or speech on a host with no GPU. Use
+**XTTS** to clone voices locally: it stays the suite's cloning engine ([#51](https://github.com/smk762/argus-echo/issues/51)).
+Grok's custom voices are a hosted extra.
+
+## Run it
+
+```sh
+echo 'XAI_API_KEY=...' >> .env            # from console.x.ai; or put it in the suite file
+docker compose --profile grok up -d       # published on 8145
+uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker ara
+```
+
+The peer name is `grok` (`ARGUS_GROK_URL`). Point a client's TTS URL at `http://<host>:8145/synthesise/stream`.
+For argus-mask that means `ARGUS_MASK_TTS_URL`; it then picks voices such as `eve` from `GET /speakers`, the same
+as on the other engines.
+
+Home Assistant: `docker compose --profile wyoming-grok up -d` starts a Wyoming bridge on `10244` that lists every
+built-in voice and custom voice.
+
+## How it maps onto the contract
+
+| Route | Grok |
+| --- | --- |
+| `POST /synthesise/stream` | xAI's 16-bit PCM at 24 kHz, sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives |
+| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES` |
+| `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
+| `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
+| `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
+| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}` |
+| `GET /health` | `ResidentHealth` and `ServiceHealth`, `capabilities: ["tts"]`, `engine: grok`, `device: remote`, `hosted: true` |
+
+Not served: `/analyze-clips`, `/clones/{id}/download`, `/clones/import` (xAI keeps the voices) and `/admin/*`
+(there is nothing to unload, evict or wake). The engine is not in `gpu-tenant.yaml` and doesn't register with
+argus-iris.
+
+### Request fields
+
+| Field | On Grok |
+| --- | --- |
+| `text` | At most `GROK_MAX_CHARS` characters (default 5000; xAI allows 60000), otherwise `413`. xAI's speech tags work inline: `[laugh]`, `[pause]`, `<whisper>…</whisper>` |
+| `voice_clone_id`, `speaker` | An xAI voice id (`eve`, `ara`, `rex`, … or a custom voice's id). The clone wins over the speaker, and with neither the engine uses `GROK_DEFAULT_VOICE` (`eve`). An id xAI doesn't know is `422` |
+| `language` | xAI's codes: `en`, `ar-EG`, `ar-SA`, `ar-AE`, `bn`, `zh`, `fr`, `de`, `hi`, `id`, `it`, `ja`, `ko`, `pt-BR`, `pt-PT`, `ru`, `es-MX`, `es-ES`, `tr`, `vi`, or `auto`. `en-US` becomes `en`, and a bare `pt`, `es` or `ar` becomes `pt-BR`, `es-ES` or `ar-SA`. Anything else is `422` |
+| `speed` | Passed to xAI and clamped to its range, 0.7 to 1.5 |
+| `seed` | Echoed back, but it has no effect: xAI offers no seed, so the output isn't reproducible |
+| `text_normalization` | Grok only: speak numbers and abbreviations as words (default `GROK_TEXT_NORMALIZATION`) |
+| `replace` | Grok only: pronunciations, `{"phrase": "respelling or IPA"}` (xAI allows up to 200 entries) |
+| `optimize_streaming_latency` | Grok only, streams only: `0` best quality, `2` fastest first audio (default `GROK_STREAM_LATENCY`, 1) |
+
+The other engines' fields (`voice_description`, `instruction`, `emotion`, `device`, Miso's sampling fields) are
+accepted and ignored.
+
+### Errors
+
+Errors from xAI become contract answers before any audio is sent. Once the `200` has gone out, a failure can only
+end the stream early.
+
+| Cause | Answer |
+| --- | --- |
+| `XAI_API_KEY` not set | `503`, and the message names the setting. `/health` is `degraded` (still `200`) with `model_state: "error"` |
+| xAI rejects the key (`401`/`403`) | `502` |
+| Unknown voice (`404`), bad request (`400`) | `422`, with xAI's message |
+| xAI rate limit (`429`) | `503`, with xAI's `Retry-After` or 5 s |
+| xAI is down (`5xx`), every `GROK_CONCURRENCY` slot busy for `GROK_QUEUE_TIMEOUT_S` | `503`, `Retry-After: 5` |
+| xAI doesn't answer within `GROK_TIMEOUT_S` | `504` |
+
+## Custom voices
+
+xAI clones from **one clip** of up to 120 seconds (90 to 120 s recommended), at most 30 voices per team, and only in
+the US (not Illinois). **Creating a voice through the API needs an xAI Enterprise plan.** On any other plan,
+`/clone-voice` answers `403` and tells you what to do instead: create the voice in the xAI console, then use its id.
+`GET /clones` lists console-made voices too.
+
+xAI chooses a custom voice's id (8 lowercase characters), so the `companion_id` sent to `/clone-voice` becomes the
+voice's **name**, and the answer's `companion_id` (also `voice_clone_id`) is xAI's id. Use that id from then on.
+Form fields: `audio` (exactly one), `companion_id`, and optionally `voice_name`, `language` and `description`.
+`reference_text` is accepted and ignored. Uploads over `GROK_MAX_CLIP_MB` (25) are `413`.
+
+Cloning a real person's voice needs their consent, as on every engine ([api.md#security](api.md#security)).
+
+## The key and login
+
+The engine authenticates as the operator's xAI team with `XAI_API_KEY` (`Authorization: Bearer`). The key is read
+for each request, sent only to `GROK_API_BASE` (redirects aren't followed), and never logged or returned in an
+answer. Like every echo route, synthesis is unauthenticated, so **anyone who can reach port 8145 spends your xAI
+credit**. Keep it on loopback or a trusted network (`ECHO_BIND`), or put an authenticating gateway in front of it.
+
+There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from
+an X or SuperGrok login are often refused by the TTS endpoint. The engine therefore takes an API key only
+([#67](https://github.com/smk762/argus-echo/issues/67)).
+
+## Settings
+
+| Variable | Default | |
+| --- | --- | --- |
+| `XAI_API_KEY` | (none) | Required. Also read from the suite file |
+| `GROK_API_BASE` | `https://api.x.ai/v1` | |
+| `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
+| `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
+| `GROK_TIMEOUT_S` | `120` | One xAI call |
+| `GROK_CONCURRENCY` | `8` | xAI calls in flight |
+| `GROK_QUEUE_TIMEOUT_S` | `30` | How long a request waits for a slot before `503` |
+| `GROK_TEXT_NORMALIZATION` | `0` | Default for `text_normalization` |
+| `GROK_STREAM_LATENCY` | `1` | Default for `optimize_streaming_latency` |
+| `GROK_VOICES_TTL_S` | `3600` | How long `/speakers` is cached |
+| `GROK_MAX_CLIP_MB` | `25` | `/clone-voice` upload cap |
+| `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) |
+| `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url` |
+| `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept (`0` keeps them) |
+| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit) |
+
+## Licences
+
+The image contains only permissively licensed Python libraries. The speech it produces is governed by xAI's terms
+of service.

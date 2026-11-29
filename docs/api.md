@@ -7,33 +7,34 @@ request fields, so a client can switch engines by changing a URL. The Python sta
 running engine against the capabilities its `/health` names.
 
 Per-engine detail: [Miso](miso-api.md) (the most complete reference; most of it holds for every engine),
-[XTTS-v2](xtts.md), [Qwen3-TTS](qwen.md).
+[XTTS-v2](xtts.md), [Qwen3-TTS](qwen.md), [Grok Voice](grok.md) (hosted by xAI).
 
 ## Text to speech
 
-The `tts` contract, served by **Miso**, **XTTS-v2** and **Qwen3-TTS** (each advertises `capabilities: ["tts"]`).
+The `tts` contract, served by **Miso**, **XTTS-v2**, **Qwen3-TTS** and **Grok Voice** (each advertises
+`capabilities: ["tts"]`). Grok is hosted: it relays to xAI's API and runs no model ([grok.md](grok.md)).
 Its Python statement is [src/argus_echo/contract/tts.py](../src/argus_echo/contract/tts.py).
 
 ### Routes
 
-| Method | Path | Miso | XTTS-v2 | Qwen3-TTS |
-| --- | --- | --- | --- | --- |
-| POST | `/synthesise` | yes | yes | yes |
-| POST | `/synthesise/stream` | yes | yes | yes, one sentence at a time |
-| POST | `/clone-voice` | yes | yes | yes |
-| POST | `/analyze-clips` | yes | yes | yes |
-| GET | `/clones` | yes | yes | yes |
-| GET | `/clones/{companion_id}/download` | yes | yes | yes |
-| DELETE | `/clones/{companion_id}` | yes | yes | yes |
-| POST | `/clones/import` | yes | yes | yes |
-| GET | `/speakers` | yes | yes | yes |
-| GET | `/health` | yes | yes | yes |
-| POST | `/admin/{evict,unload,wake}` | yes | yes | yes |
-| POST | `/admin/load` | no | yes | yes |
-| GET | `/media/{key}` | local backend only | no | no |
+| Method | Path | Miso | XTTS-v2 | Qwen3-TTS | Grok |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/synthesise` | yes | yes | yes | yes |
+| POST | `/synthesise/stream` | yes | yes | yes, one sentence at a time | yes |
+| POST | `/clone-voice` | yes | yes | yes | one clip; xAI Enterprise only, else `403` |
+| POST | `/analyze-clips` | yes | yes | yes | no |
+| GET | `/clones` | yes | yes | yes | yes |
+| GET | `/clones/{companion_id}/download` | yes | yes | yes | no |
+| DELETE | `/clones/{companion_id}` | yes | yes | yes | yes |
+| POST | `/clones/import` | yes | yes | yes | no |
+| GET | `/speakers` | yes | yes | yes | yes, loads nothing |
+| GET | `/health` | yes | yes | yes | yes |
+| POST | `/admin/{evict,unload,wake}` | yes | yes | yes | no |
+| POST | `/admin/load` | no | yes | yes | no |
+| GET | `/media/{key}` | local backend only | no | no | yes |
 
 Every engine listens on `8031` inside its container. [compose.yaml](../compose.yaml) publishes Miso on `8140`,
-XTTS on `8141`, Qwen on `8142` and Whisper (speech to text) on `8144`.
+XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `8145`.
 
 ### Synthesis
 
@@ -52,6 +53,7 @@ XTTS on `8141`, Qwen on `8142` and Whisper (speech to text) on `8144`.
 | `device` | `"cpu"` | `null` | XTTS only: run without promoting the model to the GPU (a client sends it when argus-iris refuses its GPU lease); any other value is `422`. A model already on the GPU runs there. Miso and Qwen accept it and ignore it. See [xtts.md](xtts.md#gpu-memory-and-cpu-fallback) |
 | `seed` | integer | `null` | Every engine: seeds python's, numpy's and torch's (CPU and every CUDA device) RNGs for this request, `0` to `4294967295` (anything else is `422`). What it makes reproducible differs by engine and route: see [Reproducibility](#reproducibility) |
 | `temperature`, `topk`, `context` | | | Miso only; see [miso-api.md](miso-api.md) |
+| `text_normalization`, `replace`, `optimize_streaming_latency` | | | Grok only; see [grok.md](grok.md#request-fields). Grok also passes `speed` to xAI (clamped to 0.7 to 1.5), speaks xAI's 20 languages, and ignores `seed` (xAI has none) |
 
 An engine ignores fields it has no use for instead of refusing them, so one request body works on all three. The
 exception is a `language` the engine cannot speak: Miso refuses it rather than mispronounce it.
@@ -345,6 +347,8 @@ compare checkpoints fairly clone the reference under each.
 
 - `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `bearer`). With the token unset
   the routes answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them for local development only.
+- **Grok spends money.** Every utterance on the grok engine is billed to the operator's xAI team, so an open
+  port lets anyone spend that credit. `GROK_MAX_CHARS` limits each request; only the network limits how many.
 - **No other route is authenticated.** Anyone who can reach an engine can synthesise, and can create, replace,
   download and delete clones. The engines have no idea who is calling, so nothing stops one caller from using or
   deleting another's clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or put a gateway in

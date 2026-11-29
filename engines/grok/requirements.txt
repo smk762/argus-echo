@@ -1,0 +1,10 @@
+# argus-echo's Grok Voice engine (hosted by xAI: no model, no GPU). The Dockerfile installs these; engines.yml tests
+# the server against a fake api.x.ai with requirements-test.txt.
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+httpx==0.29.0
+structlog==26.1.0
+numpy==2.4.6
+python-multipart==0.0.34
+pydantic==2.14.4
+argus-cortex[server]==0.16.1
