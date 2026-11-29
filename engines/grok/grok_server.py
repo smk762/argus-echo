@@ -30,6 +30,7 @@ Env vars:
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
+  GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
   GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
   GROK_QUEUE_TIMEOUT_S    — how long a request waits for a slot before 503 (default 30)
   GROK_TEXT_NORMALIZATION — "1" asks xAI to speak numbers and abbreviations as words by default (default 0)
@@ -86,6 +87,7 @@ API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
 DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
 MAX_CHARS = _env_int("GROK_MAX_CHARS", 5000)
 TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
+KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
 CONCURRENCY = max(1, _env_int("GROK_CONCURRENCY", 8))
 QUEUE_TIMEOUT_S = _env_float("GROK_QUEUE_TIMEOUT_S", 30)
 TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
@@ -200,14 +202,40 @@ def _api_key() -> str:
     return key
 
 
+def _auth() -> dict[str, str]:
+    """The Authorization header, read per request so a new key needs no restart. 503 when unset."""
+    return {"Authorization": f"Bearer {_api_key()}"}
+
+
+_http: httpx.AsyncClient | None = None
+_http_key: tuple | None = None
+
+
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        base_url=API_BASE,
-        headers={"Authorization": f"Bearer {_api_key()}"},
-        timeout=httpx.Timeout(TIMEOUT_S, connect=10),
-        transport=transport,
-        follow_redirects=False,  # the key must not follow a redirect to another host
-    )
+    """The engine's one xAI client. Its pool keeps connections open for GROK_KEEPALIVE_S, so a request reuses one
+    instead of paying for a DNS lookup and a TLS handshake. Rebuilt if the event loop or the transport changes (tests).
+    The key is not on the client: each request sends it (``_auth``), so the pool never outlives a key change."""
+    global _http, _http_key
+    key = (id(asyncio.get_running_loop()), id(transport))
+    if _http is None or _http.is_closed or _http_key != key:
+        _http = httpx.AsyncClient(
+            base_url=API_BASE,
+            timeout=httpx.Timeout(TIMEOUT_S, connect=10),
+            transport=transport,
+            follow_redirects=False,  # the key must not follow a redirect to another host
+            limits=httpx.Limits(
+                max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY, keepalive_expiry=KEEPALIVE_S
+            ),
+        )
+        _http_key = key
+    return _http
+
+
+async def _close_client() -> None:
+    global _http
+    if _http is not None and not _http.is_closed:
+        await _http.aclose()
+    _http = None
 
 
 def _upstream_message(body: bytes) -> str:
@@ -312,7 +340,7 @@ def _error(exc: ApiError) -> JSONResponse:
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     """Send POST /tts and return the open streaming response, or raise ApiError before any audio."""
     try:
-        r = await client.send(client.build_request("POST", "/tts", json=body), stream=True)
+        r = await client.send(client.build_request("POST", "/tts", json=body, headers=_auth()), stream=True)
     except httpx.HTTPError as exc:
         raise _transport_error(exc) from None
     if r.status_code != 200:
@@ -322,7 +350,13 @@ async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     return r
 
 
-app = FastAPI(title="argus-echo — Grok Voice TTS (xAI)", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    await _close_client()
+
+
+app = FastAPI(title="argus-echo — Grok Voice TTS (xAI)", version="1.0.0", lifespan=lifespan)
 
 
 @app.exception_handler(ApiError)
@@ -335,13 +369,9 @@ async def synthesise_stream(req: SynthesiseRequest):
     body = _tts_body(req, stream=True)
     slot = _slot()
     await slot.__aenter__()
-    client: httpx.AsyncClient | None = None
     try:
-        client = _client()
-        upstream = await _open_tts(client, body)
+        upstream = await _open_tts(_client(), body)
     except BaseException:
-        if client is not None:
-            await client.aclose()
         await slot.__aexit__(None, None, None)
         raise
 
@@ -360,8 +390,7 @@ async def synthesise_stream(req: SynthesiseRequest):
             # The 200 is sent: a failure can only end the stream early.
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
         finally:
-            await upstream.aclose()
-            await client.aclose()
+            await upstream.aclose()  # back to the pool
             await slot.__aexit__(None, None, None)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
@@ -373,8 +402,8 @@ async def synthesise_stream(req: SynthesiseRequest):
 async def synthesise(req: SynthesiseRequest):
     body = _tts_body(req, stream=False)
     pcm = bytearray()
-    async with _slot(), _client() as client:
-        upstream = await _open_tts(client, body)
+    async with _slot():
+        upstream = await _open_tts(_client(), body)
         try:
             async for chunk in upstream.aiter_bytes():
                 pcm += chunk
@@ -453,11 +482,10 @@ _voices_lock = asyncio.Lock()
 
 
 async def _get_json(path: str, *, what: str, params: dict | None = None) -> Any:
-    async with _client() as client:
-        try:
-            r = await client.get(path, params=params)
-        except httpx.HTTPError as exc:
-            raise _transport_error(exc) from None
+    try:
+        r = await _client().get(path, params=params, headers=_auth())
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
     if r.status_code != 200:
         raise _upstream_error(r, r.content, what=what)
     try:
@@ -561,11 +589,12 @@ async def clone_voice(
         form["description"] = description.strip()[:1000]
     filename = audio[0].filename or "reference.wav"
     content_type = audio[0].content_type or "application/octet-stream"
-    async with _client() as client:
-        try:
-            r = await client.post("/custom-voices", data=form, files={"file": (filename, data, content_type)})
-        except httpx.HTTPError as exc:
-            raise _transport_error(exc) from None
+    try:
+        r = await _client().post(
+            "/custom-voices", data=form, files={"file": (filename, data, content_type)}, headers=_auth()
+        )
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
     if r.status_code == 403:
         logger.info("grok_clone_forbidden", detail=_upstream_message(r.content))
         raise ApiError(403, CLONE_FORBIDDEN)
@@ -586,11 +615,10 @@ async def clone_voice(
 async def delete_clone(voice_id: str):
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
-    async with _client() as client:
-        try:
-            r = await client.delete(f"/custom-voices/{voice_id}")
-        except httpx.HTTPError as exc:
-            raise _transport_error(exc) from None
+    try:
+        r = await _client().delete(f"/custom-voices/{voice_id}", headers=_auth())
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
     if r.status_code != 200:
         raise _upstream_error(r, r.content, what="delete")
     logger.info("grok_voice_deleted", voice_id=voice_id)

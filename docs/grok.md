@@ -87,8 +87,8 @@ Cloning a real person's voice needs their consent, as on every engine ([api.md#s
 ## The key and login
 
 The engine authenticates as the operator's xAI team with `XAI_API_KEY` (`Authorization: Bearer`). The key is read
-for each request, sent only to `GROK_API_BASE` (redirects aren't followed), and never logged or returned in an
-answer. Like every echo route, synthesis is unauthenticated, so **anyone who can reach port 8145 spends your xAI
+for each request (a new key applies on the next request, without a restart), sent only to `GROK_API_BASE`
+(redirects aren't followed), and never logged or returned in an answer. Like every echo route, synthesis is unauthenticated, so **anyone who can reach port 8145 spends your xAI
 credit**. Keep it on loopback or a trusted network (`ECHO_BIND`), or put an authenticating gateway in front of it.
 
 There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from
@@ -104,6 +104,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
 | `GROK_TIMEOUT_S` | `120` | One xAI call |
+| `GROK_KEEPALIVE_S` | `300` | How long an idle connection to xAI is kept for the next request. Requests share a pool of connections, so only the first one after an idle spell pays for DNS and TLS |
 | `GROK_CONCURRENCY` | `8` | xAI calls in flight |
 | `GROK_QUEUE_TIMEOUT_S` | `30` | How long a request waits for a slot before `503` |
 | `GROK_TEXT_NORMALIZATION` | `0` | Default for `text_normalization` |

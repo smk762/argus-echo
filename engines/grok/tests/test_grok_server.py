@@ -320,3 +320,27 @@ def test_the_engine_takes_no_gpu_and_registers_with_no_broker():
     assert "aregistered" not in source and "/admin/" not in source
     tenant = (Path(gs.__file__).resolve().parents[2] / "gpu-tenant.yaml").read_text()
     assert "argus-echo-grok" not in tenant
+
+
+def test_requests_share_one_client_and_a_new_key_needs_no_restart(xai, monkeypatch):
+    # One pooled client per event loop: connections to xAI (DNS, TLS) are reused, not opened per request. The key is
+    # sent per request, so rotating XAI_API_KEY takes effect on the next one.
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    xai.routes[("GET", "/v1/custom-voices")] = httpx.Response(200, json={"voices": [], "pagination_token": None})
+    built = []
+    real = httpx.AsyncClient
+
+    def counting(*args, **kwargs):
+        built.append(kwargs.get("limits"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gs.httpx, "AsyncClient", counting)
+    with TestClient(gs.app) as client:  # one event loop for the app's lifetime, as under uvicorn
+        assert client.post("/synthesise/stream", json={"text": "a"}).status_code == 200
+        assert client.post("/synthesise", json={"text": "b"}).status_code == 200
+        monkeypatch.setenv("XAI_API_KEY", "rotated-key")
+        assert client.get("/clones").status_code == 200
+        shared = gs._http
+    assert len(built) == 1 and built[0].keepalive_expiry == gs.KEEPALIVE_S
+    assert [r.headers["authorization"] for r in xai.seen] == [f"Bearer {KEY}", f"Bearer {KEY}", "Bearer rotated-key"]
+    assert shared.is_closed and gs._http is None  # the lifespan closes the pool on shutdown

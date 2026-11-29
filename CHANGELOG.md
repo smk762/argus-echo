@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **Grok reuses its connections to xAI.** One pooled client serves every request, and idle connections are kept
+  for `GROK_KEEPALIVE_S` (default 300), so a request no longer pays for a DNS lookup and a TLS handshake. Measured
+  on a host whose first DNS resolver times out: first audio in 0.44–0.56 s instead of 4.5 s. The key is still read
+  for each request, so rotating `XAI_API_KEY` needs no restart.
+
 ### Fixed
 - **XTTS speaks text longer than one sentence limit.** The engine synthesises with `enable_text_splitting=True`,
   and coqui-tts splits text over the language's character limit (250 for English) into sentences with spaCy, which
