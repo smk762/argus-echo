@@ -33,7 +33,11 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff==0.15.16"]
 argus-echo = "argus_echo.cli:app"
 
 [project.urls]
+Homepage = "https://dragonhound.dev/packages/echo/"
+Documentation = "https://docs.dragonhound.dev/packages/echo/"
 Repository = "https://github.com/smk762/argus-echo"
+Issues = "https://github.com/smk762/argus-echo/issues"
+Changelog = "https://github.com/smk762/argus-echo/blob/dev/CHANGELOG.md"
 
 [tool.hatch.version]
 source = "vcs"
