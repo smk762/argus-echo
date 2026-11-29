@@ -1,5 +1,8 @@
 # argus-echo
 
+[![dragonhound.dev](https://img.shields.io/badge/dragonhound.dev-argus--echo-1d5f74)](https://dragonhound.dev/packages/echo/)
+[![Docs](https://img.shields.io/badge/docs-docs.dragonhound.dev-2a4a7a)](https://docs.dragonhound.dev/packages/echo/)
+
 The Argus suite's speech servers: three text-to-speech engines behind one HTTP contract, so a client switches
 engine by changing a URL, and a speech-to-text engine:
 
