@@ -11,6 +11,14 @@
   `tests/test_repo_rules.py` fails if an engine splits text without it.
 
 ### Added
+- **Grok Voice, a hosted TTS engine** (`engines/grok/`, #67). It serves the `tts` contract by relaying to xAI's
+  `POST /v1/tts` with the operator's `XAI_API_KEY`: `/synthesise/stream` sends xAI's 24 kHz PCM as `pcm_f32le` as it
+  arrives, `/synthesise` stores a WAV served at `/media/{name}`, `/speakers` lists xAI's built-in voices without
+  loading anything, and `/clones`, `/clone-voice` and `DELETE /clones/{id}` map onto xAI's custom voices (creating
+  one through the API needs an xAI Enterprise plan, otherwise `403` pointing at the console). No model, no GPU, no
+  iris resident and no `/admin/*`. `/health` is `model_state: "cpu"` with a key and `degraded` without one. Compose
+  profile `grok` on `8145` (peer `grok`), a `wyoming-grok` bridge on `10244`, image
+  `ghcr.io/smk762/argus-echo-grok`. Every utterance is billed to the key's xAI team. See docs/grok.md.
 - **The published docs stay importable by the handbook** (smk762/argus-handbook#28). `tests/test_docs_publishable.py`
   holds `README.md` and `docs/*.md` to docs.dragonhound.dev's import rules: a `#` title first, no raw HTML, the
   handbook's opsec gate, relative links that resolve, and every guide linked from the README. `docs/miso-api.md`

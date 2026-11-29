@@ -1,0 +1,657 @@
+"""
+argus-echo's hosted text-to-speech engine: Grok Voice (xAI's ``/v1/tts``) behind the ``tts`` contract, FastAPI, port 8031.
+
+Serves the ``tts`` contract (docs/api.md) by calling xAI. Nothing runs locally: no model, no GPU, no iris lease.
+
+  POST   /synthesise          — xAI renders the utterance; stored as a WAV under GROK_DATA_DIR, served at /media/{name}
+  POST   /synthesise/stream   — xAI's PCM (s16le) relayed as the contract's 24 kHz mono pcm_f32le, as it arrives
+  GET    /speakers            — xAI's built-in voices (GET /v1/tts/voices), cached GROK_VOICES_TTL_S
+  GET    /clones              — the team's custom voices (GET /v1/custom-voices), console-created ones included
+  POST   /clone-voice         — POST /v1/custom-voices (one clip, at most 120 s). xAI gates it to Enterprise teams:
+                                anything else is a 403 that says to create the voice in the xAI console
+  DELETE /clones/{voice_id}   — DELETE /v1/custom-voices/{voice_id}
+  GET    /media/{name}        — a WAV /synthesise stored
+  GET    /health              — argus-cortex ResidentHealth + ServiceHealth, capabilities ["tts"]
+
+No /admin routes: there is nothing to unload, evict or wake. /health reports ``model_state: "cpu"`` (ready, holding no
+GPU memory) while XAI_API_KEY is set and ``"error"`` (status degraded, still 200) while it is not; it never calls xAI.
+A request made without a key is a 503 that names the missing setting, never a silent skip.
+
+xAI assigns a custom voice its own id (8 lowercase characters), so a clone's ``companion_id`` is xAI's ``voice_id``:
+/clone-voice answers with it, /clones lists it as both ``companion_id`` and ``voice_clone_id``, and a synthesis
+request passes it as ``voice_clone_id``. The ``companion_id`` sent to /clone-voice becomes the voice's name.
+
+The API key is sent only to GROK_API_BASE, in the Authorization header, and never logged or echoed: errors carry
+xAI's status and a truncated message body, never request headers.
+
+Env vars:
+  XAI_API_KEY             — the xAI API key (required to serve; read per request, so a restart picks up a new one)
+  GROK_API_BASE           — default https://api.x.ai/v1
+  GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
+  GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
+  GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
+  GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
+  GROK_QUEUE_TIMEOUT_S    — how long a request waits for a slot before 503 (default 30)
+  GROK_TEXT_NORMALIZATION — "1" asks xAI to speak numbers and abbreviations as words by default (default 0)
+  GROK_STREAM_LATENCY     — xAI's optimize_streaming_latency for /synthesise/stream, 0-2 (default 1)
+  GROK_VOICES_TTL_S       — seconds the built-in voice list is cached (default 3600)
+  GROK_MAX_CLIP_MB        — /clone-voice upload cap (default 25)
+  GROK_DATA_DIR           — where /synthesise keeps WAVs (default ./grok-data)
+  GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
+  GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
+  GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit)
+  ECHO_VERSION / ECHO_REVISION — the image's release and git revision (build args), reported in /health as ``image``
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import os
+import re
+import time
+import uuid
+import wave
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import structlog
+from argus_cortex import settings as suite_settings
+from argus_cortex.fs import PathRefused, safe_join, safe_name
+from argus_cortex.limits import TooLarge, read_upload
+from argus_cortex.service import DependencyCheck, install_health
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+logger = structlog.get_logger()
+
+# Shared values (XAI_API_KEY among them) may live in argus-cortex's suite file; copy the ones the environment lacks.
+suite_settings.apply()
+
+
+def _env_float(name: str, default: float) -> float:
+    return float(os.getenv(name, str(default)))
+
+
+def _env_int(name: str, default: int) -> int:
+    return int(os.getenv(name, str(default)))
+
+
+API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
+DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
+MAX_CHARS = _env_int("GROK_MAX_CHARS", 5000)
+TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
+CONCURRENCY = max(1, _env_int("GROK_CONCURRENCY", 8))
+QUEUE_TIMEOUT_S = _env_float("GROK_QUEUE_TIMEOUT_S", 30)
+TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
+STREAM_LATENCY = min(2, max(0, _env_int("GROK_STREAM_LATENCY", 1)))
+VOICES_TTL_S = _env_float("GROK_VOICES_TTL_S", 3600)
+MAX_CLIP_BYTES = int(_env_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
+DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"))).resolve()
+PUBLIC_URL = os.getenv("GROK_PUBLIC_URL", "http://localhost:8145").strip().rstrip("/")
+MEDIA_TTL_S = _env_float("GROK_MEDIA_TTL_S", 86400)
+MEDIA_MAX_FILES = _env_int("GROK_MEDIA_MAX_FILES", 500)
+ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
+ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
+
+CAPABILITIES = ["tts"]
+SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing is resampled
+SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range
+CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)
+
+# xAI's languages (docs.x.ai, Text to Speech), keyed by lowercase code. A bare code xAI only knows by region maps to
+# one region; a regional code xAI lacks falls back to its base (en-US -> en).
+LANGUAGES = {
+    code.lower(): code
+    for code in (
+        [
+            "en",
+            "ar-EG",
+            "ar-SA",
+            "ar-AE",
+            "bn",
+            "zh",
+            "fr",
+            "de",
+            "hi",
+            "id",
+            "it",
+            "ja",
+            "ko",
+            "pt-BR",
+            "pt-PT",
+            "ru",
+            "es-MX",
+            "es-ES",
+            "tr",
+            "vi",
+            "auto",
+        ]
+    )
+}
+BARE_REGION = {"ar": "ar-SA", "pt": "pt-BR", "es": "es-ES"}
+
+# A voice id the engine forwards into an xAI URL or body: xAI's ids are 8 lowercase characters, its built-in names
+# are words; nothing outside this reaches xAI.
+_VOICE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{32}\.wav")
+
+
+class LanguageError(ValueError):
+    pass
+
+
+def normalise_language(raw: str | None) -> str:
+    """``en-US`` -> ``en``; ``pt`` -> ``pt-BR``; ``auto`` stays. Raises LanguageError for one xAI can't speak."""
+    code = (raw or "en").strip().lower().replace("_", "-")
+    if code in LANGUAGES:
+        return LANGUAGES[code]
+    base = code.split("-")[0]
+    if base in LANGUAGES:
+        return LANGUAGES[base]
+    if base in BARE_REGION:
+        return BARE_REGION[base]
+    raise LanguageError(
+        f"language {(raw or '').strip()[:16]!r} is not one Grok Voice speaks "
+        f"({', '.join(v for v in LANGUAGES.values() if v != 'auto')}, or auto)"
+    )
+
+
+class SynthesiseRequest(BaseModel):
+    """The contract's body (docs/api.md). Fields for other engines are accepted and ignored; Grok's own extras are
+    ``text_normalization``, ``replace`` (pronunciations) and ``optimize_streaming_latency``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    text: str = Field(min_length=1)
+    voice_clone_id: str | None = None
+    speaker: str | None = None
+    language: str = "en"
+    speed: float | None = None
+    seed: int | None = Field(None, ge=0, le=2**32 - 1)
+    text_normalization: bool | None = None
+    replace: dict[str, str] | None = None
+    optimize_streaming_latency: int | None = Field(None, ge=0, le=2)
+
+
+# ── xAI client ────────────────────────────────────────────────────────────────
+
+#: The transport the xAI client uses; tests set a MockTransport (a fake api.x.ai).
+transport: httpx.AsyncBaseTransport | None = None
+
+
+class ApiError(Exception):
+    """An answer for the caller: *status* and a message, never the key."""
+
+    def __init__(self, status: int, message: str, retry_after: int | None = None) -> None:
+        super().__init__(message)
+        self.status, self.message, self.retry_after = status, message, retry_after
+
+
+def _api_key() -> str:
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if not key:
+        raise ApiError(503, "XAI_API_KEY is not set on this engine: it is required to call Grok Voice")
+    return key
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        base_url=API_BASE,
+        headers={"Authorization": f"Bearer {_api_key()}"},
+        timeout=httpx.Timeout(TIMEOUT_S, connect=10),
+        transport=transport,
+        follow_redirects=False,  # the key must not follow a redirect to another host
+    )
+
+
+def _upstream_message(body: bytes) -> str:
+    text = body.decode("utf-8", "replace").strip()
+    return text[:300] if text else "(no body)"
+
+
+def _upstream_error(r: httpx.Response, body: bytes, *, what: str) -> ApiError:
+    """Map an xAI error status to the caller's answer."""
+    detail = _upstream_message(body)
+    status = r.status_code
+    logger.warning("grok_upstream_error", what=what, status=status, detail=detail)
+    if status in (401, 403) and what != "clone":
+        return ApiError(502, f"xAI refused this engine's API key ({status}): {detail}")
+    if status == 404:
+        return ApiError(404 if what == "delete" else 422, f"xAI does not know that voice: {detail}")
+    if status == 400:
+        return ApiError(422, f"xAI refused the request: {detail}")
+    if status == 429:
+        retry = r.headers.get("retry-after", "")
+        return ApiError(503, "xAI rate limit reached", retry_after=int(retry) if retry.isdigit() else 5)
+    if status >= 500:
+        return ApiError(503, f"xAI is unavailable ({status})", retry_after=5)
+    return ApiError(502, f"xAI answered {status}: {detail}")
+
+
+def _transport_error(exc: httpx.HTTPError) -> ApiError:
+    if isinstance(exc, httpx.TimeoutException):
+        return ApiError(504, "xAI did not answer in time")
+    logger.warning("grok_upstream_unreachable", error=type(exc).__name__)
+    return ApiError(502, f"xAI could not be reached ({type(exc).__name__})")
+
+
+# ── Concurrency ───────────────────────────────────────────────────────────────
+
+_slots = asyncio.Semaphore(CONCURRENCY)
+_active = 0
+_last_used = 0.0
+
+
+@asynccontextmanager
+async def _slot() -> AsyncIterator[None]:
+    global _active, _last_used
+    try:
+        await asyncio.wait_for(_slots.acquire(), timeout=QUEUE_TIMEOUT_S)
+    except TimeoutError:
+        raise ApiError(503, "busy: every xAI slot is taken", retry_after=5) from None
+    _active += 1
+    try:
+        yield
+    finally:
+        _active -= 1
+        _last_used = time.time()
+        _slots.release()
+
+
+# ── Synthesis ─────────────────────────────────────────────────────────────────
+
+
+def _voice(req: SynthesiseRequest) -> str:
+    voice = (req.voice_clone_id or req.speaker or DEFAULT_VOICE).strip()
+    if not _VOICE_ID_RE.fullmatch(voice):
+        raise ApiError(422, "voice_clone_id / speaker must match ^[A-Za-z0-9_-]{1,64}$")
+    return voice
+
+
+def _tts_body(req: SynthesiseRequest, *, stream: bool) -> dict[str, Any]:
+    if len(req.text) > MAX_CHARS:
+        raise ApiError(413, f"text is {len(req.text)} characters; this engine accepts at most {MAX_CHARS}")
+    try:
+        language = normalise_language(req.language)
+    except LanguageError as exc:
+        raise ApiError(422, str(exc)) from None
+    body: dict[str, Any] = {
+        "text": req.text,
+        "voice_id": _voice(req),
+        "language": language,
+        "output_format": {"codec": "pcm", "sample_rate": SAMPLE_RATE},
+        "text_normalization": TEXT_NORMALIZATION if req.text_normalization is None else req.text_normalization,
+    }
+    if req.speed is not None and req.speed > 0:
+        # Clamped, not refused: one body works on every engine, and XTTS takes rates outside xAI's range.
+        body["speed"] = min(SPEED_MAX, max(SPEED_MIN, req.speed))
+    if req.replace:
+        body["replace"] = req.replace
+    if stream:
+        latency = req.optimize_streaming_latency
+        body["optimize_streaming_latency"] = STREAM_LATENCY if latency is None else latency
+    return body
+
+
+def s16le_to_f32le(data: bytes) -> bytes:
+    """Little-endian int16 PCM -> little-endian float32 in [-1, 1)."""
+    return (np.frombuffer(data, dtype="<i2").astype("<f4") / 32768.0).tobytes()
+
+
+def _error(exc: ApiError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+    return JSONResponse(status_code=exc.status, content={"error": exc.message}, headers=headers)
+
+
+async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
+    """Send POST /tts and return the open streaming response, or raise ApiError before any audio."""
+    try:
+        r = await client.send(client.build_request("POST", "/tts", json=body), stream=True)
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
+    if r.status_code != 200:
+        content = await r.aread()
+        await r.aclose()
+        raise _upstream_error(r, content, what="tts")
+    return r
+
+
+app = FastAPI(title="argus-echo — Grok Voice TTS (xAI)", version="1.0.0")
+
+
+@app.exception_handler(ApiError)
+async def _api_error_handler(_request, exc: ApiError):
+    return _error(exc)
+
+
+@app.post("/synthesise/stream")
+async def synthesise_stream(req: SynthesiseRequest):
+    body = _tts_body(req, stream=True)
+    slot = _slot()
+    await slot.__aenter__()
+    client: httpx.AsyncClient | None = None
+    try:
+        client = _client()
+        upstream = await _open_tts(client, body)
+    except BaseException:
+        if client is not None:
+            await client.aclose()
+        await slot.__aexit__(None, None, None)
+        raise
+
+    async def relay() -> AsyncIterator[bytes]:
+        carry = b""  # an odd byte split across chunks waits for its other half
+        n_bytes = 0
+        try:
+            async for chunk in upstream.aiter_bytes():
+                data = carry + chunk
+                cut = len(data) - len(data) % 2
+                carry = data[cut:]
+                if cut:
+                    n_bytes += cut
+                    yield s16le_to_f32le(data[:cut])
+        except httpx.HTTPError as exc:
+            # The 200 is sent: a failure can only end the stream early.
+            logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+            await slot.__aexit__(None, None, None)
+            logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
+
+    headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
+    return StreamingResponse(relay(), media_type="application/octet-stream", headers=headers)
+
+
+@app.post("/synthesise")
+async def synthesise(req: SynthesiseRequest):
+    body = _tts_body(req, stream=False)
+    pcm = bytearray()
+    async with _slot(), _client() as client:
+        upstream = await _open_tts(client, body)
+        try:
+            async for chunk in upstream.aiter_bytes():
+                pcm += chunk
+        except httpx.HTTPError as exc:
+            raise _transport_error(exc) from None
+        finally:
+            await upstream.aclose()
+    if len(pcm) % 2:
+        pcm = pcm[:-1]
+    if not pcm:
+        raise ApiError(502, "xAI returned no audio")
+    name = f"{uuid.uuid4().hex}.wav"
+    await asyncio.to_thread(_store_wav, name, bytes(pcm))
+    duration = len(pcm) / 2 / SAMPLE_RATE
+    logger.info("grok_synthesised", voice=body["voice_id"], duration=round(duration, 2))
+    return {
+        "audio_url": f"{PUBLIC_URL}/media/{name}",
+        "duration": duration,
+        "duration_seconds": round(duration, 3),
+        "format": "wav",
+        "seed": req.seed,
+    }
+
+
+# ── Stored audio ──────────────────────────────────────────────────────────────
+
+
+def _store_wav(name: str, pcm: bytes) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DATA_DIR / f".{name}.part"
+    with wave.open(str(tmp), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+    tmp.replace(DATA_DIR / name)
+    _prune_media()
+
+
+def _prune_media() -> None:
+    """Drop WAVs older than GROK_MEDIA_TTL_S, then the oldest beyond GROK_MEDIA_MAX_FILES."""
+    files = []
+    for path in DATA_DIR.glob("*.wav"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    files.sort()
+    now = time.time()
+    keep = []
+    for mtime, path in files:
+        if MEDIA_TTL_S > 0 and now - mtime > MEDIA_TTL_S:
+            path.unlink(missing_ok=True)
+        else:
+            keep.append(path)
+    if MEDIA_MAX_FILES > 0:
+        for path in keep[: max(0, len(keep) - MEDIA_MAX_FILES)]:
+            path.unlink(missing_ok=True)
+
+
+@app.get("/media/{name}")
+async def media(name: str):
+    try:
+        path = safe_join(DATA_DIR, safe_name(name, pattern=_MEDIA_NAME_RE), label="media name")
+    except PathRefused:
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    if not path.is_file():
+        return JSONResponse(status_code=404, content={"error": "not found"})
+    return FileResponse(path, media_type="audio/wav")
+
+
+# ── Voices ────────────────────────────────────────────────────────────────────
+
+_voices_cache: tuple[float, list[dict]] = (0.0, [])
+_voices_lock = asyncio.Lock()
+
+
+async def _get_json(path: str, *, what: str, params: dict | None = None) -> Any:
+    async with _client() as client:
+        try:
+            r = await client.get(path, params=params)
+        except httpx.HTTPError as exc:
+            raise _transport_error(exc) from None
+    if r.status_code != 200:
+        raise _upstream_error(r, r.content, what=what)
+    try:
+        return r.json()
+    except ValueError:
+        raise ApiError(502, f"xAI's {path} answer is not JSON") from None
+
+
+@app.get("/speakers")
+async def list_speakers():
+    global _voices_cache
+    async with _voices_lock:
+        fetched, voices = _voices_cache
+        if not voices or time.monotonic() - fetched > VOICES_TTL_S:
+            data = await _get_json("/tts/voices", what="voices")
+            items = data.get("voices") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                raise ApiError(502, "xAI's /tts/voices answer has no `voices` list")
+            voices = [v for v in items if isinstance(v, dict) and v.get("voice_id")]
+            _voices_cache = (time.monotonic(), voices)
+    languages = sorted(v for v in LANGUAGES.values() if v != "auto")
+    return {
+        "speakers": [
+            {
+                "id": v["voice_id"],
+                "name": v["voice_id"],  # what a request's `speaker` takes, as on the other engines
+                "display_name": v.get("name") or v["voice_id"],
+                "language": "en",
+                "languages": languages,
+                "default": v["voice_id"] == DEFAULT_VOICE,
+            }
+            for v in voices
+        ]
+    }
+
+
+def _clone_item(v: dict) -> dict:
+    vid = str(v.get("voice_id"))
+    return {
+        "companion_id": vid,
+        "voice_clone_id": vid,
+        "name": v.get("name") or vid,
+        "description": v.get("description"),
+        "language": v.get("language"),
+        "created_at": v.get("created_at"),
+        "engine": "grok",
+    }
+
+
+@app.get("/clones")
+async def list_clones():
+    clones: list[dict] = []
+    token: str | None = None
+    for _ in range(CLONE_PAGES):
+        params: dict[str, Any] = {"limit": 100}
+        if token:
+            params["pagination_token"] = token
+        data = await _get_json("/custom-voices", what="clones", params=params)
+        items = data.get("voices") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ApiError(502, "xAI's /custom-voices answer has no `voices` list")
+        clones += [_clone_item(v) for v in items if isinstance(v, dict) and v.get("voice_id")]
+        token = data.get("pagination_token")
+        if not token:
+            break
+    return {"clones": clones}
+
+
+CLONE_FORBIDDEN = (
+    "xAI allows creating custom voices through the API on Enterprise plans only. Create the voice in the xAI console "
+    "(console.x.ai), then use its voice id as voice_clone_id; it is listed in GET /clones."
+)
+
+
+@app.post("/clone-voice")
+async def clone_voice(
+    audio: list[UploadFile] = File(...),
+    companion_id: str = Form(...),
+    voice_name: str = Form(""),
+    reference_text: str = Form(""),  # accepted for parity; xAI needs no transcript
+    language: str = Form(""),
+    description: str = Form(""),
+):
+    if len(audio) != 1:
+        raise ApiError(422, "Grok Voice clones from exactly one clip (at most 120 s; 90-120 s recommended)")
+    if not _VOICE_ID_RE.fullmatch(companion_id):
+        raise ApiError(422, "companion_id must match ^[A-Za-z0-9_-]{1,64}$")
+    try:
+        data = await read_upload(audio[0], MAX_CLIP_BYTES, what="reference clip")
+    except TooLarge as exc:
+        raise ApiError(413, str(exc)) from None
+    if not data:
+        raise ApiError(422, "the reference clip is empty")
+    form = {"name": (voice_name.strip() or companion_id)[:200]}
+    if language.strip():
+        try:
+            form["language"] = normalise_language(language)
+        except LanguageError as exc:
+            raise ApiError(422, str(exc)) from None
+    if description.strip():
+        form["description"] = description.strip()[:1000]
+    filename = audio[0].filename or "reference.wav"
+    content_type = audio[0].content_type or "application/octet-stream"
+    async with _client() as client:
+        try:
+            r = await client.post("/custom-voices", data=form, files={"file": (filename, data, content_type)})
+        except httpx.HTTPError as exc:
+            raise _transport_error(exc) from None
+    if r.status_code == 403:
+        logger.info("grok_clone_forbidden", detail=_upstream_message(r.content))
+        raise ApiError(403, CLONE_FORBIDDEN)
+    if r.status_code not in (200, 201):
+        raise _upstream_error(r, r.content, what="clone")
+    try:
+        voice = r.json()
+    except ValueError:
+        raise ApiError(502, "xAI's /custom-voices answer is not JSON") from None
+    if not isinstance(voice, dict) or not voice.get("voice_id"):
+        raise ApiError(502, "xAI's /custom-voices answer has no voice_id")
+    item = _clone_item(voice)
+    logger.info("grok_voice_cloned", voice_id=item["companion_id"])
+    return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
+
+
+@app.delete("/clones/{voice_id}")
+async def delete_clone(voice_id: str):
+    if not _VOICE_ID_RE.fullmatch(voice_id):
+        raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
+    async with _client() as client:
+        try:
+            r = await client.delete(f"/custom-voices/{voice_id}")
+        except httpx.HTTPError as exc:
+            raise _transport_error(exc) from None
+    if r.status_code != 200:
+        raise _upstream_error(r, r.content, what="delete")
+    logger.info("grok_voice_deleted", voice_id=voice_id)
+    return {"status": "deleted", "companion_id": voice_id, "objects": 1}
+
+
+# ── Health ────────────────────────────────────────────────────────────────────
+
+
+def _key_set() -> bool:
+    return bool(os.environ.get("XAI_API_KEY", "").strip())
+
+
+@functools.lru_cache(maxsize=1)
+def _runtime() -> dict:
+    import importlib.metadata
+    import platform
+
+    out: dict = {"python": platform.python_version()}
+    for name in ("httpx", "numpy"):
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+def _health_fields() -> dict:
+    ready = _key_set()
+    body = {
+        "engine": "grok",
+        "model": "xai/tts",
+        "device": "remote",  # hosted by xAI; this process holds no model and no GPU memory
+        "hosted": True,
+        "api_base": API_BASE,
+        "default_voice": DEFAULT_VOICE,
+        "model_state": "cpu" if ready else "error",
+        "busy": _active > 0,
+        "idle_s": round(time.time() - _last_used, 1) if _last_used and not _active else None,
+        "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},
+    }
+    if not ready:
+        body["error"] = "XAI_API_KEY is not set"
+    return body
+
+
+async def _key_check() -> DependencyCheck:
+    ok = _key_set()
+    return DependencyCheck(ok=ok, detail=None if ok else "XAI_API_KEY is not set")
+
+
+install_health(
+    app,
+    service="argus-echo",
+    version=ECHO_VERSION,
+    build=ECHO_REVISION,
+    capabilities=CAPABILITIES,
+    checks={"api_key": _key_check},
+    extra=_health_fields,
+    check_ttl_s=0,
+)
+
+if not _key_set():
+    logger.warning("xai_api_key_unset", hint="set XAI_API_KEY; every synthesis request answers 503 until then")

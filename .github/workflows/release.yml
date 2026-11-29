@@ -169,14 +169,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [miso, xtts, qwen, whisper, wyoming]
+        engine: [miso, xtts, qwen, whisper, grok, wyoming]
     permissions:
       contents: read
       packages: write
     steps:
       - name: Free disk space
         # The GPU images carry CUDA torch (and XTTS/Qwen bake their weights): several GB each.
-        if: matrix.engine != 'wyoming'
+        if: matrix.engine != 'wyoming' && matrix.engine != 'grok'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
       - uses: actions/checkout@v4
         with:

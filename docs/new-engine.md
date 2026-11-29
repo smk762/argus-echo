@@ -4,6 +4,11 @@ Every echo engine is its own server, environment and image, but they share a ske
 **[engines/whisper/](../engines/whisper/)**, the newest engine and the closest to current conventions, rather than
 from whichever engine is nearest in kind. Each item names where whisper does it.
 
+A **hosted** engine, one that relays to a remote API and runs no model, skips the model manager, the admin routes,
+broker registration and `gpu-tenant.yaml`. It still serves `/health` as `ResidentHealth`, with `model_state: "cpu"`
+when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/) is the example
+([grok.md](grok.md)).
+
 ## The server (`engines/<engine>/<engine>_server.py`)
 
 - [ ] **One FastAPI app listening on `8031`** inside the container. A module docstring lists the routes, the GPU

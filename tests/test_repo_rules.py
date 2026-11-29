@@ -26,7 +26,7 @@ def _imports_argus_echo(source: str) -> bool:
 
 def test_the_scan_sees_every_engine() -> None:
     engines = {p.relative_to(ENGINES).parts[0] for p in _engine_sources()}
-    assert {"miso", "xtts", "qwen", "whisper", "wyoming"} <= engines
+    assert {"miso", "xtts", "qwen", "whisper", "grok", "wyoming"} <= engines
 
 
 def test_no_engine_imports_argus_echo() -> None:
@@ -116,7 +116,7 @@ def test_the_spacy_scan_bites() -> None:
 
 
 # Each engine's compose service, the argus.peer name callers ask for, and (in gpu-tenant.yaml) its container.
-ENGINE_PEERS = {"miso": "miso", "xtts": "xtts", "qwen": "tts", "whisper": "whisper"}
+ENGINE_PEERS = {"miso": "miso", "xtts": "xtts", "qwen": "tts", "whisper": "whisper", "grok": "grok"}
 
 
 def _compose_service(name: str) -> str:
@@ -146,7 +146,7 @@ def test_every_engine_container_carries_the_discovery_labels() -> None:
 
 def test_a_wyoming_bridge_is_not_labelled_as_a_peer() -> None:
     # The bridges speak Wyoming and serve no /health, so a directory built from the labels must not list them.
-    for service in ("wyoming-xtts", "wyoming-miso", "wyoming-qwen", "wyoming-whisper"):
+    for service in ("wyoming-xtts", "wyoming-miso", "wyoming-qwen", "wyoming-grok", "wyoming-whisper"):
         assert "argus.peer" not in _compose_service(service)
         # argus-ci's service-peer-label rule needs the not-a-peer mark on the service's own line.
         compose = (ROOT / "compose.yaml").read_text()

@@ -1,6 +1,6 @@
 UV ?= uv
 
-# Which engines `make launch`, `rebuild` and `logs` act on: compose profiles (miso, xtts, qwen, whisper, wyoming-*).
+# Which engines `make launch`, `rebuild` and `logs` act on: compose profiles (miso, xtts, qwen, whisper, grok, wyoming-*).
 #   make launch ENGINES="xtts qwen"
 # Empty, compose uses COMPOSE_PROFILES from the environment or .env; set, ENGINES wins over it.
 ENGINES ?=
