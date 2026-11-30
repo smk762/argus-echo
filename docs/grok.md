@@ -18,8 +18,10 @@ uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker 
 ```
 
 The peer name is `grok` (`ARGUS_GROK_URL`). Point a client's TTS URL at `http://<host>:8145/synthesise/stream`.
-For argus-mask that means `ARGUS_MASK_TTS_URL`; it then picks voices such as `eve` from `GET /speakers`, the same
-as on the other engines.
+For argus-mask, set `ARGUS_GROK_URL=http://<host>:8145` in `~/.config/argus/mask-editor.env` (or the suite file).
+The editor then offers Grok's voices from `GET /speakers` beside the default engine; it never makes Grok the
+default, because every character is billed. Leave `ARGUS_MASK_TTS_URL` on a local cloning engine (XTTS): that is
+the Voices page's make-a-voice target, and a hosted engine is refused there.
 
 Home Assistant: `docker compose --profile wyoming-grok up -d` starts a Wyoming bridge on `10244` that lists every
 built-in voice and custom voice.
