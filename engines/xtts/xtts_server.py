@@ -443,11 +443,39 @@ def _sampling(seed: Optional[int]):
         leave()
 
 
+async def _to_the_end(fut):
+    """Await a thread's future; a caller cancelled meanwhile still waits for the thread before the cancellation goes on.
+
+    Cancelling an await on a thread doesn't stop the thread. Under a model lease that would release the lease, and
+    unlink the request's temp files, while the thread still reads them on the GPU: another request could then move,
+    unload or reload the model under it. So the lease and the files outlive the work, and a failure of work nobody
+    waits for any more is logged rather than lost."""
+    fut = asyncio.ensure_future(fut)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        while not fut.done():
+            try:
+                await asyncio.wait({fut})
+            except asyncio.CancelledError:
+                pass  # cancelled again: the thread still holds the model and the files
+        if not fut.cancelled() and fut.exception() is not None:
+            exc = fut.exception()
+            logger.warning("xtts_cancelled_work_failed", error=str(exc), exc_info=exc)
+        raise
+
+
+async def _thread(fn, *args):
+    """asyncio.to_thread for work done under a model lease: see _to_the_end."""
+    return await _to_the_end(asyncio.to_thread(fn, *args))
+
+
 async def _in_generation_thread(fn, *args):
-    """``fn(*args)`` on a generation thread (as asyncio.to_thread, context included, but not the shared pool)."""
+    """``fn(*args)`` on a generation thread (as asyncio.to_thread, context included, but not the shared pool).
+    A cancelled caller waits for the thread (see _to_the_end): it runs under the caller's lease."""
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
-    return await loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args))
+    return await _to_the_end(loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args)))
 
 
 async def _enter_sampling_async(seed: Optional[int]):
@@ -1269,7 +1297,7 @@ async def synthesise(req: SynthesiseRequest):
 
         try:
             language = _normalise_language(req.language)
-            gpt, spk = await asyncio.to_thread(_resolve_latents, req)
+            gpt, spk = await _thread(_resolve_latents, req)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
 
@@ -1360,7 +1388,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # not a truncated 200 stream.
         try:
             language = _normalise_language(req.language)
-            gpt, spk = await asyncio.to_thread(_resolve_latents, req)
+            gpt, spk = await _thread(_resolve_latents, req)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
         device = next(_mgr.model.parameters()).device
@@ -1910,7 +1938,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
             return JSONResponse(status_code=413, content={"error": str(exc)})
         names = [clip.filename or f"clip-{i + 1}" for i, clip in enumerate(clips)]
         async with _mgr.lease():
-            result = await asyncio.to_thread(_analyze_clips, raw_paths, names)
+            result = await _thread(_analyze_clips, raw_paths, names)
     except GpuUnavailable:
         raise  # the app's handler: 503 with Retry-After
     except RuntimeError as exc:
@@ -2052,7 +2080,7 @@ async def clone_voice(
 
         try:
             async with _mgr.lease():
-                gpt_cond_latent, speaker_embedding = await asyncio.to_thread(
+                gpt_cond_latent, speaker_embedding = await _thread(
                     _conditioning_latents, latent_paths
                 )
         except GpuUnavailable:
