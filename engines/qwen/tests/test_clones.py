@@ -597,6 +597,28 @@ class ClipMetricsTests(unittest.TestCase):
         self.assertEqual(m["peak"], 1.0)
 
 
+class ScoreClipsTests(unittest.TestCase):
+    def _scored(self, **metrics):
+        item = {"flags": [], "snr_db": 40.0, "clip_ratio": 0.0, "consistency": 0.95, **metrics}
+        tts_server._score_clips([item])
+        return item
+
+    def test_a_clip_too_short_to_clone_is_never_recommended(self):
+        item = self._scored(speech_seconds=2.9)  # clean and consistent: scores over the threshold
+        self.assertGreaterEqual(item["score"], tts_server.ANALYZE_SCORE_THRESHOLD)
+        self.assertIn("very_short", item["flags"])
+        self.assertFalse(item["recommended"])
+
+    def test_a_clip_with_no_speech_is_very_short(self):
+        for metrics in ({"speech_seconds": 0.0}, {}):
+            self.assertIn("very_short", self._scored(**metrics)["flags"])
+
+    def test_a_long_clean_clip_is_recommended(self):
+        item = self._scored(speech_seconds=6.0)
+        self.assertNotIn("very_short", item["flags"])
+        self.assertTrue(item["recommended"])
+
+
 class AnalyzeClipsTests(unittest.TestCase):
     def setUp(self):
         self.base = mock.Mock()

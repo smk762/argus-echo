@@ -2361,11 +2361,11 @@ def _score_clips(items: list[dict]) -> None:
             item["flags"].append("clipping")
         if snr is not None and snr < 15:
             item["flags"].append("noisy")
-        if speech and speech < 3.0:  # /clone-voice refuses under 3 s
+        if speech < 3.0:  # /clone-voice refuses under 3 s; no speech at all is the shortest
             item["flags"].append("very_short")
         if cons_norm < 0.3:
             item["flags"].append("outlier")
-        item["recommended"] = score >= ANALYZE_SCORE_THRESHOLD
+        item["recommended"] = score >= ANALYZE_SCORE_THRESHOLD and "very_short" not in item["flags"]
         item["flags"] = sorted(set(item["flags"]))
 
 
