@@ -896,10 +896,14 @@ async def _stream(ws: WebSocket) -> None:
         await ws.send_json({"type": "error", "error": message})
         await ws.close(code=1011)
 
-    async def run(samples: list[np.ndarray]) -> Optional[dict]:
+    async def run(samples: list[np.ndarray], *, partial: bool = False) -> Optional[dict]:
+        """A transcript, or None once the stream is closed with an error. A partial that finds no slot raises Busy
+        instead: it is best effort, so the caller skips it and the stream, with its utterance, goes on."""
         try:
             return await run_transcription(np.concatenate(samples), SAMPLE_RATE, language, word_timestamps)
         except Busy:
+            if partial:
+                raise
             await send_error("busy: every transcription slot is taken")
         except RuntimeError as exc:
             if _model_failure(exc) is None:
@@ -978,7 +982,11 @@ async def _stream(ws: WebSocket) -> None:
             frames_in = len(utterance)
             if (frames_in - last_partial_frames) * frame_s >= STREAM_PARTIAL_S:
                 last_partial_frames = frames_in
-                result = await run(utterance)
+                try:
+                    result = await run(utterance, partial=True)
+                except Busy:
+                    logger.info("stream_partial_skipped_busy", frames=frames_in)
+                    continue  # the next partial, or the final, tries again
                 if result is None:
                     return
                 await ws.send_json({"type": "partial", "start": round(utt_start_frame * frame_s, 3), "text": result["text"]})
