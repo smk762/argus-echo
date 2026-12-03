@@ -249,6 +249,9 @@ class XttsEventHandler(AsyncEventHandler):
 
     async def _synthesize(self, synth: Synthesize) -> None:
         if not (synth.text or "").strip():
+            # Nothing to say: still an (empty) clip, since a client waits for AudioStop to end the synthesis.
+            await self.write_event(AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event())
+            await self.write_event(AudioStop(timestamp=0).event())
             return
 
         try:
