@@ -150,6 +150,17 @@ def test_unlimited_clip_reports_the_target(monkeypatch):
     assert report["warnings"] == []
 
 
+def test_unmeasurable_loudness_falls_back_to_peak_normalisation(monkeypatch):
+    _fake_pyloudnorm(monkeypatch, loud_in=float("-inf"))  # every block under pyloudnorm's -70 LUFS gate
+    report = {"applied": [], "warnings": []}
+    out = xs._normalise_loudness(np.full(1000, 0.0002, dtype=np.float32), 24000, report)
+    assert float(np.max(np.abs(out))) == pytest.approx(0.97, abs=1e-4)
+    assert (report["applied"], report["warnings"]) == (["peak_norm"], ["lufs_unmeasurable"])
+    silent = {"applied": [], "warnings": []}
+    assert not xs._normalise_loudness(np.zeros(1000, dtype=np.float32), 24000, silent).any()
+    assert silent["applied"] == []  # nothing to scale
+
+
 # ── 3d8723b629: no speech in any clip is under the minimum, not "unknown" ─────
 
 

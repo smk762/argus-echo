@@ -1561,14 +1561,15 @@ def _normalise_loudness(audio_np, sr: int, report: dict):
             report["lufs_out"] = round(float(PREPROCESS_TARGET_LUFS + limited_db), 1)
             report["gain_db"] = round(float(PREPROCESS_TARGET_LUFS - loud_in + limited_db), 1)
             report["applied"].append("lufs_norm")
-        else:
-            report["warnings"].append("lufs_unmeasurable")
+            return audio_np
+        # -inf: every block is under pyloudnorm's -70 LUFS gate (a very quiet clip)
+        report["warnings"].append("lufs_unmeasurable")
     except Exception as exc:
         report["warnings"].append(f"lufs_failed:{exc}")
-        peak = float(np.max(np.abs(audio_np))) if audio_np.size else 0.0
-        if peak > 0:
-            audio_np = (audio_np * (0.97 / peak)).astype(np.float32)
-            report["applied"].append("peak_norm")
+    peak = float(np.max(np.abs(audio_np))) if audio_np.size else 0.0
+    if peak > 0:
+        audio_np = (audio_np * (0.97 / peak)).astype(np.float32)
+        report["applied"].append("peak_norm")
     return audio_np
 
 
