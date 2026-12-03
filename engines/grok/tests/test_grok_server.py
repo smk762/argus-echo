@@ -1,5 +1,6 @@
 """The Grok engine against a fake api.x.ai (an httpx MockTransport): no key, GPU or network needed."""
 
+import asyncio
 import io
 import json
 import os
@@ -312,6 +313,74 @@ def test_every_route_gives_its_slot_back(xai, client):
     client.post("/synthesise", json={"text": "a"})
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
     assert client.get("/health").json()["busy"] is False
+
+
+class _TrackedStream(httpx.AsyncByteStream):
+    """An xAI response body that records being closed and can fail mid-read."""
+
+    def __init__(self, parts=(PCM,), fail: Exception | None = None):
+        self.parts, self.fail, self.closed = list(parts), fail, False
+
+    async def __aiter__(self):
+        for p in self.parts:
+            yield p
+        if self.fail is not None:
+            raise self.fail
+
+    async def aclose(self):
+        self.closed = True
+
+
+def test_a_client_gone_before_the_headers_gives_the_slot_and_connection_back(xai):
+    # The body generator never starts, so its finally can't be what releases the slot and xAI's response.
+    tracked = _TrackedStream()
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(200, stream=tracked)
+    body = json.dumps({"text": "a"}).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/synthesise/stream",
+        "raw_path": b"/synthesise/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    inbox = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return inbox.pop(0) if inbox else {"type": "http.disconnect"}
+
+    async def send(message):
+        raise OSError("client went away")
+
+    raised: list[BaseException] = []
+
+    async def run():
+        try:
+            await gs.app(scope, receive, send)
+        except BaseException as exc:  # the app may re-raise the send failure; only what it holds afterwards matters
+            raised.append(exc)
+        await gs._close_client()
+
+    asyncio.run(run())
+    assert all("client went away" in repr(exc) for exc in raised)
+    assert len(xai.seen) == 1
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+    assert tracked.closed
+
+
+def test_a_failed_read_of_xais_error_body_is_a_contract_error_and_closes_the_response(xai, client):
+    tracked = _TrackedStream(parts=(b'{"error": "ov',), fail=httpx.ReadError("connection dropped"))
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(500, stream=tracked)
+    r = client.post("/synthesise", json={"text": "a"})
+    assert r.status_code == 502 and "ReadError" in r.json()["error"]
+    assert tracked.closed
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
 
 
 def test_the_engine_takes_no_gpu_and_registers_with_no_broker():

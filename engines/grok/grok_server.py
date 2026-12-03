@@ -58,6 +58,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import numpy as np
 import structlog
@@ -344,10 +345,32 @@ async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     except httpx.HTTPError as exc:
         raise _transport_error(exc) from None
     if r.status_code != 200:
-        content = await r.aread()
-        await r.aclose()
+        try:
+            content = await r.aread()
+        except httpx.HTTPError as exc:
+            raise _transport_error(exc) from None
+        finally:
+            await r.aclose()
         raise _upstream_error(r, content, what="tts")
     return r
+
+
+class _RelayResponse(StreamingResponse):
+    """A StreamingResponse that runs ``on_close`` however the response ends.
+
+    A body generator's ``finally`` never runs if the generator is never started (the client goes before the headers
+    are sent), so what the stream holds (a slot, an open xAI response) is released here, around the whole response.
+    """
+
+    def __init__(self, content, *, on_close, **kwargs):
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_close()
 
 
 @asynccontextmanager
@@ -375,6 +398,17 @@ async def synthesise_stream(req: SynthesiseRequest):
         await slot.__aexit__(None, None, None)
         raise
 
+    released = False
+
+    async def release() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        await slot.__aexit__(None, None, None)  # no await inside: a cancelled scope can't interrupt it
+        with anyio.CancelScope(shield=True):
+            await upstream.aclose()  # back to the pool
+
     async def relay() -> AsyncIterator[bytes]:
         carry = b""  # an odd byte split across chunks waits for its other half
         n_bytes = 0
@@ -390,12 +424,10 @@ async def synthesise_stream(req: SynthesiseRequest):
             # The 200 is sent: a failure can only end the stream early.
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
         finally:
-            await upstream.aclose()  # back to the pool
-            await slot.__aexit__(None, None, None)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
     headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
-    return StreamingResponse(relay(), media_type="application/octet-stream", headers=headers)
+    return _RelayResponse(relay(), on_close=release, media_type="application/octet-stream", headers=headers)
 
 
 @app.post("/synthesise")
