@@ -537,6 +537,8 @@ class WavFallbackTest(TranscriptionsTest):
         dec.assert_not_called()
 
     def test_not_past_the_duration_cap(self):
+        # An allowed rate on purpose: open_audio refuses this clip for its length (TooLarge), and that refusal is
+        # final, never retried in ffmpeg. (An odd-rate clip is refused for its rate first; ffmpeg_decode caps that.)
         with mock.patch.object(stt_server, "MAX_SECONDS", 0.5), mock.patch.object(stt_server, "ffmpeg_decode") as dec:
             self.assertEqual(self.tx(audio_base64=b64(wav(seconds=1.0))).status_code, 413)
         dec.assert_not_called()
