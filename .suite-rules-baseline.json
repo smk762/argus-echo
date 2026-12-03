@@ -4,5 +4,29 @@
   "ruff": "0.15.16",
   "semgrep": "1.180.0"
  },
- "entries": []
+ "rules": [
+  "agpl-import",
+  "blocking-in-async",
+  "cortex-copy",
+  "handler-scans-all",
+  "handrolled-health",
+  "missing-timeout",
+  "model-call-bypass",
+  "peer-url-fallback",
+  "predictable-tmp",
+  "request-path-to-fs",
+  "request-url-outbound",
+  "service-peer-label",
+  "sibling-checkout-read",
+  "silent-except",
+  "token-compare"
+ ],
+ "entries": [
+  {
+   "rule": "peer-url-fallback",
+   "path": "engines/wyoming/tts_bridge.py",
+   "text": "XTTS_URL = (os.getenv(\"TTS_URL\") or os.getenv(\"XTTS_URL\") or \"http://xtts:8031\").rstrip(\"/\")",
+   "count": 2
+  }
+ ]
 }
