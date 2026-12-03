@@ -501,8 +501,8 @@ class IntakeTest(TranscriptionsTest):
             ):
                 r = send()
             self.assertEqual(r.status_code, 503)
-        self.assertIn("Retry-After", r.headers)
-        self.assertIn("decode", r.json()["error"])
+            self.assertIn("Retry-After", r.headers)
+            self.assertIn("decode", r.json()["error"])
         self.assertEqual(self.seen, [])
         self.assert_nothing_loaded()
 
