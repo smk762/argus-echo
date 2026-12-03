@@ -150,13 +150,29 @@ def test_every_engine_container_carries_the_discovery_labels() -> None:
         assert ':8031"' in block, f"{service}: argus.port must be the container port it publishes"
 
 
+def _peer_label_mark(service: str) -> re.Pattern:
+    """The not-a-peer mark, with its reason, on the service's own line. ``[ \\t]``, not ``\\s``: ``\\s`` matches a
+    newline, so a mark on the next line, or a bare mark followed by the next line, would pass."""
+    return re.compile(rf"^  {re.escape(service)}:[ \t]+# nosemgrep: service-peer-label[ \t]+\S", re.M)
+
+
 def test_a_wyoming_bridge_is_not_labelled_as_a_peer() -> None:
     # The bridges speak Wyoming and serve no /health, so a directory built from the labels must not list them.
     for service in ("wyoming-xtts", "wyoming-miso", "wyoming-qwen", "wyoming-grok", "wyoming-whisper"):
         assert "argus.peer" not in _compose_service(service)
         # argus-ci's service-peer-label rule needs the not-a-peer mark on the service's own line.
         compose = (ROOT / "compose.yaml").read_text()
-        assert re.search(rf"^  {service}:\s+# nosemgrep: service-peer-label\s+\S", compose, re.M), service
+        assert _peer_label_mark(service).search(compose), service
+
+
+def test_the_peer_label_mark_scan_bites() -> None:
+    mark = _peer_label_mark("wyoming-xtts")
+    assert mark.search("services:\n  wyoming-xtts:  # nosemgrep: service-peer-label -- speaks Wyoming\n    image: x\n")
+    for compose in (
+        "services:\n  wyoming-xtts:\n    # nosemgrep: service-peer-label -- speaks Wyoming\n    image: x\n",
+        "services:\n  wyoming-xtts:  # nosemgrep: service-peer-label\n    image: x\n",
+    ):
+        assert not mark.search(compose), compose
 
 
 def test_the_suite_file_mount_is_opt_in() -> None:
