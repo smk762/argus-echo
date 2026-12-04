@@ -16,7 +16,7 @@ from starlette.datastructures import UploadFile
 class _Mgr:
     """Counts leases; the work records whether its lease was still held while it ran."""
 
-    state = xs.TTSState.GPU
+    state = xs.ModelState.GPU
 
     def __init__(self) -> None:
         self.active = 0

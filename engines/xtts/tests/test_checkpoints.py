@@ -152,7 +152,7 @@ def test_names_that_escape_the_root_are_refused(client, mgr, name):
     r = client.post("/admin/load", json={"checkpoint": name}, headers=AUTH)
     assert r.status_code == 400, r.text
     assert "checkpoint" in r.json()["error"]
-    assert _FakeXtts.loads == [] and mgr.state == xs.TTSState.UNLOADED
+    assert _FakeXtts.loads == [] and mgr.state == xs.ModelState.UNLOADED
 
 
 def test_a_symlink_out_of_the_root_is_refused(client, coqui):
@@ -260,7 +260,7 @@ def test_a_failed_load_leaves_nothing_loaded_and_stock_selected(client, coqui, m
     _write_checkpoint(coqui.root / "broken")
     r = client.post("/admin/load", json={"checkpoint": "broken"}, headers=AUTH)
     assert r.status_code == 500 and "size mismatch" in r.json()["error"]
-    assert mgr.model is None and mgr.state == xs.TTSState.ERROR
+    assert mgr.model is None and mgr.state == xs.ModelState.ERROR
     assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
 
 
@@ -282,7 +282,7 @@ def test_a_lazy_reload_that_fails_falls_back_to_stock(client, coqui, mgr, monkey
         with pytest.raises(RuntimeError, match="unexpected EOF"):
             async with mgr.lease():
                 pass
-        assert mgr.state == xs.TTSState.ERROR
+        assert mgr.state == xs.ModelState.ERROR
         assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
         async with mgr.lease():  # the next request loads stock
             pass
@@ -392,7 +392,7 @@ class _Model:
 def speaking(client, mgr, torch_calls, monkeypatch):
     async def load():
         mgr._model = _Model(torch_calls)
-        mgr._state = xs.TTSState.CPU
+        mgr._state = xs.ModelState.CPU
 
     monkeypatch.setattr(mgr, "_do_load", load)
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key: f"http://s3/{key}")
@@ -621,7 +621,7 @@ def test_evict_and_promote_keep_the_weights_and_an_idle_reload_rehashes_to_the_s
         loaded = mgr.weights
         async with mgr.lease() as ran_on:
             assert ran_on == "cuda:0"
-        assert await mgr.evict() and mgr.state == xs.TTSState.CPU
+        assert await mgr.evict() and mgr.state == xs.ModelState.CPU
         async with mgr.lease() as ran_on:
             assert ran_on == "cuda:0"
         assert mgr.model.moves == ["cuda:0", "cpu", "cuda:0"]

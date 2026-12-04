@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 class _Mgr:
     """A manager whose lease reports the GPU and never touches a model."""
 
-    state = xs.TTSState.GPU
+    state = xs.ModelState.GPU
     weights = {"checkpoint": None, "files": None}
     active = 0
     _last_used = 0.0

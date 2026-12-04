@@ -105,6 +105,20 @@ class QuickMetricsTest(unittest.TestCase):
         self.assertEqual(m["speech_seconds"], 2.0)
 
 
+class AnalyzeClipsTest(unittest.TestCase):
+    def test_a_clip_whose_snr_could_not_be_measured_ranks_last(self):
+        # argus_cortex.clamp01(nan) is 0.0; the old _clamp01 gave 1.0, so the clip ranked as the cleanest one.
+        good = {"flags": [], "raw_seconds": 8.0, "peak": 0.5, "clip_ratio": 0.0, "speech_seconds": 8.0}
+
+        def metrics(path):
+            return {**good, "flags": [], "snr_db": float("nan") if path == "nan" else 30.0}
+
+        with mock.patch.object(srv, "_quick_clip_metrics", side_effect=metrics):
+            out = srv._analyze_clips(["good1", "nan", "good2"], ["good1", "nan", "good2"])
+        self.assertEqual(out["order"][-1], 1)
+        self.assertLess(out["clips"][1]["score"], out["clips"][0]["score"])
+
+
 class FitContextTest(unittest.TestCase):
     def test_overlong_reference_is_refused_without_request_context(self):
         gen = _stub_generator()

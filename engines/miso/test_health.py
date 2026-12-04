@@ -39,7 +39,7 @@ class HealthTest(unittest.TestCase):
         self.assertIs(body["busy"], False)
 
     def test_loading_is_still_503_with_the_body_it_always_had(self):
-        with mock.patch.object(srv._mgr, "_state", srv.TTSState.LOADING):
+        with mock.patch.object(srv._mgr, "_state", srv.ModelState.LOADING):
             r = TestClient(srv.app).get("/health")
         self.assertEqual((r.status_code, r.json()), (503, {"status": "loading"}))
 
@@ -53,7 +53,7 @@ class HealthTest(unittest.TestCase):
         self.assertLessEqual(FIELDS_BEFORE_SERVICE_HEALTH, set(body))
 
     def test_a_failed_load_is_degraded_and_still_200(self):
-        with mock.patch.object(srv._mgr, "_state", srv.TTSState.ERROR):
+        with mock.patch.object(srv._mgr, "_state", srv.ModelState.ERROR):
             r = TestClient(srv.app).get("/health")
         self.assertEqual(r.status_code, 200)  # argus-iris raises on anything else
         body = r.json()

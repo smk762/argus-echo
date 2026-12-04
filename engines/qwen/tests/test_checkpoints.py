@@ -29,7 +29,8 @@ from argus_cortex.hashing import sha256_hex  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import tts_server  # noqa: E402
-from tts_server import TTSModelManager, TTSState  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
+from tts_server import TTSModelManager  # noqa: E402
 
 TOKEN = "s3cret"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -147,7 +148,7 @@ class AdminLoadTests(CheckpointTestCase):
             r = self.load(name)
             self.assertEqual(r.status_code, 400, (name, r.text))
         self.assertEqual(self.loads, [])
-        self.assertEqual(self.mgr.state, TTSState.UNLOADED)
+        self.assertEqual(self.mgr.state, ModelState.UNLOADED)
 
     def test_missing_and_wrong_format_checkpoints(self):
         self.assertEqual(self.load("nope").status_code, 404)
@@ -242,7 +243,7 @@ class AdminLoadTests(CheckpointTestCase):
         self.assertIn("loading state_dict", r.json()["error"])
         self.assertIsNone(self.mgr.base_model)  # loaded before the failure, then freed
         self.assertIsNone(self.mgr.custom_model)
-        self.assertEqual(self.mgr.state, TTSState.ERROR)
+        self.assertEqual(self.mgr.state, ModelState.ERROR)
         self.assertEqual(self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None})
 
     def test_a_lazy_reload_that_fails_falls_back_to_stock(self):
@@ -261,7 +262,7 @@ class AdminLoadTests(CheckpointTestCase):
         with mock.patch.object(fake, "from_pretrained", from_pretrained):
             with self.assertRaisesRegex(RuntimeError, "unexpected EOF"):
                 self.lease_once()
-            self.assertEqual(self.mgr.state, TTSState.ERROR)
+            self.assertEqual(self.mgr.state, ModelState.ERROR)
             self.assertEqual(
                 self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None}
             )
@@ -281,7 +282,7 @@ class AdminLoadTests(CheckpointTestCase):
         with mock.patch.object(self.mgr, "_move_to_device", broken), mock.patch.object(tts_server, "DEVICE", "cuda:0"):
             with self.assertRaises(RuntimeError):
                 asyncio.run(self.mgr.demote_to_cpu())
-        self.assertEqual(self.mgr.state, TTSState.ERROR)
+        self.assertEqual(self.mgr.state, ModelState.ERROR)
         self.assertIsNone(self.mgr.base_model)
         self.assertEqual(self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None})
 
@@ -530,9 +531,9 @@ class FingerprintTests(CheckpointTestCase):
         with mock.patch.object(tts_server, "DEVICE", "cuda:0"), \
                 mock.patch.object(tts_server, "_sha256", lambda p: hashed.append(p) or real(p)):
             asyncio.run(self.mgr.demote_to_cpu())
-            self.assertEqual(self.mgr.state, TTSState.CPU)
+            self.assertEqual(self.mgr.state, ModelState.CPU)
             self.lease_once()  # promotes the same models back
-            self.assertEqual(self.mgr.state, TTSState.GPU)
+            self.assertEqual(self.mgr.state, ModelState.GPU)
             self.assertEqual(self.mgr.weights, loaded)
             self.assertEqual(hashed, [])  # moved, not reloaded
             self.assertEqual(len(self.loads), 2)

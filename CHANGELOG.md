@@ -3,6 +3,19 @@
 ## [Unreleased]
 
 ### Changed
+- **argus-cortex `>=0.19,<0.20`** for the package and every engine (#78); the XTTS and Qwen images and Grok's
+  requirements pin `argus-cortex==0.19.0`. The engines drop their copies for cortex's shared versions:
+  `TTSState` (Miso, XTTS, Qwen) and `State` (Whisper) become `argus_cortex.ModelState`, `_clamp01` (Miso, XTTS,
+  Qwen) becomes `argus_cortex.clamp01`, and `_env_int` (Whisper, Grok) becomes `argus_cortex.settings.get_int`.
+  The wire is unchanged (`model_state` is still `state.value`), but two behaviours move:
+  - In clip analysis, a reference clip whose SNR or XTTS consistency can't be measured (NaN) now scores 0 on that
+    measure and ranks lowest; the copy gave it 1, so it ranked as the cleanest clip.
+  - An integer setting that isn't an integer (`STT_CONCURRENCY=two`, `GROK_MAX_CHARS=abc`) logs a warning naming
+    the variable and uses the default, instead of failing at import. The `max(1, ...)` bounds still apply.
+
+  cortex 0.19 also changes how the suite file reads quoted values (`KEY="abc" # note` is now `abc`, and a value
+  holding its own quote character is a bad line, read as unset): check a suite file with quoted values when you
+  upgrade.
 - **Grok reuses its connections to xAI.** One pooled client serves every request, and idle connections are kept
   for `GROK_KEEPALIVE_S` (default 300), so a request no longer pays for a DNS lookup and a TLS handshake. Measured
   on a host whose first DNS resolver times out: first audio in 0.44–0.56 s instead of 4.5 s. The key is still read

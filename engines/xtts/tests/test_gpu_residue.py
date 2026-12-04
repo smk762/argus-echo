@@ -74,7 +74,7 @@ def test_unload_releases_the_cache(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", _fake_torch(calls))
     mgr = xs.XTTSModelManager()
     mgr._model = _Model()
-    mgr._state = xs.TTSState.CPU
+    mgr._state = xs.ModelState.CPU
     assert asyncio.run(mgr.unload())
     assert mgr.model is None
     assert calls == ["clear_cublas", "empty_cache"]

@@ -87,7 +87,6 @@ import contextlib
 import hashlib
 import random
 from contextlib import asynccontextmanager
-from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import quote, urlsplit
@@ -97,6 +96,7 @@ from argus_cortex.auth import bearer
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
 from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
 from starlette.requests import HTTPConnection, Request
 from fastapi import Depends, FastAPI, File, Form, UploadFile
@@ -188,14 +188,6 @@ _STREAM_PUT_POLL_S = 0.5    # producer/consumer poll slice for disconnect checks
 _STREAM_STALL_TIMEOUT_S = 300.0  # give up on a consumer that takes nothing this long
 
 # ── GPU memory lifecycle ─────────────────────────────────────────────────────
-
-
-class TTSState(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
 
 
 class GpuUnavailable(RuntimeError):
@@ -507,7 +499,7 @@ class XTTSModelManager:
     def __init__(self) -> None:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
-        self._state = TTSState.UNLOADED
+        self._state = ModelState.UNLOADED
         self._error: Optional[str] = None
         self._model = None
         self._config = None
@@ -539,7 +531,7 @@ class XTTSModelManager:
         self._weights_fingerprint = _fingerprint(files)
 
     @property
-    def state(self) -> TTSState:
+    def state(self) -> ModelState:
         return self._state
 
     @property
@@ -566,7 +558,7 @@ class XTTSModelManager:
 
     @property
     def is_ready(self) -> bool:
-        return self._state in (TTSState.CPU, TTSState.GPU)
+        return self._state in (ModelState.CPU, ModelState.GPU)
 
     def _stock_paths(self) -> tuple[str, Optional[str], str]:
         """``(checkpoint_dir, checkpoint_path, config_path)`` of the stock model, downloaded if it isn't cached."""
@@ -659,7 +651,7 @@ class XTTSModelManager:
         try:
             await asyncio.to_thread(self._load_to_cpu)
         except BaseException as exc:
-            self._state = TTSState.ERROR
+            self._state = ModelState.ERROR
             self._error = str(exc) or type(exc).__name__
             if self._checkpoint is not None:
                 logger.error(
@@ -670,10 +662,10 @@ class XTTSModelManager:
                 self._set_weight_files(None)
             logger.error("xtts_load_failed", error=self._error)
             raise
-        self._state = TTSState.CPU
+        self._state = ModelState.CPU
         self._error = None
 
-    async def _do_move(self, device: str, state: TTSState) -> None:
+    async def _do_move(self, device: str, state: ModelState) -> None:
         await asyncio.to_thread(self._move_to_device, device)
         self._state = state
 
@@ -706,20 +698,20 @@ class XTTSModelManager:
         Raises unless the model is then resident, so a lease never gets None. Within ``XTTS_OOM_RETRY_AFTER_S`` of
         a promotion that ran out of memory it raises GpuUnavailable without trying, unless *retry_now*."""
         await self._await_transition()
-        if self._state == TTSState.GPU and self._model is not None:
+        if self._state == ModelState.GPU and self._model is not None:
             return
 
-        if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-            self._state = TTSState.LOADING
+        if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+            self._state = ModelState.LOADING
             await self._run_transition(self._do_load())
 
-        if self._state == TTSState.CPU:
+        if self._state == ModelState.CPU:
             if DEVICE.startswith("cuda"):
                 if not retry_now and time.monotonic() < self._gpu_refused_until:
                     raise GpuUnavailable(f"{self._gpu_refused_reason} (not retried for {OOM_RETRY_AFTER_S}s)")
                 logger.info("xtts_promoting_to_gpu", device=DEVICE)
                 try:
-                    await self._run_transition(self._do_move(DEVICE, TTSState.GPU))
+                    await self._run_transition(self._do_move(DEVICE, ModelState.GPU))
                 except GpuUnavailable as exc:
                     self._gpu_refused_until = time.monotonic() + OOM_RETRY_AFTER_S
                     self._gpu_refused_reason = str(exc)
@@ -727,24 +719,24 @@ class XTTSModelManager:
                 self._gpu_refused_until = 0.0
                 logger.info("xtts_on_gpu")
             else:
-                self._state = TTSState.GPU  # CPU-only: treat as ready
+                self._state = ModelState.GPU  # CPU-only: treat as ready
 
-        if self._state != TTSState.GPU or self._model is None:
+        if self._state != ModelState.GPU or self._model is None:
             raise RuntimeError(f"xtts model not ready (state {self._state.value})")
 
     async def _ensure_loaded_locked(self) -> None:
         """Load to CPU if nothing is resident; a model already on the GPU stays there.
         Caller holds ``_lock``."""
         await self._await_transition()
-        if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-            self._state = TTSState.LOADING
+        if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+            self._state = ModelState.LOADING
             await self._run_transition(self._do_load())
-        if self._state not in (TTSState.CPU, TTSState.GPU) or self._model is None:
+        if self._state not in (ModelState.CPU, ModelState.GPU) or self._model is None:
             raise RuntimeError(f"xtts model not ready (state {self._state.value})")
 
     def _cpu_work_in_flight(self) -> bool:
         """Leases are held on a model on the CPU of a GPU deployment: moving it would break that work."""
-        return DEVICE.startswith("cuda") and self._state == TTSState.CPU and self._active > 0
+        return DEVICE.startswith("cuda") and self._state == ModelState.CPU and self._active > 0
 
     def _arm_evict_if_unleased(self) -> None:
         """After a failed acquire or promotion: a model left loaded with nothing in flight still gets its idle
@@ -811,7 +803,7 @@ class XTTSModelManager:
             self._active += 1
             self._last_used = time.time()
             self._cancel_evict()
-            return "cpu" if DEVICE.startswith("cuda") and self._state == TTSState.CPU else DEVICE
+            return "cpu" if DEVICE.startswith("cuda") and self._state == ModelState.CPU else DEVICE
 
     def release(self) -> None:
         """Drop a lease (event-loop thread only). The idle timer starts from
@@ -837,12 +829,12 @@ class XTTSModelManager:
                 logger.info("xtts_demote_deferred", active=self._active)
                 return False
             await self._await_transition()
-            if self._state != TTSState.GPU:
+            if self._state != ModelState.GPU:
                 return False
             if DEVICE == "cpu":
                 return False
             logger.info("xtts_demoting_to_cpu")
-            await self._run_transition(self._do_move("cpu", TTSState.CPU))
+            await self._run_transition(self._do_move("cpu", ModelState.CPU))
             logger.info("xtts_on_cpu")
             return True
 
@@ -873,7 +865,7 @@ class XTTSModelManager:
                 logger.info("xtts_checkpoint_dropped", checkpoint=self._checkpoint[0])
                 self._checkpoint = None
                 self._set_weight_files(None)
-            self._state = TTSState.UNLOADED
+            self._state = ModelState.UNLOADED
             logger.info("xtts_fully_unloaded")
             return True
 
@@ -901,7 +893,7 @@ class XTTSModelManager:
             self._free_locked()
             self._checkpoint = checkpoint
             self._set_weight_files(None)
-            self._state = TTSState.LOADING
+            self._state = ModelState.LOADING
             await self._run_transition(self._do_load())
             self._last_used = time.time()
             if self._active == 0:
@@ -921,7 +913,7 @@ class XTTSModelManager:
         try:
             # On a CPU-only device "GPU" is the resident state: it gets this
             # keep-alive, then unloads from it.
-            if self._state == TTSState.GPU:
+            if self._state == ModelState.GPU:
                 # A negative keep-alive pins the resident model. It skips only
                 # this step: a model evicted to the CPU still gets the CPU stage (#52).
                 if self.keep_alive_gpu < 0:
@@ -930,13 +922,13 @@ class XTTSModelManager:
                     await asyncio.sleep(self.keep_alive_gpu)
                     if time.time() - self._last_used < self.keep_alive_gpu:
                         return
-                if self._state == TTSState.GPU and DEVICE != "cpu":
+                if self._state == ModelState.GPU and DEVICE != "cpu":
                     # A held lease defers this; release() re-arms the timer.
                     if not await self.demote_to_cpu():
                         return
-            elif self._state != TTSState.CPU:
+            elif self._state != ModelState.CPU:
                 return
-            if self._active > 0 or self._state not in (TTSState.CPU, TTSState.GPU):
+            if self._active > 0 or self._state not in (ModelState.CPU, ModelState.GPU):
                 return
 
             if self.keep_alive_cpu < 0:
@@ -1283,7 +1275,7 @@ def _run_inference(text: str, language: str, gpt, spk, speed: float, seed: Optio
 @app.post("/synthesise")
 async def synthesise(req: SynthesiseRequest):
     """Generate speech, upload WAV to S3, return the public URL."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     t_req = time.monotonic()
@@ -1369,7 +1361,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM as it is generated (XTTS
     inference_stream). The client concatenates chunks; the trailing
     `X-Sample-Rate`/`X-Audio-Format` headers describe the byte layout."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     speed = req.speed if req.speed and req.speed > 0 else 1.0
@@ -1715,10 +1707,6 @@ def _conditioning_latents(paths: list[str]):
 # ── Clip scoring / ranking ────────────────────────────────────────────────────
 
 
-def _clamp01(x: float) -> float:
-    return max(0.0, min(1.0, x))
-
-
 def _quick_clip_metrics(path: str) -> dict:
     """Lightweight per-clip metrics for scoring — no denoise/LUFS/file writes.
 
@@ -1870,18 +1858,18 @@ def _score_clips(items: list[dict]) -> None:
             item["flags"] = sorted(set(item["flags"]))
             continue
         snr = item.get("snr_db")
-        q_snr = _clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
+        q_snr = clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
         speech = item.get("speech_seconds") or 0.0
-        q_dur = _clamp01(speech / 6.0)
-        q_clip = 1.0 - _clamp01((item.get("clip_ratio") or 0.0) / 0.02)
+        q_dur = clamp01(speech / 6.0)
+        q_clip = 1.0 - clamp01((item.get("clip_ratio") or 0.0) / 0.02)
         quality = 0.4 * q_snr + 0.35 * q_dur + 0.25 * q_clip
 
         cons = item.get("consistency")
-        cons_norm = _clamp01((cons - 0.5) / 0.45) if cons is not None else 0.0
+        cons_norm = clamp01((cons - 0.5) / 0.45) if cons is not None else 0.0
 
         score = round((0.65 * quality + 0.35 * cons_norm) * 100)
         item["score"] = score
-        item["_anchor"] = 0.45 * quality + 0.3 * cons_norm + 0.25 * _clamp01(speech / float(GPT_COND_LEN))
+        item["_anchor"] = 0.45 * quality + 0.3 * cons_norm + 0.25 * clamp01(speech / float(GPT_COND_LEN))
 
         if (item.get("clip_ratio") or 0.0) > 0.01:
             item["flags"].append("clipping")
@@ -1921,7 +1909,7 @@ async def _save_clips(clips: list[UploadFile], raw_paths: list[str]) -> None:
 @app.post("/analyze-clips")
 async def analyze_clips(audio: list[UploadFile] = File(...)):
     """Score candidate clips and recommend a subset + ordering (no clone made)."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     clips = audio if isinstance(audio, list) else [audio]
@@ -2019,7 +2007,7 @@ async def clone_voice(
     """
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     clips = audio if isinstance(audio, list) else [audio]
@@ -2525,7 +2513,7 @@ async def import_clone(
 @app.get("/speakers")
 async def list_speakers():
     """List built-in XTTS studio speakers."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     async with _mgr.lease():
@@ -2563,7 +2551,7 @@ async def _health_unready() -> Optional[dict]:
     model loads, and the engine's fields with ``"status": "gpu_error"`` after a fatal CUDA error (that fails the
     container healthcheck, so the worker is recycled; argus-proof reads it as "needs a restart"). These are the
     bodies XTTS has always sent, not ServiceHealth."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return {"status": "loading"}
     if _gpu_fault is not None:
         return {"status": "gpu_error", "capabilities": ["tts"], **await _health_fields(), "error": _gpu_fault}
@@ -2572,7 +2560,7 @@ async def _health_unready() -> Optional[dict]:
 
 async def _model_check() -> DependencyCheck:
     """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
-    failed = _mgr.state == TTSState.ERROR
+    failed = _mgr.state == ModelState.ERROR
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
@@ -2664,7 +2652,7 @@ def _resident_gpu() -> dict:
         # The process holds a CUDA context (a few hundred MB that torch can't see or free; only a restart returns it).
         # With the model off the GPU, reserved_mb is ~0 and the context is what iris measures as left (#22).
         "cuda_context": context,
-        "loaded": _mgr.state in (TTSState.CPU, TTSState.GPU),
+        "loaded": _mgr.state in (ModelState.CPU, ModelState.GPU),
         "model_state": _mgr.state.value,
         "idle_s": _idle_s(),
         "free_vram_mb": _free_vram_mb(),
@@ -2695,7 +2683,7 @@ async def admin_evict():
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
     """Fully unload the model from memory (GPU + CPU). A loaded checkpoint is dropped too: the next load is stock."""
-    was_loaded = _mgr.state in (TTSState.CPU, TTSState.GPU)
+    was_loaded = _mgr.state in (ModelState.CPU, ModelState.GPU)
     if not await _mgr.unload(to_stock=True):
         return JSONResponse(
             status_code=409,

@@ -22,7 +22,8 @@ if "torch" not in sys.modules:
     sys.modules["torch"] = _torch
 
 import tts_server  # noqa: E402
-from tts_server import TTSModelManager, TTSState  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
+from tts_server import TTSModelManager  # noqa: E402
 
 
 class FakeInner:
@@ -48,7 +49,7 @@ def _manager(gpu: float, cpu: float) -> TTSModelManager:
     mgr.keep_alive_cpu = cpu
     mgr._base_model = FakeWrapper()
     mgr._custom_model = FakeWrapper()
-    mgr._state = TTSState.GPU
+    mgr._state = ModelState.GPU
     return mgr
 
 
@@ -94,7 +95,7 @@ class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
 
         t = asyncio.create_task(gen())
         await _until(started.is_set)
-        self.assertEqual(mgr.state, TTSState.LOADING)
+        self.assertEqual(mgr.state, ModelState.LOADING)
         t.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await t
@@ -108,10 +109,10 @@ class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
         await self._cancel_mid_load(mgr, started)
 
         release.set()
-        await _until(lambda: mgr.state == TTSState.GPU)
+        await _until(lambda: mgr.state == ModelState.GPU)
         self.assertTrue(mgr.is_ready)
         # Nobody is left to arm eviction: the load did, so the models leave the GPU.
-        await _until(lambda: mgr.state == TTSState.UNLOADED)
+        await _until(lambda: mgr.state == ModelState.UNLOADED)
 
     async def test_request_during_orphaned_load_waits_for_it(self):
         mgr = TTSModelManager()
@@ -129,7 +130,7 @@ class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         model, state = await asyncio.wait_for(t, 2)
         self.assertIsNotNone(model)
-        self.assertEqual(state, TTSState.GPU)
+        self.assertEqual(state, ModelState.GPU)
 
     async def test_unload_during_orphaned_load_waits_then_frees(self):
         mgr = TTSModelManager()
@@ -142,7 +143,7 @@ class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(u.done())
         release.set()
         await asyncio.wait_for(u, 2)
-        self.assertEqual(mgr.state, TTSState.UNLOADED)
+        self.assertEqual(mgr.state, ModelState.UNLOADED)
         self.assertIsNone(mgr.base_model)
 
     async def test_cancelled_load_that_fails_lands_in_error_and_retries(self):
@@ -150,13 +151,13 @@ class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
         started, release = _blocking_load(mgr, fail=True)
         await self._cancel_mid_load(mgr, started)
         release.set()
-        await _until(lambda: mgr.state == TTSState.ERROR)
+        await _until(lambda: mgr.state == ModelState.ERROR)
         self.assertEqual(mgr._error, "boom")
 
         started, release = _blocking_load(mgr)
         release.set()
         async with mgr.use():
-            self.assertEqual(mgr.state, TTSState.GPU)
+            self.assertEqual(mgr.state, ModelState.GPU)
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
@@ -166,11 +167,11 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         base = mgr.base_model
         async with mgr.use():
             await _spin()
-            self.assertEqual(mgr.state, TTSState.GPU)
+            self.assertEqual(mgr.state, ModelState.GPU)
             self.assertIs(mgr.base_model, base)
             self.assertEqual(base.model.moves, [])
         await _spin()
-        self.assertEqual(mgr.state, TTSState.UNLOADED)
+        self.assertEqual(mgr.state, ModelState.UNLOADED)
         self.assertEqual([str(d) for d in base.model.moves], ["cpu"])
 
     async def test_unload_and_demote_wait_for_generation(self):
@@ -179,18 +180,18 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
             demote = asyncio.create_task(mgr.demote_to_cpu())
             await _spin()
             self.assertFalse(demote.done())
-            self.assertEqual(mgr.state, TTSState.GPU)
+            self.assertEqual(mgr.state, ModelState.GPU)
         await asyncio.wait_for(demote, 1)
-        self.assertEqual(mgr.state, TTSState.CPU)
+        self.assertEqual(mgr.state, ModelState.CPU)
 
-        mgr._state = TTSState.GPU
+        mgr._state = ModelState.GPU
         async with mgr.use():
             unload = asyncio.create_task(mgr.unload())
             await _spin()
             self.assertFalse(unload.done())
             self.assertIsNotNone(mgr.custom_model)
         await asyncio.wait_for(unload, 1)
-        self.assertEqual(mgr.state, TTSState.UNLOADED)
+        self.assertEqual(mgr.state, ModelState.UNLOADED)
 
     async def test_last_used_updated_on_release_and_timer_starts_then(self):
         mgr = _manager(gpu=0.05, cpu=-1)
@@ -199,9 +200,9 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
             started = mgr._last_used
         self.assertGreater(mgr._last_used, started)
         await _spin(0.02)
-        self.assertEqual(mgr.state, TTSState.GPU)
+        self.assertEqual(mgr.state, ModelState.GPU)
         await _spin(0.08)
-        self.assertEqual(mgr.state, TTSState.CPU)
+        self.assertEqual(mgr.state, ModelState.CPU)
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
@@ -211,7 +212,7 @@ class KeepAliveTests(unittest.IsolatedAsyncioTestCase):
             mgr = _manager(gpu=-1, cpu=cpu)
             await mgr.ensure_gpu()
             await _spin()
-            self.assertEqual(mgr.state, TTSState.GPU, f"cpu={cpu}")
+            self.assertEqual(mgr.state, ModelState.GPU, f"cpu={cpu}")
             self.assertIsNotNone(mgr.base_model)
 
     async def test_cpu_stage_after_demotion(self):
@@ -219,9 +220,9 @@ class KeepAliveTests(unittest.IsolatedAsyncioTestCase):
         async with mgr.use():
             pass
         await _spin(0.05)
-        self.assertEqual(mgr.state, TTSState.CPU)
+        self.assertEqual(mgr.state, ModelState.CPU)
         await _spin(0.06)
-        self.assertEqual(mgr.state, TTSState.UNLOADED)
+        self.assertEqual(mgr.state, ModelState.UNLOADED)
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
@@ -231,23 +232,23 @@ class EvictCpuStageTests(unittest.IsolatedAsyncioTestCase):
     async def test_evict_with_gpu_pinned_unloads_after_cpu_keep_alive(self):
         mgr = _manager(gpu=-1, cpu=0.05)
         await mgr.demote_to_cpu()
-        self.assertEqual(mgr.state, TTSState.CPU)
+        self.assertEqual(mgr.state, ModelState.CPU)
         await _spin(0.02)
-        self.assertEqual(mgr.state, TTSState.CPU)
+        self.assertEqual(mgr.state, ModelState.CPU)
         await _spin(0.08)
-        self.assertEqual(mgr.state, TTSState.UNLOADED)
+        self.assertEqual(mgr.state, ModelState.UNLOADED)
 
     async def test_evict_with_zero_cpu_keep_alive_unloads_at_once(self):
         mgr = _manager(gpu=120, cpu=0)
         await mgr.demote_to_cpu()
         await _spin(0.02)
-        self.assertEqual(mgr.state, TTSState.UNLOADED)
+        self.assertEqual(mgr.state, ModelState.UNLOADED)
 
     async def test_evict_with_negative_cpu_keep_alive_stays_on_cpu(self):
         mgr = _manager(gpu=-1, cpu=-1)
         await mgr.demote_to_cpu()
         await _spin()
-        self.assertEqual(mgr.state, TTSState.CPU)
+        self.assertEqual(mgr.state, ModelState.CPU)
         self.assertIsNotNone(mgr.base_model)
 
     async def test_use_during_the_cpu_stage_cancels_the_unload(self):
@@ -255,13 +256,13 @@ class EvictCpuStageTests(unittest.IsolatedAsyncioTestCase):
         await mgr.demote_to_cpu()
         async with mgr.use():
             await _spin(0.08)
-            self.assertEqual(mgr.state, TTSState.GPU)
+            self.assertEqual(mgr.state, ModelState.GPU)
         await _spin(0.08)
-        self.assertEqual(mgr.state, TTSState.GPU)
+        self.assertEqual(mgr.state, ModelState.GPU)
 
     async def test_evict_when_not_on_gpu_arms_nothing(self):
         mgr = _manager(gpu=-1, cpu=0)
-        mgr._state = TTSState.UNLOADED
+        mgr._state = ModelState.UNLOADED
         await mgr.demote_to_cpu()
         self.assertIsNone(mgr._evict_task)
 
@@ -296,12 +297,12 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
             await t
         release.set()
         await _until(lambda: str(mgr.base_model.model.device) == "cpu")
-        await _until(lambda: mgr.state == TTSState.CPU)
+        await _until(lambda: mgr.state == ModelState.CPU)
 
     async def test_cancelled_promote_still_lands_on_gpu(self):
         mgr = _manager(gpu=-1, cpu=-1)
         mgr._move_to_device("cpu")
-        mgr._state = TTSState.CPU
+        mgr._state = ModelState.CPU
         started, release = _blocking_move(mgr)
 
         async def gen():
@@ -315,7 +316,7 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
             await t
         release.set()
         await _until(lambda: str(mgr.base_model.model.device) == "cuda:0")
-        await _until(lambda: mgr.state == TTSState.GPU)
+        await _until(lambda: mgr.state == ModelState.GPU)
 
     async def test_request_after_cancelled_demote_promotes_again(self):
         mgr = _manager(gpu=-1, cpu=-1)
@@ -328,7 +329,7 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await _until(lambda: str(mgr.base_model.model.device) == "cpu")
         async with mgr.use():
-            self.assertEqual(mgr.state, TTSState.GPU)
+            self.assertEqual(mgr.state, ModelState.GPU)
             self.assertEqual(str(mgr.base_model.model.device), "cuda:0")
 
     async def test_cancelled_demote_still_runs_the_cpu_stage(self):
@@ -340,7 +341,7 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await t
         release.set()
-        await _until(lambda: mgr.state == TTSState.UNLOADED)
+        await _until(lambda: mgr.state == ModelState.UNLOADED)
 
 
 class CloneVoiceTests(unittest.TestCase):
@@ -372,7 +373,7 @@ class CloneVoiceTests(unittest.TestCase):
         async def fake_leased(audio, reference_text, companion_id, s3_key, voice_name=""):
             return {"voice_clone_id": s3_key}
 
-        tts_server._mgr._state = TTSState.GPU
+        tts_server._mgr._state = ModelState.GPU
         try:
             for exists_val, data in ((False, {}), (True, {"replace": "true"})):
                 with mock.patch.object(tts_server, "_s3_object_exists", return_value=exists_val), \
@@ -381,7 +382,7 @@ class CloneVoiceTests(unittest.TestCase):
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["voice_clone_id"], "voice_clones/Bob-2/prompt.pt")
         finally:
-            tts_server._mgr._state = TTSState.UNLOADED
+            tts_server._mgr._state = ModelState.UNLOADED
             tts_server._mgr._idle.set()
 
     def test_concurrent_clones_of_one_id_are_serialised(self):
@@ -409,14 +410,14 @@ class CloneVoiceTests(unittest.TestCase):
                     c.post("/clone-voice", files=files, data={"companion_id": "bob"}) for _ in range(2)
                 ))
 
-        tts_server._mgr._state = TTSState.GPU
+        tts_server._mgr._state = ModelState.GPU
         try:
             with mock.patch.object(tts_server, "_s3_object_exists", side_effect=exists), \
                     mock.patch.object(tts_server, "_clone_voice_leased", side_effect=fake_leased):
                 codes = sorted(r.status_code for r in asyncio.run(run()))
             self.assertEqual(codes, [200, 409])
         finally:
-            tts_server._mgr._state = TTSState.UNLOADED
+            tts_server._mgr._state = ModelState.UNLOADED
             tts_server._mgr._idle.set()
 
 
@@ -581,17 +582,17 @@ class FailedTransitionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             async with mgr.use():
                 pass
-        self.assertEqual(mgr.state, TTSState.ERROR)
+        self.assertEqual(mgr.state, ModelState.ERROR)
         self.assertIsNone(mgr.base_model)
         self.assertIsNone(mgr.custom_model)
 
         async with mgr.use():
-            self.assertEqual(mgr.state, TTSState.GPU)
+            self.assertEqual(mgr.state, ModelState.GPU)
         self.assertEqual(seen_on_entry, [None, None])  # the retry did not load beside an old copy
 
     async def test_failed_promotion_frees_the_models(self):
         mgr = _manager(gpu=-1, cpu=-1)
-        mgr._state = TTSState.CPU
+        mgr._state = ModelState.CPU
 
         def move(device):
             raise RuntimeError("CUDA out of memory")
@@ -601,7 +602,7 @@ class FailedTransitionTests(unittest.IsolatedAsyncioTestCase):
             async with mgr.use():
                 pass
         self.assertEqual(mgr._in_use, 0)
-        self.assertEqual(mgr.state, TTSState.ERROR)  # not "cpu" with weights half on the GPU
+        self.assertEqual(mgr.state, ModelState.ERROR)  # not "cpu" with weights half on the GPU
         self.assertIsNone(mgr.base_model)
         self.assertIsNone(mgr.custom_model)
         self.assertFalse(mgr.is_ready)
@@ -621,13 +622,13 @@ class FailedTransitionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(task.exception())  # not an unretrieved task exception
             events = [c.args[0] for c in log.error.call_args_list]
         self.assertIn("tts_eviction_failed", events)
-        self.assertEqual(mgr.state, TTSState.ERROR)
+        self.assertEqual(mgr.state, ModelState.ERROR)
         self.assertIsNone(mgr.base_model)
 
 
 class _Models:
     def __init__(self, base=None, custom=None):
-        self.base_model, self.custom_model, self.state = base, custom, TTSState.GPU
+        self.base_model, self.custom_model, self.state = base, custom, ModelState.GPU
 
 
 class GenerationErrorTests(unittest.TestCase):
