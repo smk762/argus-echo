@@ -517,11 +517,6 @@ class StreamTest(EngineTest):
                     self.assertEqual(ws2.receive_json()["type"], "error")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
 class IntSettingTest(unittest.TestCase):
     """The integer settings go through argus_cortex.settings.get_int: a value that is not an integer is the default
     (logged by name, never by value) instead of a crash at import, and the max(1, ...) bounds still hold."""
@@ -538,6 +533,11 @@ class IntSettingTest(unittest.TestCase):
         self.assertNotIn("five-ish", r.stdout + r.stderr)
 
 
+if __name__ == "__main__":
+    unittest.main()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
 class RealFfmpegTranscribeTest(EngineTest):
     def test_a_browser_webm_opus_recording_is_transcribed(self):
         webm = subprocess.run(
