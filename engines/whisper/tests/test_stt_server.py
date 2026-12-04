@@ -221,7 +221,7 @@ class TranscribeTest(EngineTest):
         with mock.patch.object(stt_server, "backend_factory", Broken):
             r = self.post()
         self.assertEqual(r.status_code, 503)
-        self.assertEqual(stt_server.mgr.state, stt_server.State.ERROR)
+        self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
 
     def test_a_failed_load_is_freed_before_the_retry(self):
         class BrokenOnce(FakeBackend):
@@ -258,12 +258,12 @@ class HealthTest(EngineTest):
         self.assertIs(body["busy"], False)  # ResidentHealth's fields stay top-level
 
     def test_loading_is_still_503_with_the_body_it_always_had(self):
-        with mock.patch.object(stt_server.mgr, "state", stt_server.State.LOADING):
+        with mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.LOADING):
             r = self.client.get("/health")
         self.assertEqual((r.status_code, r.json()), (503, {"status": "loading"}))
 
     def test_a_failed_load_is_degraded_and_still_200_with_its_error(self):
-        with mock.patch.object(stt_server.mgr, "state", stt_server.State.ERROR), \
+        with mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.ERROR), \
                 mock.patch.object(stt_server.mgr, "error", "load failed"):
             r = self.client.get("/health")
         self.assertEqual(r.status_code, 200)  # argus-iris raises on anything else
@@ -293,16 +293,16 @@ class LifecycleTest(EngineTest):
             m.keep_alive_gpu = m.keep_alive_cpu = -1  # no timers
             with mock.patch.object(stt_server, "DEVICE", "cuda"):
                 async with m.lease():
-                    self.assertEqual(m.state, stt_server.State.GPU)
+                    self.assertEqual(m.state, stt_server.ModelState.GPU)
                     self.assertFalse(await m.evict())  # a held lease defers it
                     self.assertFalse(await m.unload())
                 self.assertTrue(await m.evict())
-                self.assertEqual(m.state, stt_server.State.CPU)
+                self.assertEqual(m.state, stt_server.ModelState.CPU)
                 await m.ensure_loaded()
-                self.assertEqual(m.state, stt_server.State.GPU)
+                self.assertEqual(m.state, stt_server.ModelState.GPU)
                 self.assertTrue(await m.unload())
             self.assertEqual(self.backend.events, ["load", "to_cpu", "to_device", "free"])
-            self.assertEqual(m.state, stt_server.State.UNLOADED)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
 
         asyncio.run(go())
 
@@ -314,10 +314,10 @@ class LifecycleTest(EngineTest):
                 async with m.lease():
                     pass
                 for _ in range(100):
-                    if m.state == stt_server.State.UNLOADED:
+                    if m.state == stt_server.ModelState.UNLOADED:
                         break
                     await asyncio.sleep(0.01)
-            self.assertEqual(m.state, stt_server.State.UNLOADED)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
             self.assertEqual(self.backend.events, ["load", "to_cpu", "free"])
 
         asyncio.run(go())
@@ -333,11 +333,11 @@ class LifecycleTest(EngineTest):
                 async with m.lease():
                     pass
                 for _ in range(100):
-                    if m.state == stt_server.State.CPU:
+                    if m.state == stt_server.ModelState.CPU:
                         break
                     await asyncio.sleep(0.01)
                 await asyncio.sleep(0.01)
-                self.assertEqual(m.state, stt_server.State.CPU)
+                self.assertEqual(m.state, stt_server.ModelState.CPU)
                 self.assertEqual(loops(), [m._evict_task])
                 await m.unload()
                 await asyncio.sleep(0)
@@ -515,6 +515,22 @@ class StreamTest(EngineTest):
                 ws.receive_json()
                 with self.client.websocket_connect("/transcribe/stream") as ws2:
                     self.assertEqual(ws2.receive_json()["type"], "error")
+
+
+class IntSettingTest(unittest.TestCase):
+    """The integer settings go through argus_cortex.settings.get_int: a value that is not an integer is the default
+    (logged by name, never by value) instead of a crash at import, and the max(1, ...) bounds still hold."""
+
+    def test_a_bad_integer_falls_back_to_the_default_and_the_bounds_hold(self):
+        env = {**os.environ, "ARGUS_ENV_FILE": "off", "STT_BEAM_SIZE": "five-ish", "STT_CONCURRENCY": "0",
+               "STT_MAX_DECODES": "-3"}  # fmt: skip
+        code = "import stt_server as s; print(s.BEAM_SIZE, s.CONCURRENCY, s.MAX_DECODES)"
+        engine = os.path.join(os.path.dirname(__file__), "..")
+        r = subprocess.run([sys.executable, "-c", code], cwd=engine, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1].split(), ["5", "1", "1"])  # structlog's warnings go to stdout
+        self.assertIn("STT_BEAM_SIZE", r.stdout + r.stderr)
+        self.assertNotIn("five-ish", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

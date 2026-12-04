@@ -49,12 +49,12 @@ class HealthTest(unittest.TestCase):
         self.assertIs(body["busy"], False)
 
     def test_loading_is_still_503_with_the_body_it_always_had(self):
-        with mock.patch.object(tts_server._mgr, "_state", tts_server.TTSState.LOADING):
+        with mock.patch.object(tts_server._mgr, "_state", tts_server.ModelState.LOADING):
             r = TestClient(tts_server.app).get("/health")
         self.assertEqual((r.status_code, r.json()), (503, {"status": "loading"}))
 
     def test_a_failed_load_is_degraded_and_still_200(self):
-        with mock.patch.object(tts_server._mgr, "_state", tts_server.TTSState.ERROR):
+        with mock.patch.object(tts_server._mgr, "_state", tts_server.ModelState.ERROR):
             r = TestClient(tts_server.app).get("/health")
         self.assertEqual(r.status_code, 200)  # argus-iris raises on anything else
         body = r.json()

@@ -71,7 +71,7 @@ def cpu_mgr(monkeypatch, cuda_calls):
 
     async def load():
         m._model = model
-        m._state = xs.TTSState.CPU
+        m._state = xs.ModelState.CPU
 
     monkeypatch.setattr(m, "_do_load", load)
     monkeypatch.setattr(xs, "DEVICE", "cuda:0")
@@ -91,7 +91,7 @@ def test_oom_on_promotion_puts_the_model_back_and_runs_on_cpu(cpu_mgr, cuda_call
     async def run():
         async with cpu_mgr.lease() as ran_on:
             assert ran_on == "cpu"
-            assert cpu_mgr.state == xs.TTSState.CPU
+            assert cpu_mgr.state == xs.ModelState.CPU
         assert cpu_mgr.fake.calls == ["cuda:0", "cpu"]  # the failed move was undone
         assert cpu_mgr.fake.cached_prefix_emb is None
         assert cuda_calls == ["clear_cublas", "empty_cache"]
@@ -101,7 +101,7 @@ def test_oom_on_promotion_puts_the_model_back_and_runs_on_cpu(cpu_mgr, cuda_call
         assert cpu_mgr.fake.calls == ["cuda:0", "cpu"]
         cpu_mgr._gpu_refused_until = 0.0  # the cooldown is over: the next request promotes
         async with cpu_mgr.lease() as ran_on:
-            assert ran_on == "cuda:0" and cpu_mgr.state == xs.TTSState.GPU
+            assert ran_on == "cuda:0" and cpu_mgr.state == xs.ModelState.GPU
 
     asyncio.run(run())
 
@@ -121,7 +121,7 @@ def test_a_refused_promotion_is_not_retried_by_every_request(cpu_mgr, monkeypatc
         assert cpu_mgr.fake.calls == ["cuda:0", "cpu"]
         cpu_mgr.fake.oom = False
         await cpu_mgr.ensure_gpu()  # /admin/wake tries even in the cooldown
-        assert cpu_mgr.state == xs.TTSState.GPU
+        assert cpu_mgr.state == xs.ModelState.GPU
         assert cpu_mgr._gpu_refused_until == 0.0
 
     asyncio.run(run())
@@ -135,7 +135,7 @@ def test_oom_on_promotion_without_fallback_raises_the_reason(cpu_mgr, monkeypatc
         with pytest.raises(xs.GpuUnavailable, match=r"out of memory moving XTTS onto cuda:0 \(1 MiB free\)"):
             await cpu_mgr.acquire()
         assert cpu_mgr.active == 0
-        assert cpu_mgr.state == xs.TTSState.CPU
+        assert cpu_mgr.state == xs.ModelState.CPU
 
     asyncio.run(run())
 
@@ -149,7 +149,7 @@ def test_a_refused_promotion_still_lets_the_idle_model_unload(cpu_mgr, monkeypat
         with pytest.raises(xs.GpuUnavailable):
             await cpu_mgr.acquire()  # loaded the model, then could not promote it
         await asyncio.sleep(0.05)
-        assert cpu_mgr.state == xs.TTSState.UNLOADED
+        assert cpu_mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -166,7 +166,7 @@ def test_a_non_oom_move_failure_is_undone_and_raised(cpu_mgr):
             await cpu_mgr.acquire()
         assert not isinstance(caught.value, xs.GpuUnavailable)
         assert cpu_mgr.fake.calls[-1] == "cpu"
-        assert cpu_mgr.state == xs.TTSState.CPU and cpu_mgr.active == 0
+        assert cpu_mgr.state == xs.ModelState.CPU and cpu_mgr.active == 0
 
     asyncio.run(run())
 
@@ -177,7 +177,7 @@ def test_wake_without_gpu_room_is_refused_and_leaves_the_model_on_cpu(cpu_mgr):
     async def run():
         with pytest.raises(xs.GpuUnavailable):
             await cpu_mgr.ensure_gpu()
-        assert cpu_mgr.state == xs.TTSState.CPU and cpu_mgr.fake.calls == ["cuda:0", "cpu"]
+        assert cpu_mgr.state == xs.ModelState.CPU and cpu_mgr.fake.calls == ["cuda:0", "cpu"]
 
     asyncio.run(run())
 
@@ -190,7 +190,7 @@ def test_device_cpu_does_not_promote(cpu_mgr):
         async with cpu_mgr.lease("cpu") as ran_on:
             assert ran_on == "cpu"
         assert cpu_mgr.fake.calls == []
-        assert cpu_mgr.state == xs.TTSState.CPU
+        assert cpu_mgr.state == xs.ModelState.CPU
 
     asyncio.run(run())
 
@@ -212,7 +212,7 @@ def test_cpu_work_in_flight_keeps_the_model_on_cpu(cpu_mgr):
             async with cpu_mgr.lease() as ran_on:
                 assert ran_on == "cpu"  # moving it now would break the CPU run
             await cpu_mgr.ensure_gpu()  # nor does /admin/wake move it
-            assert cpu_mgr.state == xs.TTSState.CPU
+            assert cpu_mgr.state == xs.ModelState.CPU
         assert cpu_mgr.fake.calls == []
         async with cpu_mgr.lease() as ran_on:  # the CPU work is done: the next request promotes
             assert ran_on == "cuda:0"
@@ -236,7 +236,7 @@ def test_a_cpu_only_deployment_reports_cpu(cpu_mgr, monkeypatch):
 
 
 class _NoGpuMgr:
-    state = xs.TTSState.CPU
+    state = xs.ModelState.CPU
     active = 0
     _last_used = 0.0
 
@@ -273,7 +273,7 @@ def test_synthesis_without_gpu_room_is_a_503_with_the_reason(client, monkeypatch
 class _CpuMgr:
     """Records the device each lease asked for and reports it ran on the CPU."""
 
-    state = xs.TTSState.CPU
+    state = xs.ModelState.CPU
     _last_used = 0.0
 
     def identity(self):

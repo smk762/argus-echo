@@ -128,7 +128,6 @@ import uuid
 import zipfile
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from enum import Enum
 from typing import Optional
 
 import structlog
@@ -137,6 +136,7 @@ from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
 from argus_cortex.peers import peer_url
 from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import HTTPConnection
@@ -497,14 +497,6 @@ _storage = _make_storage()
 # ── Model lifecycle ───────────────────────────────────────────────────────────
 
 
-class TTSState(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
-
-
 class MisoLoadError(RuntimeError):
     """The model could not be made ready. `oom` → a CUDA out-of-memory (retryable)."""
 
@@ -585,7 +577,7 @@ class MisoModelManager:
     evict loop never demotes or unloads under one."""
 
     def __init__(self) -> None:
-        self._state = TTSState.UNLOADED
+        self._state = ModelState.UNLOADED
         self._error: Optional[str] = None
         self._generator = None
         self._last_used = 0.0
@@ -601,7 +593,7 @@ class MisoModelManager:
         self._busy_endpoint: Optional[str] = None
 
     @property
-    def state(self) -> TTSState:
+    def state(self) -> ModelState:
         return self._state
 
     @property
@@ -633,7 +625,7 @@ class MisoModelManager:
         if self._generator is None:
             return False
         # Demoted after ensure_ready(): an 8B generation on CPU would crawl.
-        return not (DEVICE.startswith("cuda") and self._state == TTSState.CPU)
+        return not (DEVICE.startswith("cuda") and self._state == ModelState.CPU)
 
     def busy_info(self) -> Optional[dict]:
         """The request holding the GPU lock and for how long, or None."""
@@ -760,21 +752,21 @@ class MisoModelManager:
         or VRAM, so a GPU OOM can simply be retried later."""
         async with self._load_lock:
             failure: Optional[tuple[str, bool, str]] = None
-            if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-                self._state = TTSState.LOADING
+            if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+                self._state = ModelState.LOADING
                 try:
                     await asyncio.to_thread(self._load)
-                    self._state = TTSState.GPU if DEVICE.startswith("cuda") else TTSState.CPU
+                    self._state = ModelState.GPU if DEVICE.startswith("cuda") else ModelState.CPU
                     self._error = None
                 except Exception as exc:
                     failure = (str(exc), _is_oom(exc), "miso_load_failed")
                     # The traceback's frames still reference whatever load_miso_8b
                     # had built; clear them so that copy can be freed.
                     traceback.clear_frames(exc.__traceback__)
-            elif self._state == TTSState.CPU and DEVICE.startswith("cuda"):
+            elif self._state == ModelState.CPU and DEVICE.startswith("cuda"):
                 try:
                     await asyncio.to_thread(self._move, DEVICE)
-                    self._state = TTSState.GPU
+                    self._state = ModelState.GPU
                     logger.info("miso_promoted_gpu", **_mem_fields())
                 except Exception as exc:
                     # Weights may now be split across devices; start over instead.
@@ -787,7 +779,7 @@ class MisoModelManager:
                 self._generator = None
                 # gc + malloc_trim over a ~17 GB heap: keep it off the event loop.
                 await asyncio.to_thread(_release_host_memory)
-                self._state = TTSState.UNLOADED if oom else TTSState.ERROR
+                self._state = ModelState.UNLOADED if oom else ModelState.ERROR
                 self._error = message
                 logger.error(event, error=message, oom=oom, **_mem_fields())
                 raise MisoLoadError(message, oom=oom)
@@ -796,7 +788,7 @@ class MisoModelManager:
 
     async def demote_to_cpu(self, if_idle: bool = False) -> None:
         async with self._load_lock:
-            if self._state != TTSState.GPU or not DEVICE.startswith("cuda"):
+            if self._state != ModelState.GPU or not DEVICE.startswith("cuda"):
                 return
             if if_idle and self._in_use():
                 return  # a request arrived while the evict loop waited for the lock
@@ -813,11 +805,11 @@ class MisoModelManager:
                     self._generator = None
             if failure is not None:
                 await asyncio.to_thread(_release_host_memory)
-                self._state = TTSState.UNLOADED
+                self._state = ModelState.UNLOADED
                 self._error = failure
                 logger.error("miso_demote_failed", error=failure, **_mem_fields())
                 return
-            self._state = TTSState.CPU
+            self._state = ModelState.CPU
             logger.info("miso_demoted_cpu", keep_alive_cpu=KEEP_ALIVE_CPU, **_mem_fields())
 
     async def unload(self, if_idle: bool = False) -> None:
@@ -831,7 +823,7 @@ class MisoModelManager:
                 and self._evict_task is not asyncio.current_task()
             ):
                 self._evict_task.cancel()
-            if self._generator is None and self._state == TTSState.UNLOADED:
+            if self._generator is None and self._state == ModelState.UNLOADED:
                 return
             from_state = self._state.value
             before = _mem_fields()
@@ -839,7 +831,7 @@ class MisoModelManager:
             async with self._gen_lock:
                 self._generator = None
             await asyncio.to_thread(_release_host_memory)
-            self._state = TTSState.UNLOADED
+            self._state = ModelState.UNLOADED
             after = _mem_fields()
             logger.info(
                 "miso_unloaded", from_state=from_state,
@@ -854,7 +846,7 @@ class MisoModelManager:
         if self._evict_task and not self._evict_task.done():
             self._evict_task.cancel()
         self._evict_task = None
-        if KEEP_ALIVE_GPU < 0 or self._state == TTSState.UNLOADED:
+        if KEEP_ALIVE_GPU < 0 or self._state == ModelState.UNLOADED:
             return  # pinned to the GPU, or nothing to evict
         self._evict_task = asyncio.create_task(self._evict_loop())
 
@@ -1821,7 +1813,7 @@ def _load_failed_response(exc: BaseException) -> JSONResponse:
 @app.post("/synthesise")
 async def synthesise(req: SynthesiseRequest):
     """Generate speech, store the WAV, return its URL (XTTS-compatible shape)."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
     if not (req.text or "").strip():
         return JSONResponse(status_code=422, content={"error": "text is required"})
@@ -1913,7 +1905,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     """
     import threading
 
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
     if not (req.text or "").strip():
         return JSONResponse(status_code=422, content={"error": "text is required"})
@@ -2036,10 +2028,6 @@ async def synthesise_stream(req: SynthesiseRequest):
 # clipping, usable speech seconds, and VAD-derived SNR. `consistency` is null.
 
 
-def _clamp01(x: float) -> float:
-    return max(0.0, min(1.0, x))
-
-
 def _quick_clip_metrics(path: str) -> dict:
     import torch
     import torchaudio
@@ -2110,13 +2098,13 @@ def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
             continue
 
         snr = item.get("snr_db")
-        q_snr = _clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
+        q_snr = clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
         speech = item.get("speech_seconds") or 0.0
-        q_dur = _clamp01(speech / 6.0)
-        q_clip = 1.0 - _clamp01((item.get("clip_ratio") or 0.0) / 0.02)
+        q_dur = clamp01(speech / 6.0)
+        q_clip = 1.0 - clamp01((item.get("clip_ratio") or 0.0) / 0.02)
         quality = 0.4 * q_snr + 0.35 * q_dur + 0.25 * q_clip
         item["score"] = round(quality * 100)
-        item["_anchor"] = quality + 0.25 * _clamp01(speech / REF_MAX_SECONDS)
+        item["_anchor"] = quality + 0.25 * clamp01(speech / REF_MAX_SECONDS)
 
         if (item.get("clip_ratio") or 0.0) > 0.01:
             item["flags"].append("clipping")
@@ -2215,7 +2203,7 @@ async def clone_voice(
     stored audio (a clip failed preprocessing, or the cap cut the reference) is
     replaced the same way, or refused with 422 when MISO_STT_URL is unset.
     """
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     companion_id = (companion_id or "").strip()
@@ -2789,7 +2777,7 @@ async def _health_unready() -> Optional[dict]:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     model loads, and the engine's fields with ``"status": "stuck"`` when the GPU lock has been held past any possible
     generation (that fails the container healthcheck). These are the bodies Miso has always sent, not ServiceHealth."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return {"status": "loading"}
     busy = _mgr.busy_info()
     if _is_stuck(busy):
@@ -2824,7 +2812,7 @@ def _health_fields(busy: Optional[dict]) -> dict:
         "storage": STORAGE_BACKEND,
         "keep_alive_gpu": KEEP_ALIVE_GPU,
         "keep_alive_cpu": KEEP_ALIVE_CPU,
-        "idle_s": round(_mgr._idle_s(), 1) if _mgr.state in (TTSState.GPU, TTSState.CPU) else None,
+        "idle_s": round(_mgr._idle_s(), 1) if _mgr.state in (ModelState.GPU, ModelState.CPU) else None,
         "error": _mgr.error,
         "rss_mb": _rss_mb(),
         "gpu": _gpu_memory_info(),
@@ -2837,7 +2825,7 @@ async def _health_extra() -> dict:
 
 async def _model_check() -> DependencyCheck:
     """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
-    failed = _mgr.state == TTSState.ERROR
+    failed = _mgr.state == ModelState.ERROR
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 

@@ -80,25 +80,21 @@ def _env_float(name: str, default: float) -> float:
     return float(os.getenv(name, str(default)))
 
 
-def _env_int(name: str, default: int) -> int:
-    return int(os.getenv(name, str(default)))
-
-
 API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
 DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
-MAX_CHARS = _env_int("GROK_MAX_CHARS", 5000)
+MAX_CHARS = suite_settings.get_int("GROK_MAX_CHARS", 5000)
 TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
 KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
-CONCURRENCY = max(1, _env_int("GROK_CONCURRENCY", 8))
+CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
 QUEUE_TIMEOUT_S = _env_float("GROK_QUEUE_TIMEOUT_S", 30)
 TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
-STREAM_LATENCY = min(2, max(0, _env_int("GROK_STREAM_LATENCY", 1)))
+STREAM_LATENCY = min(2, max(0, suite_settings.get_int("GROK_STREAM_LATENCY", 1)))
 VOICES_TTL_S = _env_float("GROK_VOICES_TTL_S", 3600)
 MAX_CLIP_BYTES = int(_env_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
 DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"))).resolve()
 PUBLIC_URL = os.getenv("GROK_PUBLIC_URL", "http://localhost:8145").strip().rstrip("/")
 MEDIA_TTL_S = _env_float("GROK_MEDIA_TTL_S", 86400)
-MEDIA_MAX_FILES = _env_int("GROK_MEDIA_MAX_FILES", 500)
+MEDIA_MAX_FILES = suite_settings.get_int("GROK_MEDIA_MAX_FILES", 500)
 ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
 ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 

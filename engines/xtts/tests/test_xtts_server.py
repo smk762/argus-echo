@@ -110,9 +110,9 @@ def mgr(monkeypatch):
     moves = []
 
     async def promote(retry_now=False):
-        if m._state != xs.TTSState.GPU:
+        if m._state != xs.ModelState.GPU:
             m._model = model
-            m._state = xs.TTSState.GPU
+            m._state = xs.ModelState.GPU
 
     def move(device):
         moves.append(device)
@@ -134,13 +134,13 @@ def test_keep_alive_zero_waits_for_lease(mgr):
         async with mgr.lease():
             for _ in range(5):
                 await asyncio.sleep(0)
-            assert mgr.state == xs.TTSState.GPU and mgr.moves == []
+            assert mgr.state == xs.ModelState.GPU and mgr.moves == []
             assert await mgr.demote_to_cpu() is False
             assert await mgr.unload() is False
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
         await asyncio.sleep(0.05)  # release re-armed eviction
         assert mgr.active == 0
-        assert mgr.state == xs.TTSState.CPU and mgr.moves == ["cpu"]
+        assert mgr.state == xs.ModelState.CPU and mgr.moves == ["cpu"]
 
     asyncio.run(run())
 
@@ -150,11 +150,11 @@ def test_release_restarts_idle_timer(mgr):
         mgr.keep_alive_gpu, mgr.keep_alive_cpu = 0.1, -1
         async with mgr.lease():
             await asyncio.sleep(0.2)  # longer than keep_alive_gpu
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
         await asyncio.sleep(0.05)
-        assert mgr.state == xs.TTSState.GPU  # idle only 0.05 s
+        assert mgr.state == xs.ModelState.GPU  # idle only 0.05 s
         await asyncio.sleep(0.15)
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
 
     asyncio.run(run())
 
@@ -165,7 +165,7 @@ def test_negative_gpu_keep_alive_never_unloads(mgr):
         async with mgr.lease():
             pass
         await asyncio.sleep(0.05)
-        assert mgr.state == xs.TTSState.GPU and mgr.moves == []
+        assert mgr.state == xs.ModelState.GPU and mgr.moves == []
 
     asyncio.run(run())
 
@@ -176,11 +176,11 @@ def test_evict_arms_the_cpu_stage_with_gpu_pinned(mgr):
         mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, 0.05
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
         await asyncio.sleep(0.02)
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
         await asyncio.sleep(0.08)
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -191,7 +191,7 @@ def test_evict_with_zero_cpu_keep_alive_unloads_at_once(mgr):
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
         await asyncio.sleep(0.02)
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -202,7 +202,7 @@ def test_evict_with_negative_cpu_keep_alive_stays_on_cpu(mgr):
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
         await asyncio.sleep(0.05)
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
 
     asyncio.run(run())
 
@@ -215,7 +215,7 @@ def test_cpu_stage_after_evict_is_timed_from_the_evict(mgr):
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
         await asyncio.sleep(0.1)
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -227,9 +227,9 @@ def test_use_during_the_cpu_stage_cancels_the_unload(mgr):
         await mgr.evict()
         async with mgr.lease():
             await asyncio.sleep(0.08)
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
         await asyncio.sleep(0.08)
-        assert mgr.state == xs.TTSState.GPU  # pinned again once back on GPU
+        assert mgr.state == xs.ModelState.GPU  # pinned again once back on GPU
 
     asyncio.run(run())
 
@@ -240,7 +240,7 @@ def test_evict_while_leased_is_refused_and_arms_nothing(mgr):
         async with mgr.lease():
             assert await mgr.evict() is False
             await asyncio.sleep(0.02)
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
 
     asyncio.run(run())
 
@@ -249,7 +249,7 @@ def test_force_unload_ignores_leases(mgr):
     async def run():
         await mgr.acquire()
         assert await mgr.unload(force=True) is True
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -335,7 +335,7 @@ def test_stream_holds_one_lease_from_validation(monkeypatch, mgr):
         resp = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi"))
         assert mgr.active == 1
         await asyncio.sleep(0.1)
-        assert mgr.moves == [] and mgr.state == xs.TTSState.GPU
+        assert mgr.moves == [] and mgr.state == xs.ModelState.GPU
         it = resp.body_iterator
         await it.__anext__()
         await it.aclose()
@@ -428,10 +428,10 @@ def test_cancelled_first_load_does_not_stick_in_loading(real_mgr, monkeypatch):
         await _cancel_during(started, m.acquire)
         assert m.active == 0 and not m._lock.locked()
         release.set()
-        await _until(lambda: m.state == xs.TTSState.CPU)
+        await _until(lambda: m.state == xs.ModelState.CPU)
         async with m.lease() as ran_on:
             assert m.model is m.fake and ran_on == "cuda:0"
-            assert m.state == xs.TTSState.GPU
+            assert m.state == xs.ModelState.GPU
 
     asyncio.run(run())
 
@@ -469,7 +469,7 @@ def test_cancelled_load_that_fails_lands_in_error(real_mgr, monkeypatch):
     async def run():
         await _cancel_during(started, m.acquire)
         release.set()
-        await _until(lambda: m.state == xs.TTSState.ERROR)
+        await _until(lambda: m.state == xs.ModelState.ERROR)
         assert m._error == "no weights"
 
     asyncio.run(run())
@@ -477,21 +477,21 @@ def test_cancelled_load_that_fails_lands_in_error(real_mgr, monkeypatch):
 
 def test_cancelled_promote_still_lands_on_gpu(real_mgr, monkeypatch):
     m = real_mgr
-    m._model, m._state = m.fake, xs.TTSState.CPU
+    m._model, m._state = m.fake, xs.ModelState.CPU
     started, release, move = _blocking(lambda device: None)
     monkeypatch.setattr(m, "_move_to_device", move)
 
     async def run():
         await _cancel_during(started, m.acquire)
         release.set()
-        await _until(lambda: m.state == xs.TTSState.GPU)
+        await _until(lambda: m.state == xs.ModelState.GPU)
 
     asyncio.run(run())
 
 
 def test_lease_never_yields_a_missing_model(real_mgr):
     m = real_mgr
-    m._state = xs.TTSState.LOADING  # stranded, with no load running
+    m._state = xs.ModelState.LOADING  # stranded, with no load running
 
     async def run():
         with pytest.raises(RuntimeError):
@@ -537,6 +537,18 @@ def test_unreadable_clip_scores_zero_and_sorts_last(monkeypatch):
     assert bad["recommended"] is False
     assert out["order"][-1] == 1
     assert all(c["recommended"] for i, c in enumerate(out["clips"]) if i != 1)
+
+
+def test_clip_whose_snr_could_not_be_measured_ranks_last(monkeypatch):
+    # argus_cortex.clamp01(nan) is 0.0; the old _clamp01 gave 1.0, so the clip ranked as the cleanest one.
+    def metrics(path):
+        return {**_GOOD, "flags": [], "snr_db": float("nan") if path == "nan" else 30.0}
+
+    monkeypatch.setattr(xs, "_quick_clip_metrics", metrics)
+    monkeypatch.setattr(xs, "_mgr", type("M", (), {"model": _EmbedModel()})())
+    out = xs._analyze_clips(["nan", "good1", "good2"], ["nan", "good1", "good2"])
+    assert out["order"][-1] == 0
+    assert out["clips"][0]["score"] < out["clips"][1]["score"]
 
 
 def test_clip_whose_embedding_failed_is_not_given_neutral_consistency(monkeypatch):

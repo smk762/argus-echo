@@ -40,7 +40,7 @@ def test_health_is_service_health_and_keeps_every_earlier_field(client):
 
 
 def test_loading_is_still_503_with_the_body_it_always_had(client, monkeypatch):
-    monkeypatch.setattr(xs._mgr, "_state", xs.TTSState.LOADING)
+    monkeypatch.setattr(xs._mgr, "_state", xs.ModelState.LOADING)
     r = client.get("/health")
     assert (r.status_code, r.json()) == (503, {"status": "loading"})
 
@@ -55,7 +55,7 @@ def test_a_gpu_fault_is_still_503_gpu_error_with_every_field(client, monkeypatch
 
 
 def test_a_failed_load_is_degraded_and_still_200(client, monkeypatch):
-    monkeypatch.setattr(xs._mgr, "_state", xs.TTSState.ERROR)
+    monkeypatch.setattr(xs._mgr, "_state", xs.ModelState.ERROR)
     r = client.get("/health")
     assert r.status_code == 200  # argus-iris raises on anything else
     body = r.json()

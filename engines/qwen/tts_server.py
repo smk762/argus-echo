@@ -67,7 +67,6 @@ import contextlib
 import hashlib
 import random
 from contextlib import asynccontextmanager
-from enum import Enum
 from pathlib import Path
 from typing import AsyncIterator, Optional
 from urllib.parse import quote, urlsplit
@@ -78,6 +77,7 @@ from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
 from argus_cortex.limits import BadInput, TooLarge, read_upload
 from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
 from starlette.requests import ClientDisconnect, HTTPConnection
 from fastapi import Depends, FastAPI, File, Form, UploadFile
@@ -201,14 +201,6 @@ _CODEC_CODEBOOKS = 16
 _CODEC_CODEBOOK_SIZE = 2048
 
 # ── GPU memory lifecycle ─────────────────────────────────────────────────────
-
-
-class TTSState(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
 
 
 def _release_cuda_cache() -> None:
@@ -506,7 +498,7 @@ class TTSModelManager:
     def __init__(self) -> None:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
-        self._state = TTSState.UNLOADED
+        self._state = ModelState.UNLOADED
         self._error: Optional[str] = None
         self._base_model = None
         self._custom_model = None
@@ -545,7 +537,7 @@ class TTSModelManager:
         }
 
     @property
-    def state(self) -> TTSState:
+    def state(self) -> ModelState:
         return self._state
 
     @property
@@ -575,7 +567,7 @@ class TTSModelManager:
 
     @property
     def is_ready(self) -> bool:
-        return self._state in (TTSState.CPU, TTSState.GPU)
+        return self._state in (ModelState.CPU, ModelState.GPU)
 
     def _load(self, device: str) -> None:
         import torch
@@ -662,7 +654,7 @@ class TTSModelManager:
             # it got as far as, or that copy stays on the GPU with no idle timer
             # and the retry allocates a second one beside it.
             self._free_models()
-            self._state = TTSState.ERROR
+            self._state = ModelState.ERROR
             self._error = str(exc)
             if self._checkpoint is not None:
                 # From /admin/load or a lazy reload after an idle unload: select stock, so the next request loads it
@@ -675,7 +667,7 @@ class TTSModelManager:
                 self._set_weights(None)
             logger.error("tts_load_failed", error=self._error)
             raise
-        self._state = TTSState.GPU
+        self._state = ModelState.GPU
         self._error = None
         if self._in_use == 0 and not self._lock.locked():
             # Nobody is waiting on this load (its caller was cancelled): start
@@ -690,7 +682,7 @@ class TTSModelManager:
         if task is not None and not task.done():
             await asyncio.shield(task)
 
-    async def _move(self, device: str, state: TTSState) -> None:
+    async def _move(self, device: str, state: ModelState) -> None:
         """Move the weights to ``device`` and only then set ``state``, in a task
         the caller awaits through asyncio.shield: cancelling the caller leaves
         the move (and its state update) to finish, so ``_state`` always names
@@ -705,7 +697,7 @@ class TTSModelManager:
                 # nothing stays resident; the next request loads them afresh.
                 self._free_models()
                 self._set_weights(None)  # nothing is loaded: /health must not report a fingerprint
-                self._state = TTSState.ERROR
+                self._state = ModelState.ERROR
                 self._error = str(exc)
                 logger.error("tts_move_failed", target=device, error=str(exc))
                 raise
@@ -730,27 +722,27 @@ class TTSModelManager:
     async def _make_ready(self) -> None:
         # Caller holds self._lock.
         await self._await_move()
-        if self._state == TTSState.LOADING:
+        if self._state == ModelState.LOADING:
             await self._await_load()  # raises the load's error, if it failed
 
-        if self._state == TTSState.GPU:
+        if self._state == ModelState.GPU:
             return
 
-        if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-            self._state = TTSState.LOADING
+        if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+            self._state = ModelState.LOADING
             self._load_task = asyncio.create_task(self._run_load())
             # Retrieve the exception even when no caller is left to await it.
             self._load_task.add_done_callback(lambda t: t.cancelled() or t.exception())
             await self._await_load()
             return
 
-        if self._state == TTSState.CPU:
+        if self._state == ModelState.CPU:
             if DEVICE.startswith("cuda"):
                 logger.info("tts_promoting_to_gpu", device=DEVICE)
-                await self._move(DEVICE, TTSState.GPU)
+                await self._move(DEVICE, ModelState.GPU)
                 logger.info("tts_on_gpu")
             else:
-                self._state = TTSState.GPU  # CPU-only: treat as "ready"
+                self._state = ModelState.GPU  # CPU-only: treat as "ready"
 
     async def ensure_gpu(self) -> None:
         """Guarantee models are on GPU and reset the idle timer.
@@ -796,13 +788,13 @@ class TTSModelManager:
 
     async def _demote_locked(self) -> None:
         await self._await_move()
-        if self._state != TTSState.GPU:
+        if self._state != ModelState.GPU:
             return
         if DEVICE == "cpu":
-            self._state = TTSState.CPU  # nothing to move; lets the CPU stage run
+            self._state = ModelState.CPU  # nothing to move; lets the CPU stage run
             return
         logger.info("tts_demoting_to_cpu")
-        await self._move("cpu", TTSState.CPU)
+        await self._move("cpu", ModelState.CPU)
         logger.info("tts_on_cpu")
 
     async def demote_to_cpu(self) -> None:
@@ -812,10 +804,10 @@ class TTSModelManager:
         async with self._lock:
             await self._idle.wait()
             await self._await_load_quietly()
-            if self._state != TTSState.GPU:
+            if self._state != ModelState.GPU:
                 return
             await self._demote_locked()
-            if self._state == TTSState.CPU:
+            if self._state == ModelState.CPU:
                 self._arm_evict()
 
     def _free_models(self) -> None:
@@ -829,7 +821,7 @@ class TTSModelManager:
 
     def _unload_locked(self) -> None:
         self._free_models()
-        self._state = TTSState.UNLOADED
+        self._state = ModelState.UNLOADED
         logger.info("tts_fully_unloaded")
 
     async def unload(self, to_stock: bool = False) -> None:
@@ -865,7 +857,7 @@ class TTSModelManager:
             self._unload_locked()
             self._checkpoint = checkpoint
             self._set_weights(None)
-            self._state = TTSState.LOADING
+            self._state = ModelState.LOADING
             self._load_task = asyncio.create_task(self._run_load())
             self._load_task.add_done_callback(lambda t: t.cancelled() or t.exception())
             await self._await_load()
@@ -893,16 +885,16 @@ class TTSModelManager:
         try:
             # GPU keep-alive. Negative pins the models on GPU; it skips only this
             # step, so models evicted to the CPU still get the CPU stage (#52).
-            if self._state == TTSState.GPU:
+            if self._state == ModelState.GPU:
                 if self.keep_alive_gpu < 0:
                     return
                 if self.keep_alive_gpu > 0:
                     await asyncio.sleep(self.keep_alive_gpu)
                 async with self._lock:
-                    if self._state != TTSState.GPU or self._in_use:
+                    if self._state != ModelState.GPU or self._in_use:
                         return
                     await self._demote_locked()
-            elif self._state != TTSState.CPU:
+            elif self._state != ModelState.CPU:
                 return
 
             # CPU keep-alive (only once the models are actually on CPU)
@@ -912,7 +904,7 @@ class TTSModelManager:
                 await asyncio.sleep(self.keep_alive_cpu)
             async with self._lock:
                 await self._await_move()
-                if self._state != TTSState.CPU or self._in_use:
+                if self._state != ModelState.CPU or self._in_use:
                     return
                 self._unload_locked()
         except asyncio.CancelledError:
@@ -1156,7 +1148,7 @@ async def _generate_audio(req: SynthesiseRequest, identity: Optional[dict] = Non
     Uses CustomVoice model otherwise (predefined speaker + instruction path).
     ``identity``, when given, is filled with the model and weights that render it (see ``_generate_audio_leased``).
     """
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     async with _mgr.use():
@@ -1579,7 +1571,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     /speak`` reads ``X-Sample-Rate``, ``X-Audio-Format`` and ``X-Channels`` and
     then the body. One model lease covers the whole stream.
     """
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     request_id = uuid.uuid4().hex[:12]
@@ -1674,7 +1666,7 @@ async def clone_voice(
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     s3_key = _clone_key(companion_id)
 
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     try:
@@ -2260,10 +2252,6 @@ _ANALYZE_EMBED_SECONDS = 30.0
 _FRAME_S = 0.03
 
 
-def _clamp01(x: float) -> float:
-    return max(0.0, min(1.0, x))
-
-
 def _decode_clip(data: bytes):
     """``(mono float32 samples, sample_rate)`` of an uploaded clip (anything libsndfile reads)."""
     import numpy as np
@@ -2344,18 +2332,18 @@ def _score_clips(items: list[dict]) -> None:
             item["flags"] = sorted(set(item["flags"]))
             continue
         snr = item.get("snr_db")
-        q_snr = _clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
+        q_snr = clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
         speech = item.get("speech_seconds") or 0.0
-        q_dur = _clamp01(speech / 6.0)
-        q_clip = 1.0 - _clamp01((item.get("clip_ratio") or 0.0) / 0.02)
+        q_dur = clamp01(speech / 6.0)
+        q_clip = 1.0 - clamp01((item.get("clip_ratio") or 0.0) / 0.02)
         quality = 0.4 * q_snr + 0.35 * q_dur + 0.25 * q_clip
 
         cons = item.get("consistency")
-        cons_norm = _clamp01((cons - 0.5) / 0.45) if cons is not None else 0.0
+        cons_norm = clamp01((cons - 0.5) / 0.45) if cons is not None else 0.0
 
         score = round((0.65 * quality + 0.35 * cons_norm) * 100)
         item["score"] = score
-        item["_anchor"] = 0.45 * quality + 0.3 * cons_norm + 0.25 * _clamp01(speech / _ANALYZE_REF_SECONDS)
+        item["_anchor"] = 0.45 * quality + 0.3 * cons_norm + 0.25 * clamp01(speech / _ANALYZE_REF_SECONDS)
 
         if (item.get("clip_ratio") or 0.0) > 0.01:
             item["flags"].append("clipping")
@@ -2438,7 +2426,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
 
     At most ``TTS_MAX_CLIPS`` clips of ``TTS_CLIP_MAX_BYTES`` each (413), read
     through argus-cortex's ``read_upload``. Needs the Base model (503 without it)."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     clips = audio if isinstance(audio, list) else [audio]
@@ -2480,7 +2468,7 @@ async def list_speakers():
     Returns structured objects per speaker with id, name, and language.
     Clients use it to validate a speaker name or to fill a voice picker.
     """
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     async with _mgr.use():
@@ -2529,12 +2517,12 @@ async def _health_fields() -> dict:
 async def _health_unready() -> Optional[dict]:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     models load, the body Qwen has always sent then (not ServiceHealth)."""
-    return {"status": "loading"} if _mgr.state == TTSState.LOADING else None
+    return {"status": "loading"} if _mgr.state == ModelState.LOADING else None
 
 
 async def _model_check() -> DependencyCheck:
     """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
-    failed = _mgr.state == TTSState.ERROR
+    failed = _mgr.state == ModelState.ERROR
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
@@ -2618,7 +2606,7 @@ def _resident_gpu() -> dict:
         # The process holds a CUDA context (a few hundred MB that torch can't see or free; only a restart returns it).
         # With the model off the GPU, reserved_mb is ~0 and the context is what iris measures as left (#22).
         "cuda_context": context,
-        "loaded": _mgr.state in (TTSState.CPU, TTSState.GPU),
+        "loaded": _mgr.state in (ModelState.CPU, ModelState.GPU),
         "model_state": _mgr.state.value,
         "idle_s": _idle_s(),
         "free_vram_mb": _free_vram_mb(),
@@ -2643,7 +2631,7 @@ async def admin_evict():
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
     """Fully unload models from memory (GPU + CPU). A loaded checkpoint is dropped too: the next load is stock."""
-    was_loaded = _mgr.state in (TTSState.CPU, TTSState.GPU)
+    was_loaded = _mgr.state in (ModelState.CPU, ModelState.GPU)
     await _mgr.unload(to_stock=True)
     return {
         "status": "unloaded",

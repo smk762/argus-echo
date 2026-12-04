@@ -34,7 +34,8 @@ from botocore.exceptions import ClientError  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import tts_server  # noqa: E402
-from tts_server import TTSModelManager, TTSState  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
+from tts_server import TTSModelManager  # noqa: E402
 
 
 # ── torch / qwen_tts stand-ins ────────────────────────────────────────────────
@@ -524,7 +525,7 @@ class CloneVoiceMetaTests(_Base):
         self.base.create_voice_clone_prompt.return_value = [icl_item("the transcript")]
         mgr = TTSModelManager()
         mgr.keep_alive_gpu = mgr.keep_alive_cpu = -1
-        mgr._base_model, mgr._state = self.base, TTSState.GPU
+        mgr._base_model, mgr._state = self.base, ModelState.GPU
         p = mock.patch.object(tts_server, "_mgr", mgr)
         p.start()
         self.addCleanup(p.stop)
@@ -613,6 +614,13 @@ class ScoreClipsTests(unittest.TestCase):
         for metrics in ({"speech_seconds": 0.0}, {}):
             self.assertIn("very_short", self._scored(**metrics)["flags"])
 
+    def test_a_clip_whose_snr_could_not_be_measured_scores_lowest_on_it(self):
+        # argus_cortex.clamp01(nan) is 0.0; the old _clamp01 gave 1.0, so the clip scored as the cleanest one.
+        clean = self._scored(speech_seconds=6.0)
+        unmeasured = self._scored(speech_seconds=6.0, snr_db=float("nan"))
+        self.assertLess(unmeasured["score"], clean["score"])
+        self.assertEqual(unmeasured["score"], self._scored(speech_seconds=6.0, snr_db=10.0)["score"])
+
     def test_a_long_clean_clip_is_recommended(self):
         item = self._scored(speech_seconds=6.0)
         self.assertNotIn("very_short", item["flags"])
@@ -633,7 +641,7 @@ class AnalyzeClipsTests(unittest.TestCase):
         self.base.create_voice_clone_prompt.side_effect = prompt
         self.mgr = TTSModelManager()
         self.mgr.keep_alive_gpu = self.mgr.keep_alive_cpu = -1
-        self.mgr._base_model, self.mgr._state = self.base, TTSState.GPU
+        self.mgr._base_model, self.mgr._state = self.base, ModelState.GPU
         p = mock.patch.object(tts_server, "_mgr", self.mgr)
         p.start()
         self.addCleanup(p.stop)

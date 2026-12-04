@@ -73,7 +73,6 @@ import subprocess
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from enum import Enum
 from typing import Any, Callable, Optional, Protocol
 
 import numpy as np
@@ -91,6 +90,7 @@ from argus_cortex.limits import (
 )
 from argus_cortex.net import UrlRefused, afetch
 from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex import ModelState
 from argus_cortex import settings as suite_settings
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -109,10 +109,6 @@ def _env_float(name: str, default: float) -> float:
     return float(os.getenv(name, str(default)))
 
 
-def _env_int(name: str, default: int) -> int:
-    return int(os.getenv(name, str(default)))
-
-
 # The weights: the CTranslate2 conversion of openai/whisper-large-v3-turbo that faster-whisper's own
 # "large-v3-turbo" alias downloads (MIT, like the original), pinned to one commit.
 MODEL_REPO = os.getenv("STT_MODEL", "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
@@ -123,24 +119,24 @@ ECHO_REVISION: Optional[str] = os.getenv("ECHO_REVISION", "").strip() or None
 MODEL_PATH = os.getenv("STT_MODEL_PATH", "")
 DEVICE = os.getenv("STT_DEVICE", "cuda")
 COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "float16" if DEVICE.startswith("cuda") else "int8")
-BEAM_SIZE = _env_int("STT_BEAM_SIZE", 5)
+BEAM_SIZE = suite_settings.get_int("STT_BEAM_SIZE", 5)
 PRELOAD = os.getenv("STT_PRELOAD", "0") == "1"
 KEEP_ALIVE_GPU = _env_float("STT_KEEP_ALIVE_GPU", 300)
 KEEP_ALIVE_CPU = _env_float("STT_KEEP_ALIVE_CPU", 600)
-CONCURRENCY = max(1, _env_int("STT_CONCURRENCY", 1))
+CONCURRENCY = max(1, suite_settings.get_int("STT_CONCURRENCY", 1))
 QUEUE_TIMEOUT_S = _env_float("STT_QUEUE_TIMEOUT_S", 30)
-MAX_DECODES = max(1, _env_int("STT_MAX_DECODES", 2))
+MAX_DECODES = max(1, suite_settings.get_int("STT_MAX_DECODES", 2))
 MAX_UPLOAD_BYTES = int(_env_float("STT_MAX_UPLOAD_MB", 50) * 1024 * 1024)
 MAX_SECONDS = _env_float("STT_MAX_SECONDS", 600)
-STREAM_MAX_SESSIONS = max(1, _env_int("STT_STREAM_MAX_SESSIONS", 4))
-STREAM_MIN_SILENCE_MS = _env_int("STT_STREAM_MIN_SILENCE_MS", 600)
+STREAM_MAX_SESSIONS = max(1, suite_settings.get_int("STT_STREAM_MAX_SESSIONS", 4))
+STREAM_MIN_SILENCE_MS = suite_settings.get_int("STT_STREAM_MIN_SILENCE_MS", 600)
 STREAM_MAX_UTTERANCE_S = _env_float("STT_STREAM_MAX_UTTERANCE_S", 30)
 STREAM_PARTIAL_S = _env_float("STT_STREAM_PARTIAL_S", 1.0)
 VAD_THRESHOLD = _env_float("STT_VAD_THRESHOLD", 0.5)
 # /transcriptions (agent-composer's route). Its byte and duration caps are MAX_UPLOAD_BYTES and MAX_SECONDS.
 VAD_FILTER = os.getenv("STT_VAD_FILTER", "1") == "1"
 AUDIO_URL_ALLOWED_HOSTS = tuple(h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip())
-AUDIO_URL_MAX_REDIRECTS = max(0, _env_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
+AUDIO_URL_MAX_REDIRECTS = max(0, suite_settings.get_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
 DOWNLOAD_TIMEOUT = _env_float("STT_DOWNLOAD_TIMEOUT", 30)
 DECODE_TIMEOUT = _env_float("STT_DECODE_TIMEOUT", 120)
 # Demuxers ffmpeg may pick (it probes the content, whatever the URL says). Plain audio/AV containers only: a playlist
@@ -270,21 +266,13 @@ class WhisperBackend:
 backend_factory: Callable[[], Backend] = WhisperBackend
 
 
-class State(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
-
-
 class ModelManager:
     """unloaded -> gpu <-> cpu -> unloaded, with leases and keep-alive timers (as the TTS engines)."""
 
     def __init__(self) -> None:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
-        self.state = State.UNLOADED
+        self.state = ModelState.UNLOADED
         self.error: Optional[str] = None
         self.backend: Optional[Backend] = None
         self.last_used = 0.0
@@ -297,14 +285,14 @@ class ModelManager:
     def resident_device(self) -> bool:
         return DEVICE.startswith("cuda")
 
-    async def _shielded(self, fn: Callable[[], None], ok: State) -> None:
+    async def _shielded(self, fn: Callable[[], None], ok: ModelState) -> None:
         """Run a load or move in a thread as its own task: a cancelled caller can't strand LOADING."""
 
         async def run() -> None:
             try:
                 await asyncio.to_thread(fn)
             except BaseException as exc:
-                self.state = State.ERROR
+                self.state = ModelState.ERROR
                 self.error = str(exc) or type(exc).__name__
                 logger.error("stt_transition_failed", error=self.error)
                 raise
@@ -326,9 +314,9 @@ class ModelManager:
 
     async def _ensure_locked(self) -> None:
         await self._await_transition()
-        if self.state == State.GPU and self.backend is not None:
+        if self.state == ModelState.GPU and self.backend is not None:
             return
-        if self.state in (State.UNLOADED, State.ERROR) or self.backend is None:
+        if self.state in (ModelState.UNLOADED, ModelState.ERROR) or self.backend is None:
             # A failed load or move leaves its backend partly on the GPU or in RAM: free it before building another.
             stale, self.backend = self.backend, None
             if stale is not None:
@@ -336,12 +324,12 @@ class ModelManager:
                     await asyncio.to_thread(stale.free)
                 except Exception as exc:
                     logger.warning("stt_free_failed", error=str(exc) or type(exc).__name__)
-            self.state = State.LOADING
+            self.state = ModelState.LOADING
             self.backend = backend_factory()
-            await self._shielded(self.backend.load, State.GPU)
-        elif self.state == State.CPU:
-            await self._shielded(self.backend.to_device, State.GPU)
-        if self.state != State.GPU or self.backend is None:
+            await self._shielded(self.backend.load, ModelState.GPU)
+        elif self.state == ModelState.CPU:
+            await self._shielded(self.backend.to_device, ModelState.GPU)
+        if self.state != ModelState.GPU or self.backend is None:
             raise RuntimeError(f"stt model not ready (state {self.state.value})")
 
     async def ensure_loaded(self) -> None:
@@ -380,9 +368,9 @@ class ModelManager:
             if self.active > 0:
                 return False
             await self._await_transition()
-            if self.state != State.GPU or not self.resident_device or self.backend is None:
+            if self.state != ModelState.GPU or not self.resident_device or self.backend is None:
                 return False
-            await self._shielded(self.backend.to_cpu, State.CPU)
+            await self._shielded(self.backend.to_cpu, ModelState.CPU)
         # The eviction loop goes on to its CPU phase itself; arming here would start a second, untracked loop.
         if self.active == 0 and asyncio.current_task() is not self._evict_task:
             self._arm_evict()
@@ -397,7 +385,7 @@ class ModelManager:
             if self.backend is not None:
                 await asyncio.to_thread(self.backend.free)
             self.backend = None
-            self.state = State.UNLOADED
+            self.state = ModelState.UNLOADED
             logger.info("stt_unloaded")
             return True
 
@@ -412,18 +400,18 @@ class ModelManager:
 
     async def _eviction_loop(self) -> None:
         try:
-            if self.state == State.GPU:
+            if self.state == ModelState.GPU:
                 if self.keep_alive_gpu < 0:
                     return
                 if self.keep_alive_gpu > 0:
                     await asyncio.sleep(self.keep_alive_gpu)
                     if time.time() - self.last_used < self.keep_alive_gpu:
                         return
-                if self.state == State.GPU and self.resident_device and not await self.evict():
+                if self.state == ModelState.GPU and self.resident_device and not await self.evict():
                     return
-            elif self.state != State.CPU:
+            elif self.state != ModelState.CPU:
                 return
-            if self.active > 0 or self.state not in (State.CPU, State.GPU):
+            if self.active > 0 or self.state not in (ModelState.CPU, ModelState.GPU):
                 return
             if self.keep_alive_cpu < 0:
                 return
@@ -516,7 +504,7 @@ async def transcribe(
         lang = normalise_language(language if language else language_query)
     except LanguageError as exc:
         return _error(422, str(exc))
-    if mgr.state == State.LOADING:
+    if mgr.state == ModelState.LOADING:
         return _error(503, "model loading", retry_after=10)
     try:
         data = await read_upload(audio, MAX_UPLOAD_BYTES, what="audio")
@@ -722,7 +710,7 @@ async def transcriptions(request: Request):
         lang = normalise_language(req.language)
     except LanguageError as exc:
         return _error(422, str(exc))
-    if mgr.state == State.LOADING:
+    if mgr.state == ModelState.LOADING:
         return _error(503, "model loading", retry_after=10)
 
     # At most MAX_DECODES requests fetch and decode at once (each holds its audio, its samples and maybe an ffmpeg
@@ -1009,7 +997,7 @@ def _gpu_block() -> dict:
 
             free = free_vram_mb()
     return {
-        "loaded": mgr.state in (State.CPU, State.GPU),
+        "loaded": mgr.state in (ModelState.CPU, ModelState.GPU),
         "model_state": mgr.state.value,
         "idle_s": _idle_s(),
         "free_vram_mb": free,
@@ -1055,7 +1043,7 @@ def _health_fields() -> dict:
         # image digest.
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},
     }
-    if mgr.state == State.ERROR:
+    if mgr.state == ModelState.ERROR:
         body["error"] = mgr.error
     return body
 
@@ -1063,12 +1051,12 @@ def _health_fields() -> dict:
 async def _health_unready() -> Optional[dict]:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     model loads, the body Whisper has always sent then (not ServiceHealth)."""
-    return {"status": "loading"} if mgr.state == State.LOADING else None
+    return {"status": "loading"} if mgr.state == ModelState.LOADING else None
 
 
 async def _model_check() -> DependencyCheck:
     """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
-    failed = mgr.state == State.ERROR
+    failed = mgr.state == ModelState.ERROR
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
@@ -1131,15 +1119,15 @@ def _busy() -> JSONResponse:
 
 @app.post("/admin/evict", dependencies=[Depends(_require_admin)])
 async def admin_evict():
-    was_gpu = mgr.state == State.GPU
+    was_gpu = mgr.state == ModelState.GPU
     if not await mgr.evict() and mgr.active:
         return _busy()
-    return {"status": "evicted", "unloaded": was_gpu and mgr.state == State.CPU, "model_state": mgr.state.value, "gpu": _gpu_block()}
+    return {"status": "evicted", "unloaded": was_gpu and mgr.state == ModelState.CPU, "model_state": mgr.state.value, "gpu": _gpu_block()}
 
 
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
-    was_loaded = mgr.state in (State.CPU, State.GPU)
+    was_loaded = mgr.state in (ModelState.CPU, ModelState.GPU)
     if not await mgr.unload():
         return _busy()
     return {"status": "unloaded", "unloaded": was_loaded, "model_state": mgr.state.value, "gpu": _gpu_block()}

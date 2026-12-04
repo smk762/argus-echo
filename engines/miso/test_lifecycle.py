@@ -63,7 +63,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(srv.MisoModelManager, "_move", _move), mock.patch.object(srv, "logger") as log:
             await self.mgr.ensure_ready()
-            self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.UNLOADED))
+            self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.UNLOADED))
             self.assertEqual(self.moves, ["cpu"])
             self.assertIsNone(self.mgr.generator)
             self.assertFalse(self.mgr._ready_for_generation())
@@ -71,7 +71,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("miso_demote_failed", [c.args[0] for c in log.error.call_args_list])
         # The next request starts over with a fresh load.
         await self.mgr.ensure_ready()
-        self.assertEqual(self.mgr.state, srv.TTSState.GPU)
+        self.assertEqual(self.mgr.state, srv.ModelState.GPU)
         self.assertEqual(self.loads, 2)
 
     async def test_evict_loop_logs_a_failed_transition(self):
@@ -88,40 +88,40 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_cpu_zero_skips_cpu_stage_and_unloads(self):
         self._configure(gpu=0.05, cpu=0)
         await self.mgr.ensure_ready()
-        self.assertEqual(self.mgr.state, srv.TTSState.GPU)
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.UNLOADED))
+        self.assertEqual(self.mgr.state, srv.ModelState.GPU)
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.UNLOADED))
         self.assertIsNone(self.mgr.generator)
         self.assertNotIn("cpu", self.moves)  # never parked on CPU
 
     async def test_gpu_then_cpu_then_unload(self):
         self._configure(gpu=0.05, cpu=0.1)
         await self.mgr.ensure_ready()
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.CPU))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.CPU))
         self.assertEqual(self.moves, ["cpu"])
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.UNLOADED))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.UNLOADED))
         self.assertIsNone(self.mgr.generator)
 
     async def test_cpu_minus_one_parks_on_cpu_for_ever(self):
         self._configure(gpu=0.05, cpu=-1)
         await self.mgr.ensure_ready()
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.CPU))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.CPU))
         await asyncio.sleep(0.2)
-        self.assertEqual(self.mgr.state, srv.TTSState.CPU)
+        self.assertEqual(self.mgr.state, srv.ModelState.CPU)
         self.assertIsNotNone(self.mgr.generator)
 
     async def test_gpu_minus_one_stays_on_gpu(self):
         self._configure(gpu=-1, cpu=0)
         await self.mgr.ensure_ready()
         await asyncio.sleep(0.1)
-        self.assertEqual(self.mgr.state, srv.TTSState.GPU)
+        self.assertEqual(self.mgr.state, srv.ModelState.GPU)
         self.assertIsNone(self.mgr._evict_task)
 
     async def test_promote_from_cpu_reloads_nothing(self):
         self._configure(gpu=0.05, cpu=-1)
         await self.mgr.ensure_ready()
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.CPU))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.CPU))
         await self.mgr.ensure_ready()
-        self.assertEqual(self.mgr.state, srv.TTSState.GPU)
+        self.assertEqual(self.mgr.state, srv.ModelState.GPU)
         self.assertEqual(self.moves, ["cpu", "cuda"])
         self.assertEqual(self.loads, 1)
 
@@ -131,9 +131,9 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         async with self.mgr.hold():
             await self.mgr.ensure_ready()
             await asyncio.sleep(0.1)  # with keep-alive 0 the evict loop already ran
-            self.assertEqual(self.mgr.state, srv.TTSState.GPU)
+            self.assertEqual(self.mgr.state, srv.ModelState.GPU)
             self.assertIsNotNone(self.mgr.generator)
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.UNLOADED))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.UNLOADED))
 
     async def test_idle_transition_rechecks_under_load_lock(self):
         """A request that enters hold() after the evict loop's check still wins."""
@@ -142,7 +142,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         async with self.mgr.hold():
             await self.mgr.unload(if_idle=True)
             await self.mgr.demote_to_cpu(if_idle=True)
-            self.assertEqual(self.mgr.state, srv.TTSState.GPU)
+            self.assertEqual(self.mgr.state, srv.ModelState.GPU)
             self.assertIsNotNone(self.mgr.generator)
 
     async def test_gen_lock_blocks_eviction_and_release_rearms(self):
@@ -151,9 +151,9 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         # ensure_ready armed an immediate evict; take the lock before it runs.
         self.assertTrue(await self.mgr.acquire_gen("r1", "test"))
         await asyncio.sleep(0.1)
-        self.assertEqual(self.mgr.state, srv.TTSState.GPU)
+        self.assertEqual(self.mgr.state, srv.ModelState.GPU)
         await self.mgr.run_locked(lambda: None)
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.UNLOADED))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.UNLOADED))
 
     async def test_acquire_after_unload_refuses(self):
         """An /admin/unload that lands after ensure_ready() must not hand out a None generator."""
@@ -173,8 +173,8 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_cpu_device_unloads_after_both_keep_alives(self):
         self._configure(gpu=0.05, cpu=0.05, device="cpu")
         await self.mgr.ensure_ready()
-        self.assertEqual(self.mgr.state, srv.TTSState.CPU)
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.UNLOADED))
+        self.assertEqual(self.mgr.state, srv.ModelState.CPU)
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.UNLOADED))
         self.assertEqual(self.moves, [])
 
     async def test_oom_on_load_keeps_nothing(self):
@@ -188,7 +188,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
             await self.mgr.ensure_ready()
         self.assertTrue(ctx.exception.oom)
         self.assertIsNone(ctx.exception.__context__)  # nothing pins the failed load's frames
-        self.assertEqual(self.mgr.state, srv.TTSState.UNLOADED)
+        self.assertEqual(self.mgr.state, srv.ModelState.UNLOADED)
         self.assertIsNone(self.mgr.generator)
 
     async def test_non_oom_load_failure_is_error_state(self):
@@ -199,14 +199,14 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(srv.MisoLoadError) as ctx:
             await self.mgr.ensure_ready()
         self.assertFalse(ctx.exception.oom)
-        self.assertEqual(self.mgr.state, srv.TTSState.ERROR)
+        self.assertEqual(self.mgr.state, srv.ModelState.ERROR)
 
     async def test_oom_promotion_unloads_instead_of_splitting(self):
         import torch
 
         self._configure(gpu=0.05, cpu=-1)
         await self.mgr.ensure_ready()
-        self.assertTrue(await self._until(lambda: self.mgr.state == srv.TTSState.CPU))
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.CPU))
 
         def _move_oom(mgr, dev):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
@@ -214,7 +214,7 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(srv.MisoModelManager, "_move", _move_oom):
             with self.assertRaises(srv.MisoLoadError):
                 await self.mgr.ensure_ready()
-        self.assertEqual(self.mgr.state, srv.TTSState.UNLOADED)
+        self.assertEqual(self.mgr.state, srv.ModelState.UNLOADED)
         self.assertIsNone(self.mgr.generator)
 
     async def test_synthesise_oom_load_is_503_with_retry_after(self):

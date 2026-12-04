@@ -25,7 +25,8 @@ if "torch" not in sys.modules:
 import numpy as np  # noqa: E402
 
 import tts_server  # noqa: E402
-from tts_server import TTSModelManager, TTSState  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
+from tts_server import TTSModelManager  # noqa: E402
 
 S1 = "The first sentence is long enough."
 S2 = "Here is the second one, also long."
@@ -88,7 +89,7 @@ def _manager(custom) -> TTSModelManager:
     mgr = TTSModelManager()
     mgr.keep_alive_gpu = mgr.keep_alive_cpu = -1
     mgr._custom_model = custom
-    mgr._state = TTSState.GPU
+    mgr._state = ModelState.GPU
     return mgr
 
 

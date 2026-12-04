@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 class _Untouchable:
     """Stands in for the model manager: any lease means the request got too far."""
 
-    state = xs.TTSState.UNLOADED
+    state = xs.ModelState.UNLOADED
 
     def lease(self):
         raise AssertionError("request reached the model")
