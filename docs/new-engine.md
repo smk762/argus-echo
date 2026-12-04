@@ -73,6 +73,7 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 - [ ] **CI**: the engine in `.github/workflows/engines.yml`'s test matrix and the `compose` job's profile loop, and in
       `release.yml`'s image matrix (`ghcr.io/smk762/argus-echo-<engine>`).
 - [ ] **Docs**: `docs/<engine>.md` (model choice, licences, VRAM, settings), its column or section in docs/api.md,
-      the README engine list, CLAUDE.md's Layout and any new "Must never happen" rows, and echo's row in
-      argus-cortex's SUITE.md (a PR in the same release).
+      the README engine list, CLAUDE.md's Layout, a row in INVARIANTS.md for each new rule a check enforces (or in
+      CLAUDE.md's "Must never happen (gaps)" until one does), and echo's row in argus-cortex's SUITE.md (a PR in
+      the same release).
 - [ ] **Check it live**: `argus-echo check http://127.0.0.1:<port>` passes for every capability it advertises.
