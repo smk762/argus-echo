@@ -457,6 +457,27 @@ class StreamTest(EngineTest):
         self.assertIn("words", final["segments"][0])
         self.assertTrue(all(c["language"] == "en" and c["words"] for c in self.backend.calls))
 
+    def test_a_partial_that_finds_no_slot_is_skipped_and_the_utterance_still_ends_in_a_final(self):
+        real = stt_server.run_transcription
+        attempts = []
+
+        async def first_call_busy(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:  # the first call is a partial, made while speech goes on
+                raise stt_server.Busy()
+            return await real(*args, **kwargs)
+
+        with mock.patch.object(stt_server, "run_transcription", first_call_busy):
+            with self.client.websocket_connect("/transcribe/stream") as ws:
+                ws.receive_json()
+                ws.send_bytes(pcm(0.5, 0.0))
+                for _ in range(10):
+                    ws.send_bytes(pcm(0.15, 0.5))
+                ws.send_bytes(pcm(0.6, 0.0))
+                msgs = self.collect(ws, {"final", "error"})
+        self.assertEqual(msgs[-1]["type"], "final", msgs)
+        self.assertGreater(len(attempts), 1)
+
     def test_end_flushes_the_open_utterance_and_closes(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:
             ws.receive_json()

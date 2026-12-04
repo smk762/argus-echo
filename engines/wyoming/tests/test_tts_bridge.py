@@ -98,6 +98,17 @@ class CloneKeyTests(_CacheCase):
         self.assertEqual([c.args[0].type for c in handler.write_event.call_args_list], ["audio-start", "audio-stop"])
 
 
+    async def test_blank_text_gets_an_empty_clip_and_no_upstream_request(self):
+        for text in ("", "   \n\t"):
+            handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+            handler.write_event = mock.AsyncMock()
+            with mock.patch.object(tts_bridge.httpx, "AsyncClient") as upstream:
+                await handler._synthesize(Synthesize(text=text))
+            upstream.assert_not_called()
+            events = [c.args[0] for c in handler.write_event.call_args_list]
+            self.assertEqual([e.type for e in events], ["audio-start", "audio-stop"], msg=repr(text))
+
+
 class StreamRateTests(unittest.TestCase):
     def test_rate_comes_from_the_stream_header(self):
         self.assertEqual(tts_bridge._stream_rate({"x-sample-rate": "16000"}), 16000)

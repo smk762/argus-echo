@@ -41,10 +41,11 @@ from tts_server import TTSModelManager, TTSState  # noqa: E402
 
 
 class FakeTensor:
-    def __init__(self, shape, floating=True, dtype=None):
+    def __init__(self, shape, floating=True, dtype=None, values=None):
         self.shape = tuple(shape)
         self.floating = floating
         self.dtype = dtype or ("float32" if floating else "int64")
+        self.values = values  # what _to_array reads; zeros when None
 
     def is_floating_point(self):
         return self.floating
@@ -104,8 +105,10 @@ def saved(obj) -> bytes:
 
 
 def _to_array(t: FakeTensor):
-    """tts_server._to_array for a FakeTensor: zeros of its shape, float32 or int64, and its dtype name."""
-    return np.zeros(t.shape, dtype=np.float32 if t.floating else np.int64), t.dtype
+    """tts_server._to_array for a FakeTensor: its values (zeros if none), float32 or int64, and its dtype name."""
+    kind = np.float32 if t.floating else np.int64
+    values = np.zeros(t.shape) if t.values is None else np.asarray(t.values).reshape(t.shape)
+    return values.astype(kind), t.dtype
 
 
 def _from_array(a: np.ndarray, dtype: str) -> FakeTensor:
@@ -223,6 +226,11 @@ class LoadPromptTests(_Base):
             self.assertEqual(out[0].icl_mode, items[0].icl_mode)
             self.assertEqual(out[0].ref_text, items[0].ref_text)
 
+    def test_accepts_codes_at_both_ends_of_the_codebook(self):
+        item = icl_item()
+        item.ref_code = FakeTensor((2, 16), floating=False, values=[0] * 16 + [2047] * 16)
+        self.assertEqual(tts_server._load_prompt(saved([item]))[0].ref_code.shape, (2, 16))
+
     def test_xvector_prompt_drops_any_ref_code(self):
         item = xvec_item()
         item.ref_code = FakeTensor((3, 16), floating=False)
@@ -246,6 +254,15 @@ class LoadPromptTests(_Base):
             "int embedding": [FakeItem(None, FakeTensor((8,), floating=False), True, False, None)],
             "huge embedding": [FakeItem(None, FakeTensor((100_000,)), True, False, None)],
             "text not str": [FakeItem(None, FakeTensor((8,)), True, False, 42)],
+            "1-D ref_code": [FakeItem(FakeTensor((80,), floating=False), FakeTensor((8,)), False, True, "x")],
+            "ref_code with 8 codebooks": [FakeItem(FakeTensor((5, 8), floating=False), FakeTensor((8,)), False,
+                                                   True, "x")],
+            "negative code": [FakeItem(FakeTensor((1, 16), floating=False, values=[-1] + [0] * 15),
+                                       FakeTensor((8,)), False, True, "x")],
+            "code past the codebook": [FakeItem(FakeTensor((1, 16), floating=False, values=[0] * 15 + [2048]),
+                                                FakeTensor((8,)), False, True, "x")],
+            "NaN embedding": [FakeItem(None, FakeTensor((2,), values=[0.1, float("nan")]), True, False, None)],
+            "infinite embedding": [FakeItem(None, FakeTensor((2,), values=[float("inf"), 0.1]), True, False, None)],
         }
         for name, obj in bad.items():
             with self.assertRaises(ValueError, msg=name):
@@ -578,6 +595,28 @@ class ClipMetricsTests(unittest.TestCase):
         m = tts_server._quick_clip_metrics(audio, 24000)
         self.assertGreater(m["clip_ratio"], 0.1)
         self.assertEqual(m["peak"], 1.0)
+
+
+class ScoreClipsTests(unittest.TestCase):
+    def _scored(self, **metrics):
+        item = {"flags": [], "snr_db": 40.0, "clip_ratio": 0.0, "consistency": 0.95, **metrics}
+        tts_server._score_clips([item])
+        return item
+
+    def test_a_clip_too_short_to_clone_is_never_recommended(self):
+        item = self._scored(speech_seconds=2.9)  # clean and consistent: scores over the threshold
+        self.assertGreaterEqual(item["score"], tts_server.ANALYZE_SCORE_THRESHOLD)
+        self.assertIn("very_short", item["flags"])
+        self.assertFalse(item["recommended"])
+
+    def test_a_clip_with_no_speech_is_very_short(self):
+        for metrics in ({"speech_seconds": 0.0}, {}):
+            self.assertIn("very_short", self._scored(**metrics)["flags"])
+
+    def test_a_long_clean_clip_is_recommended(self):
+        item = self._scored(speech_seconds=6.0)
+        self.assertNotIn("very_short", item["flags"])
+        self.assertTrue(item["recommended"])
 
 
 class AnalyzeClipsTests(unittest.TestCase):

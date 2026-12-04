@@ -92,6 +92,10 @@ def test_the_install_scan_joins_continuation_lines() -> None:
     ]
 
 
+#: ``spacy`` as a package of its own in an install command: not ``spacy-legacy`` or ``spacy-loggers``.
+_SPACY_INSTALL = re.compile(r"(?<![\w-])spacy(?![\w-])")
+
+
 def _splits_text(engine: str) -> bool:
     """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
     return any(re.search(r"enable_text_splitting\s*=\s*True", p.read_text()) for p in (ENGINES / engine).glob("*.py"))
@@ -105,14 +109,16 @@ def test_an_engine_that_splits_text_installs_spacy() -> None:
     for engine in splitters:
         command, _flag, constraints = PINNED_IMAGES[engine]
         installs = _install_commands((ENGINES / engine / "Dockerfile").read_text(), command)
-        assert any(re.search(r"(?<![\w-])spacy(?![\w-])", i) for i in installs), f"{engine}: no `spacy` install"
+        assert any(_SPACY_INSTALL.search(i) for i in installs), f"{engine}: no `spacy` install"
         pins = (ENGINES / engine / constraints).read_text().splitlines()
         assert any(line.startswith("spacy==") for line in pins), f"{engine}: {constraints} doesn't pin spacy"
 
 
 def test_the_spacy_scan_bites() -> None:
-    install = "RUN pip install -c /tmp/constraints.txt coqui-tts spacy-legacy"
-    assert not re.search(r"(?<![\w-])spacy(?![\w-])", install)
+    for install in ("RUN pip install -c /tmp/constraints.txt coqui-tts spacy", "RUN pip install spacy==3.7.5"):
+        assert _SPACY_INSTALL.search(install), install
+    for install in ("RUN pip install -c /tmp/constraints.txt coqui-tts spacy-legacy", "RUN pip install spacy_x"):
+        assert not _SPACY_INSTALL.search(install), install
 
 
 # Each engine's compose service, the argus.peer name callers ask for, and (in gpu-tenant.yaml) its container.
@@ -144,13 +150,29 @@ def test_every_engine_container_carries_the_discovery_labels() -> None:
         assert ':8031"' in block, f"{service}: argus.port must be the container port it publishes"
 
 
+def _peer_label_mark(service: str) -> re.Pattern:
+    """The not-a-peer mark, with its reason, on the service's own line. ``[ \\t]``, not ``\\s``: ``\\s`` matches a
+    newline, so a mark on the next line, or a bare mark followed by the next line, would pass."""
+    return re.compile(rf"^  {re.escape(service)}:[ \t]+# nosemgrep: service-peer-label[ \t]+\S", re.M)
+
+
 def test_a_wyoming_bridge_is_not_labelled_as_a_peer() -> None:
     # The bridges speak Wyoming and serve no /health, so a directory built from the labels must not list them.
     for service in ("wyoming-xtts", "wyoming-miso", "wyoming-qwen", "wyoming-grok", "wyoming-whisper"):
         assert "argus.peer" not in _compose_service(service)
         # argus-ci's service-peer-label rule needs the not-a-peer mark on the service's own line.
         compose = (ROOT / "compose.yaml").read_text()
-        assert re.search(rf"^  {service}:\s+# nosemgrep: service-peer-label\s+\S", compose, re.M), service
+        assert _peer_label_mark(service).search(compose), service
+
+
+def test_the_peer_label_mark_scan_bites() -> None:
+    mark = _peer_label_mark("wyoming-xtts")
+    assert mark.search("services:\n  wyoming-xtts:  # nosemgrep: service-peer-label -- speaks Wyoming\n    image: x\n")
+    for compose in (
+        "services:\n  wyoming-xtts:\n    # nosemgrep: service-peer-label -- speaks Wyoming\n    image: x\n",
+        "services:\n  wyoming-xtts:  # nosemgrep: service-peer-label\n    image: x\n",
+    ):
+        assert not mark.search(compose), compose
 
 
 def test_the_suite_file_mount_is_opt_in() -> None:

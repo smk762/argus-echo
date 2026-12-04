@@ -194,6 +194,11 @@ _MAX_META_BYTES = 64 * 1024
 _MAX_SPK_EMBEDDING = 8192
 _MAX_REF_CODE_NUMEL = 4_000_000
 _MAX_REF_TEXT_CHARS = 10_000
+# The 12 Hz speech tokenizer's codec (qwen-tts 0.1.1, Qwen3TTSTokenizerV2Config): an ICL ref_code is (frames, 16) and
+# each column indexes an nn.Embedding of 2048 codes. A code outside [0, 2048) is a device-side assert on CUDA, which
+# breaks the CUDA context for every later request, so a stored clone's codes are range-checked before they're used.
+_CODEC_CODEBOOKS = 16
+_CODEC_CODEBOOK_SIZE = 2048
 
 # ── GPU memory lifecycle ─────────────────────────────────────────────────────
 
@@ -999,6 +1004,7 @@ def _validate_prompt(loaded, cls) -> list:
     """``loaded`` must be one ``VoiceClonePromptItem`` in a list, as
     ``create_voice_clone_prompt`` makes for one reference clip. Another engine's
     ``prompt.pt`` (a dict of tensors) fails here."""
+    import numpy as np
     import torch
 
     if not (isinstance(loaded, list) and len(loaded) == 1 and isinstance(loaded[0], cls)):
@@ -1009,6 +1015,8 @@ def _validate_prompt(loaded, cls) -> list:
     if not (torch.is_tensor(spk) and spk.is_floating_point() and spk.dim() == 1
             and 0 < spk.numel() <= _MAX_SPK_EMBEDDING):
         raise ValueError("prompt.pt's ref_spk_embedding must be a 1-D float tensor")
+    if not np.isfinite(_to_array(spk)[0]).all():
+        raise ValueError("prompt.pt's ref_spk_embedding must be finite (no NaN or infinity)")
     xvec, icl = item.x_vector_only_mode, item.icl_mode
     if not (isinstance(xvec, bool) and isinstance(icl, bool) and xvec != icl):
         raise ValueError("prompt.pt must set exactly one of x_vector_only_mode and icl_mode")
@@ -1020,8 +1028,13 @@ def _validate_prompt(loaded, cls) -> list:
     if icl:
         code = item.ref_code
         if not (torch.is_tensor(code) and not code.is_floating_point() and not code.is_complex()
-                and code.dtype != torch.bool and code.dim() in (1, 2) and 0 < code.numel() <= _MAX_REF_CODE_NUMEL):
-            raise ValueError("an ICL prompt.pt needs its ref_code as an integer tensor")
+                and code.dtype != torch.bool and code.dim() == 2 and 0 < code.numel() <= _MAX_REF_CODE_NUMEL):
+            raise ValueError("an ICL prompt.pt needs its ref_code as a 2-D integer tensor")
+        if code.shape[-1] != _CODEC_CODEBOOKS:
+            raise ValueError(f"an ICL prompt.pt's ref_code must have {_CODEC_CODEBOOKS} codebooks")
+        values = _to_array(code)[0]
+        if values.min() < 0 or values.max() >= _CODEC_CODEBOOK_SIZE:
+            raise ValueError(f"an ICL prompt.pt's ref_code values must be in [0, {_CODEC_CODEBOOK_SIZE})")
         if not text:
             raise ValueError("an ICL prompt.pt needs its ref_text")
         code = code.detach().cpu()
@@ -2348,11 +2361,11 @@ def _score_clips(items: list[dict]) -> None:
             item["flags"].append("clipping")
         if snr is not None and snr < 15:
             item["flags"].append("noisy")
-        if speech and speech < 3.0:  # /clone-voice refuses under 3 s
+        if speech < 3.0:  # /clone-voice refuses under 3 s; no speech at all is the shortest
             item["flags"].append("very_short")
         if cons_norm < 0.3:
             item["flags"].append("outlier")
-        item["recommended"] = score >= ANALYZE_SCORE_THRESHOLD
+        item["recommended"] = score >= ANALYZE_SCORE_THRESHOLD and "very_short" not in item["flags"]
         item["flags"] = sorted(set(item["flags"]))
 
 
