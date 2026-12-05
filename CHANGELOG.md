@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Changed
+- **The suite settings directory is mounted in every engine** (#72). `compose.yaml` mounts the host's `/etc/argus`
+  read-only and adds `group_add: ["8120"]`, so the engines read `/etc/argus/suite.env` (root-owned, group argus,
+  mode 640; cortex ADR-0009) with no override file. A host without the directory still starts.
+  `compose.suite.yaml` now only swaps the directory for `ARGUS_SUITE_DIR`. **Migration:** `ARGUS_SUITE_ENV` (a
+  file path) is gone. Move a root-owned suite file to `/etc/argus/suite.env`, or point `ARGUS_SUITE_DIR` at the
+  directory that holds it.
 - **argus-cortex `>=0.19,<0.20`** for the package and every engine (#78); the XTTS and Qwen images and Grok's
   requirements pin `argus-cortex==0.19.0`. The engines drop their copies for cortex's shared versions:
   `TTSState` (Miso, XTTS, Qwen) and `State` (Whisper) become `argus_cortex.ModelState`, `_clamp01` (Miso, XTTS,
