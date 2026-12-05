@@ -118,6 +118,22 @@ class AnalyzeClipsTest(unittest.TestCase):
         self.assertEqual(out["order"][-1], 1)
         self.assertLess(out["clips"][1]["score"], out["clips"][0]["score"])
 
+    def test_a_clip_with_no_speech_is_flagged_very_short_and_not_recommended(self):
+        # speech_seconds 0.0 is a measurement (VAD found nothing), not a missing value.
+        def metrics(path):
+            speech = 0.0 if path == "silent" else 8.0
+            return {"flags": [], "raw_seconds": 8.0, "peak": 0.5, "clip_ratio": 0.0, "speech_seconds": speech}
+
+        with mock.patch.object(srv, "_quick_clip_metrics", side_effect=metrics), mock.patch.object(
+            srv, "ANALYZE_SCORE_THRESHOLD", 0
+        ):
+            out = srv._analyze_clips(["good", "silent"], ["good", "silent"])
+        silent = out["clips"][1]
+        self.assertIn("very_short", silent["flags"])
+        self.assertFalse(silent["recommended"])
+        self.assertTrue(out["clips"][0]["recommended"])
+        self.assertNotIn("very_short", out["clips"][0]["flags"])
+
 
 class FitContextTest(unittest.TestCase):
     def test_overlong_reference_is_refused_without_request_context(self):
