@@ -736,3 +736,23 @@ class GenerationErrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ListSpeakersTests(unittest.TestCase):
+    """GET /speakers reports each speaker's native language, not "en" for all of them."""
+
+    def test_each_speaker_has_its_native_language_and_unknown_is_null(self):
+        class _Leased(_Models):
+            @contextlib.asynccontextmanager
+            async def use(self):
+                yield
+
+        custom = mock.Mock()
+        custom.get_supported_speakers.return_value = ["vivian", "Ryan", "ono_anna", "sohee", "someone_new"]
+        with mock.patch.object(tts_server, "_mgr", _Leased(custom=custom)), \
+                mock.patch.object(tts_server, "_get_supported_languages", return_value=["en", "zh"]):
+            body = asyncio.run(tts_server.list_speakers())
+        langs = {s["id"]: s["language"] for s in body["speakers"]}
+        self.assertEqual(
+            langs, {"vivian": "zh", "Ryan": "en", "ono_anna": "ja", "sohee": "ko", "someone_new": None}
+        )
