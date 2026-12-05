@@ -126,6 +126,7 @@ import time
 import traceback
 import uuid
 import zipfile
+from urllib.parse import urlsplit
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -262,6 +263,9 @@ REF_PREPROCESS = os.getenv("MISO_PREPROCESS", "1") == "1"
 
 # Miso supports English only.
 SUPPORTED_LANGS = ["en"]
+# The optional /synthesise fields Miso applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (voice_description, instruction, emotion, speed, device).
+HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "speed", "seed", "temperature", "topk", "context"]
 
 
 def _primary_language(value: Optional[str]) -> str:
@@ -429,7 +433,15 @@ class S3Storage(Storage):
             raise RuntimeError(
                 "MISO_STORAGE_BACKEND=s3 needs S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY; there are no defaults"
             )
-        self.bucket = os.getenv("S3_BUCKET_NAME", "voice")
+        # Refuse an endpoint or bucket boto3 can't use here, at startup, rather than on the first put_object after
+        # a clip has been rendered (XTTS and Qwen do the same; INVARIANTS.md).
+        endpoint = urlsplit(self.endpoint.strip())
+        if endpoint.scheme not in ("http", "https") or not endpoint.netloc:
+            raise RuntimeError(f"S3_ENDPOINT_URL must be an http(s) URL, got {self.endpoint!r}")
+        self.endpoint = self.endpoint.strip()
+        self.bucket = os.getenv("S3_BUCKET_NAME", "voice").strip()
+        if not self.bucket:
+            raise RuntimeError("S3_BUCKET_NAME must be set")
         self.public_url = os.getenv("S3_PUBLIC_URL", "http://localhost:9000/voice").rstrip("/")
         self._client = None
 
@@ -2940,6 +2952,8 @@ def _health_fields(busy: Optional[dict]) -> dict:
         "busy": busy is not None,
         "active": busy,
         "engine": "miso",
+        "languages": list(SUPPORTED_LANGS),
+        "honoured_fields": list(HONOURED_FIELDS),
         "model": MODEL_SOURCE,
         "device": DEVICE,
         "model_state": _mgr.state.value,

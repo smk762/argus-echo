@@ -114,6 +114,28 @@ def test_a_malformed_service_health_fails() -> None:
     assert _finding(report, "service").detail.startswith("not argus-cortex ServiceHealth: status")
 
 
+def test_languages_and_honoured_fields_are_reported() -> None:
+    support = {"languages": ["en"], "honoured_fields": ["voice_clone_id", "seed"]}
+    report = check("http://e", transport=engine(health={**HEALTH, **support}))
+    assert report.ok, report.findings
+    assert _finding(report, "support").detail == "languages=en; honoured_fields=voice_clone_id,seed"
+
+
+def test_an_engine_from_before_languages_is_not_failed_for_it() -> None:
+    report = check("http://e", transport=engine())
+    assert report.ok and _finding(report, "support") is None
+
+
+@pytest.mark.parametrize(
+    "support",
+    [{"languages": "en"}, {"languages": []}, {"languages": ["en", ""]}, {"honoured_fields": [1]}],
+)
+def test_malformed_languages_or_honoured_fields_fail(support) -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, **support}))
+    assert not report.ok
+    assert not _finding(report, "support").ok
+
+
 def test_engine_without_clone_list_is_not_a_failure() -> None:
     report = check("http://e", transport=engine(clones=404))
     assert report.ok

@@ -202,6 +202,18 @@ itself; see [qwen.md](qwen.md#clones). See
 may key on it. `capabilities` lists the contracts the engine serves (`["tts"]` or `["stt"]`; `argus-echo check`
 runs only those suites, and treats an engine that names none as `tts`).
 
+Beside `capabilities`, two lists say what the engine supports, so a client needn't keep a per-engine table
+(`EngineSupport` in [contract/tts.py](../src/argus_echo/contract/tts.py); `argus-echo check` reports them):
+
+| Field | Engines | Value |
+| --- | --- | --- |
+| `languages` | every engine | The `language` codes it accepts, as it names them. Miso `["en"]`; XTTS its 17 (Chinese is `zh-cn`, though `zh` is accepted too); Qwen its 10; Grok xAI's 20, with their regions (`pt-BR`, `es-MX`, `ar-EG`, ...; a bare `pt` is accepted too); Whisper every language it can transcribe (none given still means detect) |
+| `honoured_fields` | TTS engines | The optional request fields it applies; it accepts and ignores the contract's others. Miso `voice_clone_id`, `speaker`, `language`, `speed`, `seed`, `temperature`, `topk`, `context`. XTTS `voice_clone_id`, `speaker`, `language`, `speed`, `device`, `seed`. Qwen `voice_clone_id`, `speaker`, `language`, `voice_description`, `instruction`, `emotion`, `speed`, `seed`, less the three instruction fields on the 0.6b CustomVoice model (read from the loaded model, else `QWEN_MODEL_SIZE`). Grok `voice_clone_id`, `speaker`, `language`, `speed`, `text_normalization`, `replace`, `optimize_streaming_latency` (not `seed`) |
+
+An engine from before these fields were added sends neither: treat that as unknown, not as empty. The Wyoming TTS bridge advertises
+`languages` to Home Assistant (unless `WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine
+without it.
+
 The same `200` body is argus-cortex's `ServiceHealth`, the shape every Argus service answers `/health` with:
 
 | Field | Value |

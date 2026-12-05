@@ -135,6 +135,17 @@ LANGUAGES = {
     )
 }
 BARE_REGION = {"ar": "ar-SA", "pt": "pt-BR", "es": "es-ES"}
+# The optional /synthesise fields Grok applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (voice_description, instruction, emotion, device, and seed: xAI has none).
+HONOURED_FIELDS = [
+    "voice_clone_id",
+    "speaker",
+    "language",
+    "speed",
+    "text_normalization",
+    "replace",
+    "optimize_streaming_latency",
+]
 
 # A voice id the engine forwards into an xAI URL or body: xAI's ids are 8 lowercase characters, its built-in names
 # are words; nothing outside this reaches xAI.
@@ -680,6 +691,8 @@ def _health_fields() -> dict:
     ready = _key_set()
     body = {
         "engine": "grok",
+        "languages": sorted(v for v in LANGUAGES.values() if v != "auto"),
+        "honoured_fields": list(HONOURED_FIELDS),
         "model": "xai/tts",
         "device": "remote",  # hosted by xAI; this process holds no model and no GPU memory
         "hosted": True,

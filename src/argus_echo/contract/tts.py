@@ -9,7 +9,8 @@ with every route and status code, is ``docs/api.md``.
   (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today.
 - ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
-  (``engine``, ``model``, ``device``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines
+  (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
+  as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines
   that load checkpoints, the loaded weights (:class:`Weights`, as ``weights``). ``POST /admin/{unload,evict,wake}``
   and ``POST /admin/load`` (:class:`LoadCheckpointRequest`; XTTS and Qwen) take
   ``Authorization: Bearer $ARGUS_ADMIN_TOKEN`` and are closed (503) while it is unset.
@@ -189,6 +190,21 @@ class ImageIdentity(BaseModel):
     version: str | None = None
     revision: str | None = None
     runtime: dict[str, str | None] | None = None
+
+
+class EngineSupport(BaseModel):
+    """What an engine speaks and applies, from ``GET /health`` (beside ``capabilities``), so a client needn't keep a
+    per-engine table. Both are ``None`` on an engine from before they were added.
+
+    ``languages``: the ``language`` codes the engine accepts, as it names them (Grok's carry xAI's regions,
+    ``pt-BR``; XTTS's Chinese is ``zh-cn``, though it takes ``zh`` too). A TTS engine refuses any other with ``422``;
+    an STT engine (Whisper) also detects the language when none is given.
+
+    ``honoured_fields``: the optional :class:`SynthesiseRequest` fields (and engine-specific extras, such as Miso's
+    ``temperature``) that the engine applies. It accepts and ignores the contract's other fields. TTS engines only."""
+
+    languages: list[str] | None = None
+    honoured_fields: list[str] | None = None
 
 
 class StreamFormat(BaseModel):

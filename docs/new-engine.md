@@ -22,7 +22,8 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       `argus_cortex.service.install_health(app, service="argus-echo", version=ECHO_VERSION, build=ECHO_REVISION,
       capabilities=CAPABILITIES, checks={"model": ...}, extra=_health_fields, check_ttl_s=0)`: top-level
       `model_state`, `busy` (a bool), `idle_s`, and a memory-only `gpu` block, plus `engine`, `model`, `device` and
-      **`capabilities`** (`_health_fields()`, `_gpu_block()`). A failed load is `status: degraded`, still `200`
+      **`capabilities`**, and `languages` (plus `honoured_fields` on a TTS engine; docs/api.md, Health)
+      (`_health_fields()`, `_gpu_block()`). A failed load is `status: degraded`, still `200`
       (argus-iris raises on anything else). `503 {"status": "loading"}` while loading, answered by the
       `_UnreadyHealth` middleware (`_health_unready()`), not by `readiness=`.
 - [ ] **A model manager**: `unloaded -> loading -> gpu <-> cpu -> unloaded`. Work holds a lease for its whole run;
@@ -53,7 +54,8 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 ## Tests (`engines/<engine>/tests/`)
 
 - [ ] A fake backend so no model, GPU or weights are needed (whisper's fake model and fake VAD).
-- [ ] `test_health`: `/health` validates as `ResidentHealth` and names its capabilities.
+- [ ] `test_health`: `/health` validates as `ResidentHealth`, names its capabilities, and lists `languages` that its
+      own normaliser accepts.
 - [ ] Admin routes closed without a token, open with it, 409 while busy.
 - [ ] Upload caps refuse before the model loads.
 - [ ] The manager: leases block eviction, keep-alive demotes then frees, a failed load lands in `error`.

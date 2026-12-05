@@ -83,6 +83,17 @@ def test_health_is_resident_and_service_health_and_advertises_tts(xai, client):
     assert xai.seen == []  # /health never calls xAI
 
 
+def test_health_lists_xais_languages_and_the_fields_grok_honours(xai, client):
+    body = client.get("/health").json()
+    assert len(body["languages"]) == 20 and "auto" not in body["languages"]
+    assert {"en", "pt-BR", "es-MX", "ar-EG"} <= set(body["languages"])
+    for code in body["languages"]:
+        assert gs.normalise_language(code) == code  # each is a code Grok sends to xAI as is
+    assert "seed" not in body["honoured_fields"]  # xAI has none
+    assert {"speed", "text_normalization", "replace", "optimize_streaming_latency"} <= set(body["honoured_fields"])
+    assert set(body["honoured_fields"]) <= set(gs.SynthesiseRequest.model_fields)
+
+
 def test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch):
     monkeypatch.delenv("XAI_API_KEY")
     r = client.get("/health")

@@ -4,9 +4,11 @@ import asyncio
 import io
 import json
 import os
+import secrets
 import sys
 import shutil
 import subprocess
+import time
 import unittest
 from unittest import mock
 
@@ -257,6 +259,13 @@ class HealthTest(EngineTest):
         self.assertLessEqual(before, set(body))  # what clients read before it was a ServiceHealth
         self.assertIs(body["busy"], False)  # ResidentHealth's fields stay top-level
 
+    def test_health_lists_the_languages_whisper_accepts(self):
+        languages = self.client.get("/health").json()["languages"]
+        self.assertEqual(languages, sorted(languages))
+        self.assertLessEqual({"en", "de", "zh", "yue"}, set(languages))
+        for code in languages:
+            self.assertEqual(stt_server.normalise_language(code), code)
+
     def test_loading_is_still_503_with_the_body_it_always_had(self):
         with mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.LOADING):
             r = self.client.get("/health")
@@ -360,10 +369,14 @@ class AdminAuthTest(EngineTest):
                 self.assertEqual(self.client.post(route).status_code, 200, route)
 
     def test_token_required_when_set(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "s3cret"}):
+        # A fresh token each run: no credential-shaped literal in the repo for a scanner (or a person) to reuse.
+        token = secrets.token_urlsafe(16)
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token}):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 401, route)
-                ok = {"Authorization": "Bearer s3cret"}
+                wrong = {"Authorization": f"Bearer {token}x"}
+                self.assertEqual(self.client.post(route, headers=wrong).status_code, 401, route)
+                ok = {"Authorization": f"Bearer {token}"}
                 self.assertEqual(self.client.post(route, headers=ok).status_code, 200, route)
 
 
@@ -515,6 +528,60 @@ class StreamTest(EngineTest):
                 ws.receive_json()
                 with self.client.websocket_connect("/transcribe/stream") as ws2:
                     self.assertEqual(ws2.receive_json()["type"], "error")
+
+    def test_an_idle_open_stream_holds_no_lease_so_keep_alive_and_admin_can_unload(self):
+        """A stream takes the model lease only while it transcribes: between utterances, and inside one while it
+        waits for more audio, keep-alive may demote the model and /admin/unload may free it."""
+        frames = []
+        base_vad = loud_vad()
+
+        def counting_vad():
+            def vad(frame):
+                frames.append(1)
+                return base_vad(frame)
+
+            return vad
+
+        def wait_for(cond, what):
+            for _ in range(200):
+                if cond():
+                    return
+                time.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        m = stt_server.mgr
+        m.keep_alive_gpu, m.keep_alive_cpu = 0.05, -1  # demote soon after the last use; never free on a timer
+        frame_bytes = 2 * stt_server.VAD_FRAME
+        with (
+            mock.patch.object(stt_server, "vad_factory", counting_vad),
+            mock.patch.object(stt_server, "STREAM_PARTIAL_S", 0),  # no partials: no lease mid-utterance
+            mock.patch.object(stt_server, "DEVICE", "cuda"),
+            mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            ws.send_bytes(pcm(0.3, 0.0) + pcm(0.6, 0.5) + pcm(0.6, 0.0))
+            self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
+
+            # Between utterances: keep-alive moves the model to RAM while the stream stays open.
+            wait_for(lambda: m.state == stt_server.ModelState.CPU, "keep-alive to demote the model")
+            self.assertEqual(m.active, 0)
+
+            # Inside an utterance, waiting for the rest of it: still no lease, so /admin/unload frees the model.
+            speech = pcm(0.6, 0.5)
+            seen = len(frames) + len(speech) // frame_bytes
+            ws.send_bytes(speech)
+            wait_for(lambda: len(frames) >= seen, "the server to read the speech")
+            self.assertEqual(m.active, 0)
+            r = self.client.post("/admin/unload")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
+
+            # The stream goes on: the utterance ends, the model loads again and the final arrives.
+            ws.send_bytes(pcm(0.6, 0.0))
+            self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
+        self.assertEqual(len(FakeBackend.instances), 2)
+        self.assertEqual(FakeBackend.instances[0].events, ["load", "to_cpu", "free"])
 
 
 class IntSettingTest(unittest.TestCase):

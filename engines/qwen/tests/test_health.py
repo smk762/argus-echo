@@ -39,6 +39,26 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(body["capabilities"], ["tts"])
         self.assertEqual(body["engine"], "qwen-tts")  # clients key on it (docs/api.md)
 
+    def test_health_lists_the_languages_and_the_fields_qwen_honours(self):
+        with mock.patch.object(tts_server, "MODEL_SIZE", "1.7b"):
+            body = TestClient(tts_server.app).get("/health").json()
+        self.assertEqual(body["languages"], ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"])
+        for code in body["languages"]:  # every listed language is accepted by the request's normaliser
+            self.assertIn(tts_server.ISO_TO_LANGUAGE.get(code, code), tts_server.ISO_TO_LANGUAGE.values(), code)
+        self.assertEqual(set(body["honoured_fields"]), set(tts_server.HONOURED_FIELDS))
+        self.assertLessEqual(set(body["honoured_fields"]), set(tts_server.SynthesiseRequest.model_fields))
+
+    def test_the_06b_model_does_not_claim_the_instruction_fields(self):
+        with mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"):
+            fields = TestClient(tts_server.app).get("/health").json()["honoured_fields"]
+        self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "speed", "seed"})
+        # A loaded model's own size wins over TTS_MODEL_SIZE, as for the 422 it drives.
+        custom = types.SimpleNamespace(model=types.SimpleNamespace(tts_model_size="1b7"))
+        with mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"), \
+                mock.patch.object(tts_server._mgr, "_custom_model", custom):
+            fields = TestClient(tts_server.app).get("/health").json()["honoured_fields"]
+        self.assertIn("voice_description", fields)
+
     def test_health_is_service_health_and_keeps_every_earlier_field(self):
         body = TestClient(tts_server.app).get("/health").json()
         health = ServiceHealth.model_validate(body)

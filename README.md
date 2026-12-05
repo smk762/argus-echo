@@ -61,15 +61,14 @@ with one broker must share one `ARGUS_ADMIN_TOKEN`. Unset, nothing registers; a 
 engine starting.
 
 Values every Argus service on a host shares (the broker URL and token, `ARGUS_ADMIN_TOKEN`, `HF_TOKEN`, the `S3_*`
-credentials) can be written once in the suite settings file, `~/.config/argus/suite.env` (mode 600;
-`python -m argus_cortex.settings --init` creates it), instead of in each repo's `.env`. Each engine reads it at
-startup for whatever its own environment leaves unset or empty, so a value in `.env` still wins. Under Compose, add
-[`compose.suite.yaml`](compose.suite.yaml) to mount the file read-only at `/etc/argus/suite.env`
-(`COMPOSE_FILE=compose.yaml:compose.suite.yaml` in `.env`); it is a separate file because a host without a suite
-file could not start with the mount in place. One limit today
-([argus-cortex#218](https://github.com/smk762/argus-cortex/issues/218)): the engines run as root, and the file is
-read only when root owns it, so the mounted file must be root-owned; one owned by your own user is ignored with a
-warning.
+credentials) can be written once in the suite settings file instead of in each repo's `.env`. Each engine reads it at
+startup for whatever its own environment leaves unset or empty, so a value in `.env` still wins. Under Compose the
+file is `/etc/argus/suite.env` on the host: owned by root, group `argus` (gid 8120), mode 640.
+`python -m argus_cortex.settings --container` prints the steps that create it. Every engine mounts the `/etc/argus`
+directory read-only and joins gid 8120, and a host without the directory still starts. To keep the file in another
+directory, add [`compose.suite.yaml`](compose.suite.yaml) with `ARGUS_SUITE_DIR` set
+(`COMPOSE_FILE=compose.yaml:compose.suite.yaml` in `.env`). Outside a container, `~/.config/argus/suite.env`
+(mode 600; `python -m argus_cortex.settings --init`) works as before.
 
 Each engine container carries the suite's discovery labels (`argus.peer`, `argus.service`, `argus.health`,
 `argus.port`), which argus-iris's agents read to list the suite's services. The peer names, which are what callers
