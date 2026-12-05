@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import secrets
 import sys
 import shutil
 import subprocess
@@ -361,10 +362,14 @@ class AdminAuthTest(EngineTest):
                 self.assertEqual(self.client.post(route).status_code, 200, route)
 
     def test_token_required_when_set(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "s3cret"}):
+        # A fresh token each run: no credential-shaped literal in the repo for a scanner (or a person) to reuse.
+        token = secrets.token_urlsafe(16)
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token}):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 401, route)
-                ok = {"Authorization": "Bearer s3cret"}
+                wrong = {"Authorization": f"Bearer {token}x"}
+                self.assertEqual(self.client.post(route, headers=wrong).status_code, 401, route)
+                ok = {"Authorization": f"Bearer {token}"}
                 self.assertEqual(self.client.post(route, headers=ok).status_code, 200, route)
 
 

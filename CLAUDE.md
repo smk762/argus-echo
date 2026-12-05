@@ -29,7 +29,6 @@ rule bites, add a check and move its row there rather than adding prose here.
 | The Wyoming ASR bridge's language list (`engines/wyoming/asr_bridge.py` `LANGUAGES`) drifting from the whisper engine's | **UNENFORCED** (copied by hand: engines don't share code) |
 | An engine taking the STT URL from a request field (Miso's `MISO_STT_URL` is env only) | **UNENFORCED** |
 | Miso's `/clones/import` accepting another engine's clone | **Partial**: an XTTS or Qwen archive fails Miso's field checks (no `ref_audio`, `CloneArchiveSafetyTest::test_malformed_safetensors_are_422`), but Miso doesn't read the archive's `engine` as XTTS and Qwen do |
-| An engine that starts with an S3 configuration it can't use (empty or non-http endpoint, no bucket, no credentials) | `test_gpu_residue.py` `S3EndpointRefusedAtStartupTest` / `test_an_empty_or_unusable_endpoint_is_refused_at_startup`. **Partial**: Miso's `S3Storage` refuses only missing credentials (`engines/miso/test_storage_safety.py`); it starts with an empty or non-http endpoint or an empty bucket |
 
 ## Layout
 

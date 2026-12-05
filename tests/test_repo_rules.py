@@ -175,14 +175,20 @@ def test_the_peer_label_mark_scan_bites() -> None:
         assert not mark.search(compose), compose
 
 
-def test_the_suite_file_mount_is_opt_in() -> None:
-    # compose cannot make a bind mount optional, so the mount lives in an override file a host opts into.
-    assert "suite.env" not in "".join(
-        line
-        for line in (ROOT / "compose.yaml").read_text().splitlines(keepends=True)
-        if not line.lstrip().startswith("#")
-    )
-    suite = (ROOT / "compose.suite.yaml").read_text()
-    assert "target: /etc/argus/suite.env" in suite and "read_only: true" in suite
+def test_every_engine_mounts_the_suite_directory() -> None:
+    # argus_cortex.settings reads /etc/argus/suite.env (root-owned, gid 8120, mode 640). Mount the directory (a host
+    # without it still starts; a file mount would not, and pins the inode), and join gid 8120 so a non-root image can
+    # read it too. compose.suite.yaml may only swap the directory's source, keyed on the same target.
+    compose = (ROOT / "compose.yaml").read_text()
+    assert re.search(r"^x-suite-dir: &suite-dir /etc/argus:/etc/argus:ro$", compose, re.M)
+    assert "suite.env" not in "".join(line.split("#", 1)[0] for line in compose.splitlines())  # no file mount
     for service in ENGINE_PEERS:
-        assert re.search(rf"^  {service}:\n    volumes:\n      - \*suite-env$", suite, re.M), service
+        block = _compose_service(service)
+        assert re.search(r'^    group_add: \["8120"\]', block, re.M), service
+        assert re.search(r"^    volumes:\n      - \*suite-dir$", block, re.M), service
+    for bridge in re.findall(r"^  (wyoming-[a-z]+):", compose, re.M):
+        assert "suite-dir" not in _compose_service(bridge), bridge
+    suite = (ROOT / "compose.suite.yaml").read_text()
+    assert re.search(r'^x-suite-dir: &suite-dir "\$\{ARGUS_SUITE_DIR:-/etc/argus\}:/etc/argus:ro"$', suite, re.M)
+    for service in ENGINE_PEERS:
+        assert re.search(rf"^  {service}:\n    volumes:\n      - \*suite-dir$", suite, re.M), service
