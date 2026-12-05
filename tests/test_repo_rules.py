@@ -1,4 +1,4 @@
-"""Rules from CLAUDE.md's "Must never happen" table that a file scan can enforce."""
+"""Rules from INVARIANTS.md that a file scan can enforce."""
 
 from __future__ import annotations
 
