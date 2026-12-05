@@ -545,29 +545,29 @@ class StreamTest(EngineTest):
             mock.patch.object(stt_server, "STREAM_PARTIAL_S", 0),  # no partials: no lease mid-utterance
             mock.patch.object(stt_server, "DEVICE", "cuda"),
             mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}),
+            self.client.websocket_connect("/transcribe/stream") as ws,
         ):
-            with self.client.websocket_connect("/transcribe/stream") as ws:
-                ws.receive_json()
-                ws.send_bytes(pcm(0.3, 0.0) + pcm(0.6, 0.5) + pcm(0.6, 0.0))
-                self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
+            ws.receive_json()
+            ws.send_bytes(pcm(0.3, 0.0) + pcm(0.6, 0.5) + pcm(0.6, 0.0))
+            self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
 
-                # Between utterances: keep-alive moves the model to RAM while the stream stays open.
-                wait_for(lambda: m.state == stt_server.ModelState.CPU, "keep-alive to demote the model")
-                self.assertEqual(m.active, 0)
+            # Between utterances: keep-alive moves the model to RAM while the stream stays open.
+            wait_for(lambda: m.state == stt_server.ModelState.CPU, "keep-alive to demote the model")
+            self.assertEqual(m.active, 0)
 
-                # Inside an utterance, waiting for the rest of it: still no lease, so /admin/unload frees the model.
-                speech = pcm(0.6, 0.5)
-                seen = len(frames) + len(speech) // frame_bytes
-                ws.send_bytes(speech)
-                wait_for(lambda: len(frames) >= seen, "the server to read the speech")
-                self.assertEqual(m.active, 0)
-                r = self.client.post("/admin/unload")
-                self.assertEqual(r.status_code, 200, r.text)
-                self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
+            # Inside an utterance, waiting for the rest of it: still no lease, so /admin/unload frees the model.
+            speech = pcm(0.6, 0.5)
+            seen = len(frames) + len(speech) // frame_bytes
+            ws.send_bytes(speech)
+            wait_for(lambda: len(frames) >= seen, "the server to read the speech")
+            self.assertEqual(m.active, 0)
+            r = self.client.post("/admin/unload")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
 
-                # The stream goes on: the utterance ends, the model loads again and the final arrives.
-                ws.send_bytes(pcm(0.6, 0.0))
-                self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
+            # The stream goes on: the utterance ends, the model loads again and the final arrives.
+            ws.send_bytes(pcm(0.6, 0.0))
+            self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
         self.assertEqual(len(FakeBackend.instances), 2)
         self.assertEqual(FakeBackend.instances[0].events, ["load", "to_cpu", "free"])
 
