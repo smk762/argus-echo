@@ -174,7 +174,8 @@ Built-in speakers (`GET /speakers` → `{"speakers": [{"id", "name", "language",
   different every time (unless the request sends a `seed`). Clone a voice for anything you keep.
 - **XTTS-v2** has 58 studio speakers (`Claribel Dervla`, …), each able to speak any of its 17 languages.
 - **Qwen3-TTS** has the CustomVoice model's speakers, which the 1.7b model steers by an `instruction` or a
-  `voice_description`.
+  `voice_description`. Each speaker's `language` is its native one (`zh`, `en`, `ja`, `ko`; `null` if
+  unknown); all of them speak every language in `languages`.
 
 On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 
