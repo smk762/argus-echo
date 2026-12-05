@@ -79,7 +79,8 @@ class Transcription(BaseModel):
 class TranscriptionsRequest(BaseModel):
     """The JSON body of ``POST /transcriptions``: exactly one of ``audio_url`` and ``audio_base64``.
 
-    The engine ignores unknown fields, as composer's sidecar did. Both given is a ``422``, neither a ``400``."""
+    The engine ignores unknown fields, as composer's sidecar did. Both given is a ``422`` (this model refuses it);
+    neither is a ``400``, which the handler answers: the model accepts it so it can't be confused with a ``422``."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -96,10 +97,15 @@ class TranscriptionsRequest(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _exactly_one_source(self) -> TranscriptionsRequest:
-        if bool(self.audio_url) == bool(self.audio_base64):
-            raise ValueError("give exactly one of audio_url and audio_base64")
+    def _not_both_sources(self) -> TranscriptionsRequest:
+        if self.audio_url and self.audio_base64:
+            raise ValueError("give audio_url or audio_base64, not both")
         return self
+
+    @property
+    def has_source(self) -> bool:
+        """False when neither source was given (or both are empty): the handler answers ``400``."""
+        return bool(self.audio_url or self.audio_base64)
 
 
 class TranscriptionsResult(BaseModel):
