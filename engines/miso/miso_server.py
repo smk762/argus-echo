@@ -2246,7 +2246,8 @@ def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
 
         snr = item.get("snr_db")
         q_snr = clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
-        speech = item.get("speech_seconds") or 0.0
+        raw_speech = item.get("speech_seconds")  # None: unmeasured; 0.0: measured, no speech
+        speech = raw_speech or 0.0
         q_dur = clamp01(speech / 6.0)
         q_clip = 1.0 - clamp01((item.get("clip_ratio") or 0.0) / 0.02)
         quality = 0.4 * q_snr + 0.35 * q_dur + 0.25 * q_clip
@@ -2257,9 +2258,9 @@ def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
             item["flags"].append("clipping")
         if snr is not None and snr < 15:
             item["flags"].append("noisy")
-        if speech and speech < 2.0:
+        if raw_speech is not None and speech < 2.0:
             item["flags"].append("very_short")
-        item["recommended"] = item["score"] >= ANALYZE_SCORE_THRESHOLD
+        item["recommended"] = item["score"] >= ANALYZE_SCORE_THRESHOLD and raw_speech != 0
         item["flags"] = sorted(set(item["flags"]))
         items.append(item)
 
