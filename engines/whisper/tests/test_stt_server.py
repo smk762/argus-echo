@@ -259,6 +259,13 @@ class HealthTest(EngineTest):
         self.assertLessEqual(before, set(body))  # what clients read before it was a ServiceHealth
         self.assertIs(body["busy"], False)  # ResidentHealth's fields stay top-level
 
+    def test_health_lists_the_languages_whisper_accepts(self):
+        languages = self.client.get("/health").json()["languages"]
+        self.assertEqual(languages, sorted(languages))
+        self.assertLessEqual({"en", "de", "zh", "yue"}, set(languages))
+        for code in languages:
+            self.assertEqual(stt_server.normalise_language(code), code)
+
     def test_loading_is_still_503_with_the_body_it_always_had(self):
         with mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.LOADING):
             r = self.client.get("/health")

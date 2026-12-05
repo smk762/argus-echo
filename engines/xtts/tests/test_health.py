@@ -23,6 +23,15 @@ def test_health_is_resident_health_and_advertises_tts(client):
     assert body["engine"] == "xtts-v2"  # clients key on it (docs/api.md)
 
 
+def test_health_lists_the_languages_and_the_fields_xtts_honours(client):
+    body = client.get("/health").json()
+    assert len(body["languages"]) == 17 and "en" in body["languages"]
+    for code in body["languages"]:
+        xs._normalise_language(code)  # every listed language is accepted (raises otherwise)
+    assert set(body["honoured_fields"]) == {"voice_clone_id", "speaker", "language", "speed", "device", "seed"}
+    assert set(body["honoured_fields"]) <= set(xs.SynthesiseRequest.model_fields)
+
+
 # What /health returned before it was a ServiceHealth: clients (argus-iris, argus-proof, `argus-echo check`) read these.
 FIELDS_BEFORE_SERVICE_HEALTH = {
     "status", "engine", "capabilities", "model", "device", "model_state", "busy", "idle_s", "keep_alive_gpu",

@@ -199,5 +199,39 @@ class SpeakerCacheTests(_CacheCase):
         self.assertEqual(tts_bridge._SPEAKER_CACHE, [])
 
 
+class LanguageTests(unittest.IsolatedAsyncioTestCase):
+    """Advertised languages: WYOMING_TTS_LANGUAGES, else the engine's /health list, else XTTS-v2's."""
+
+    def setUp(self):
+        for name, value in (("_ENV_LANGS", []), ("SUPPORTED_LANGS", tts_bridge._XTTS_LANGS), ("_HEALTH_LANGS", [])):
+            p = mock.patch.object(tts_bridge, name, list(value))
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def _describe(self, health):
+        with _sidecar({"health": health, "clones": {"clones": [{"companion_id": "a", "voice_clone_id": "k"}]}}, []):
+            info = await tts_bridge._build_info()
+        return [voice.languages for voice in info.tts[0].voices]
+
+    async def test_the_engines_health_list_is_advertised_on_every_voice(self):
+        voices = await self._describe({"status": "ok", "languages": ["en"]})
+        self.assertEqual(voices, [["en"], ["en"]])  # the default speaker and the clone
+
+    async def test_an_engine_without_the_field_gets_the_xtts_list(self):
+        self.assertEqual(await self._describe({"status": "ok"}), [tts_bridge._XTTS_LANGS] * 2)
+        for bad in ([], "en", [""], [3]):
+            self.assertEqual(await self._describe({"languages": bad}), [tts_bridge._XTTS_LANGS] * 2, bad)
+
+    async def test_a_failed_read_keeps_the_last_list(self):
+        await self._describe({"languages": ["en", "de"]})
+        self.assertEqual(await self._describe(RuntimeError("503 loading")), [["en", "de"]] * 2)
+
+    async def test_the_environment_wins_and_health_is_not_read(self):
+        calls = []
+        with mock.patch.object(tts_bridge, "_ENV_LANGS", ["en", "fr"]), _sidecar({}, calls):
+            self.assertEqual(await tts_bridge._fetch_languages(), ["en", "fr"])
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

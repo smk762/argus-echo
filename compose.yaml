@@ -315,7 +315,6 @@ services:
       WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/MisoLabs/MisoTTS
       WYOMING_TTS_LANGUAGE: en
-      WYOMING_TTS_LANGUAGES: en
 
   # Qwen renders the whole clip before sending it, so first audio arrives only when
   # the utterance is done (Miso and XTTS start within a sentence). Qwen has no
@@ -337,7 +336,6 @@ services:
       WYOMING_TTS_ATTRIBUTION_NAME: Qwen
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
       WYOMING_TTS_LANGUAGE: en
-      WYOMING_TTS_LANGUAGES: en,zh,ja,ko,de,fr,ru,pt,es,it
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
   wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
@@ -358,7 +356,6 @@ services:
       WYOMING_TTS_ATTRIBUTION_NAME: xAI
       WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
       WYOMING_TTS_LANGUAGE: en
-      WYOMING_TTS_LANGUAGES: en,ar,bn,zh,fr,de,hi,id,it,ja,ko,pt,ru,es,tr,vi
 
   # Wyoming ASR bridge (CPU, same image): buffers each utterance and posts it to the
   # whisper engine's POST /transcribe. Home Assistant adds it as a speech-to-text service.

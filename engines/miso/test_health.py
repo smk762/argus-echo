@@ -38,6 +38,15 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(body["model_state"], "unloaded")  # ResidentHealth's fields stay top-level
         self.assertIs(body["busy"], False)
 
+    def test_health_lists_the_languages_and_the_fields_miso_honours(self):
+        body = TestClient(srv.app).get("/health").json()
+        self.assertEqual(body["languages"], ["en"])
+        for code in body["languages"]:
+            self.assertIsNone(srv._language_refused(code), code)  # every listed language is spoken
+        fields = body["honoured_fields"]
+        self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "seed", "temperature", "topk", "context"})
+        self.assertLessEqual(set(fields), set(srv.SynthesiseRequest.model_fields))
+
     def test_loading_is_still_503_with_the_body_it_always_had(self):
         with mock.patch.object(srv._mgr, "_state", srv.ModelState.LOADING):
             r = TestClient(srv.app).get("/health")
