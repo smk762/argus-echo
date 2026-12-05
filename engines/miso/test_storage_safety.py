@@ -95,6 +95,27 @@ class S3CredentialsTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
                     srv.S3Storage()
 
+    def test_an_unusable_endpoint_is_refused_at_startup(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        for endpoint in ("", "   ", "localhost:9000", "ftp://minio:9000", "http://"):
+            with mock.patch.dict("os.environ", {**creds, "S3_ENDPOINT_URL": endpoint}):
+                with self.assertRaisesRegex(RuntimeError, "S3_ENDPOINT_URL", msg=endpoint):
+                    srv.S3Storage()
+
+    def test_an_empty_bucket_is_refused_at_startup(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        for bucket in ("", "  "):
+            with mock.patch.dict("os.environ", {**creds, "S3_BUCKET_NAME": bucket}):
+                with self.assertRaisesRegex(RuntimeError, "S3_BUCKET_NAME", msg=repr(bucket)):
+                    srv.S3Storage()
+
+    def test_a_usable_endpoint_and_bucket_start(self):
+        env = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret",
+               "S3_ENDPOINT_URL": " https://s3.example:9000 ", "S3_BUCKET_NAME": "miso-voice"}
+        with mock.patch.dict("os.environ", env):
+            store = srv.S3Storage()
+        self.assertEqual((store.endpoint, store.bucket), ("https://s3.example:9000", "miso-voice"))
+
     def test_configured_credentials_are_used(self):
         with mock.patch.dict("os.environ", {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}):
             store = srv.S3Storage()
