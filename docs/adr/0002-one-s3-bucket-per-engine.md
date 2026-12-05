@@ -35,8 +35,8 @@ A shared bucket with a per-engine key prefix is not recorded as considered.
   `MISO_S3_BUCKET` (`voice-miso`), `XTTS_S3_BUCKET` (`voice-xtts`) and `QWEN_S3_BUCKET` (`voice-qwen`) (`4cae4c0`).
 - `tests/test_repo_rules.py::test_no_two_engines_share_an_s3_bucket` fails if two services share a default or a
   variable (#15).
-- An engine that would start with an S3 configuration it can't use is refused at startup (#23); Miso doesn't do this
-  yet (#80).
+- An engine that would start with an S3 configuration it can't use is refused at startup (#23 for XTTS and Qwen;
+  #80, fixed in #83, for Miso).
 
 ## Consequences
 
@@ -54,6 +54,6 @@ Not recorded.
 - `4cae4c0` (2026-11-17), the per-engine buckets in `compose.yaml` and the reason in its commit message.
 - #15, `test_no_two_engines_share_an_s3_bucket`.
 - #20, #42, clone archives that name their engine.
-- #23, an unusable S3 endpoint refused at startup (XTTS, Qwen); #80, the same for Miso (open).
+- #23, an unusable S3 endpoint refused at startup (XTTS, Qwen); #80 and #83, the same for Miso.
 - #51, engine-specific clone stores.
 - `INVARIANTS.md`, the "Two engines sharing an S3 bucket" row.
