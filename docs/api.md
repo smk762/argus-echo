@@ -49,11 +49,11 @@ XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `
 | `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
 | `instruction` | string | `null` | Qwen only: delivery instruction for a built-in speaker. Applied by the 1.7b model only; the 0.6b one ignores it. Ignored elsewhere |
 | `emotion` | string | `"neutral"` | Qwen only: a preset `instruction`, with the same 1.7b-only limit. Ignored elsewhere |
-| `speed` | number | `null` | XTTS only: speaking-rate multiplier passed to inference (`1.0` when unset or not positive). Miso and Qwen accept it and ignore it |
+| `speed` | number | `null` | Every engine: speaking-rate multiplier, `0.7` to `1.5` (Grok's, i.e. xAI's, range). A value outside it is clamped, not refused; unset, not positive or not finite is `1.0`. XTTS passes it to inference, Grok to xAI, and Miso and Qwen time-stretch their output after synthesis (pitch kept; Miso per streamed chunk, with the same result as `/synthesise`, and Qwen per sentence). `1.0` leaves the audio untouched |
 | `device` | `"cpu"` | `null` | XTTS only: run without promoting the model to the GPU (a client sends it when argus-iris refuses its GPU lease); any other value is `422`. A model already on the GPU runs there. Miso and Qwen accept it and ignore it. See [xtts.md](xtts.md#gpu-memory-and-cpu-fallback) |
 | `seed` | integer | `null` | Every engine: seeds python's, numpy's and torch's (CPU and every CUDA device) RNGs for this request, `0` to `4294967295` (anything else is `422`). What it makes reproducible differs by engine and route: see [Reproducibility](#reproducibility) |
 | `temperature`, `topk`, `context` | | | Miso only; see [miso-api.md](miso-api.md) |
-| `text_normalization`, `replace`, `optimize_streaming_latency` | | | Grok only; see [grok.md](grok.md#request-fields). Grok also passes `speed` to xAI (clamped to 0.7 to 1.5), speaks xAI's 20 languages, and ignores `seed` (xAI has none) |
+| `text_normalization`, `replace`, `optimize_streaming_latency` | | | Grok only; see [grok.md](grok.md#request-fields). Grok speaks xAI's 20 languages, and ignores `seed` (xAI has none) |
 
 An engine ignores fields it has no use for instead of refusing them, so one request body works on all three. The
 exception is a `language` the engine cannot speak: Miso refuses it rather than mispronounce it.
@@ -117,7 +117,7 @@ takes nothing for `XTTS_RNG_WAIT_S` ends early, so a stalled client can't hold t
 Same seed means same audio only when everything else is the same too:
 
 - the text, `language`, voice (`voice_clone_id` or `speaker`; Qwen's `voice_description`, `instruction`,
-  `emotion`; Miso's `temperature`, `topk`, `context`) and XTTS's `speed`;
+  `emotion`; Miso's `temperature`, `topk`, `context`) and `speed`;
 - the weights: compare `/health` `weights` (file hashes), since `/admin/load` can change them;
 - the engine's sampling settings (`XTTS_TEMPERATURE`, `XTTS_STREAM_CHUNK_SIZE`, `TTS_MAX_NEW_TOKENS`, ...);
 - the device: a CPU run and a GPU run draw different random numbers and compute in different precision. **XTTS can
@@ -208,7 +208,7 @@ Beside `capabilities`, two lists say what the engine supports, so a client needn
 | Field | Engines | Value |
 | --- | --- | --- |
 | `languages` | every engine | The `language` codes it accepts, as it names them. Miso `["en"]`; XTTS its 17 (Chinese is `zh-cn`, though `zh` is accepted too); Qwen its 10; Grok xAI's 20, with their regions (`pt-BR`, `es-MX`, `ar-EG`, ...; a bare `pt` is accepted too); Whisper every language it can transcribe (none given still means detect) |
-| `honoured_fields` | TTS engines | The optional request fields it applies; it accepts and ignores the contract's others. Miso `voice_clone_id`, `speaker`, `language`, `seed`, `temperature`, `topk`, `context`. XTTS `voice_clone_id`, `speaker`, `language`, `speed`, `device`, `seed`. Qwen `voice_clone_id`, `speaker`, `language`, `voice_description`, `instruction`, `emotion`, `seed`, less the three instruction fields on the 0.6b CustomVoice model (read from the loaded model, else `QWEN_MODEL_SIZE`). Grok `voice_clone_id`, `speaker`, `language`, `speed`, `text_normalization`, `replace`, `optimize_streaming_latency` (not `seed`) |
+| `honoured_fields` | TTS engines | The optional request fields it applies; it accepts and ignores the contract's others. Miso `voice_clone_id`, `speaker`, `language`, `speed`, `seed`, `temperature`, `topk`, `context`. XTTS `voice_clone_id`, `speaker`, `language`, `speed`, `device`, `seed`. Qwen `voice_clone_id`, `speaker`, `language`, `voice_description`, `instruction`, `emotion`, `speed`, `seed`, less the three instruction fields on the 0.6b CustomVoice model (read from the loaded model, else `QWEN_MODEL_SIZE`). Grok `voice_clone_id`, `speaker`, `language`, `speed`, `text_normalization`, `replace`, `optimize_streaming_latency` (not `seed`) |
 
 An engine from before these fields were added sends neither: treat that as unknown, not as empty. The Wyoming TTS bridge advertises
 `languages` to Home Assistant (unless `WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine

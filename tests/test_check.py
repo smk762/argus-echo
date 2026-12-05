@@ -12,11 +12,14 @@ from argus_echo.check import check
 from argus_echo.cli import app
 from argus_echo.contract import (
     SEED_MAX,
+    SPEED_MAX,
+    SPEED_MIN,
     LoadCheckpointRequest,
     StreamFormat,
     SynthesiseRequest,
     SynthesiseResponse,
     Weights,
+    effective_speed,
     stream_identity,
     weights_fingerprint,
 )
@@ -237,6 +240,13 @@ def test_seed_is_optional_and_bounded() -> None:
     for bad in (-1, SEED_MAX + 1):
         with pytest.raises(ValidationError):
             SynthesiseRequest(text="hi", seed=bad)
+
+
+def test_speed_range_is_groks_and_clamped() -> None:
+    assert (SPEED_MIN, SPEED_MAX) == (0.7, 1.5)
+    for value, want in ((None, 1.0), (0, 1.0), (-1, 1.0), (float("nan"), 1.0), (1.2, 1.2), (0.1, 0.7), (9, 1.5)):
+        assert effective_speed(value) == want, value
+    assert SynthesiseRequest(text="hi", speed=3).speed == 3  # accepted; the engine clamps it
 
 
 def test_load_and_weights_models() -> None:

@@ -51,7 +51,7 @@ class HealthTest(unittest.TestCase):
     def test_the_06b_model_does_not_claim_the_instruction_fields(self):
         with mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"):
             fields = TestClient(tts_server.app).get("/health").json()["honoured_fields"]
-        self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "seed"})
+        self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "speed", "seed"})
         # A loaded model's own size wins over TTS_MODEL_SIZE, as for the 422 it drives.
         custom = types.SimpleNamespace(model=types.SimpleNamespace(tts_model_size="1b7"))
         with mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"), \

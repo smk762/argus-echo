@@ -44,7 +44,7 @@ class HealthTest(unittest.TestCase):
         for code in body["languages"]:
             self.assertIsNone(srv._language_refused(code), code)  # every listed language is spoken
         fields = body["honoured_fields"]
-        self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "seed", "temperature", "topk", "context"})
+        self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "speed", "seed", "temperature", "topk", "context"})
         self.assertLessEqual(set(fields), set(srv.SynthesiseRequest.model_fields))
 
     def test_loading_is_still_503_with_the_body_it_always_had(self):

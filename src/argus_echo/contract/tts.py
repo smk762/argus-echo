@@ -19,6 +19,7 @@ with every route and status code, is ``docs/api.md``.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Iterable, Mapping
 from typing import Literal
 from urllib.parse import unquote
@@ -40,6 +41,10 @@ SAMPLE_WIDTH = {"pcm_f32le": 4, "pcm_s16le": 2}
 
 #: The largest ``seed`` (numpy's legacy seed range, so every engine can seed every RNG it uses).
 SEED_MAX = 2**32 - 1
+
+#: The contract's ``speed`` range (xAI's, which Grok relays to). Engines clamp a value outside it rather than refuse
+#: it, and treat an unset, non-positive or non-finite one as ``1.0``; see :func:`effective_speed`.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
 
 #: Loads a fine-tuned checkpoint (XTTS, Qwen); see :class:`LoadCheckpointRequest`.
 LOAD_PATH = "/admin/load"
@@ -63,7 +68,14 @@ class SynthesiseRequest(BaseModel):
     voice_description: str | None = Field(None, description="Qwen3-TTS: describe a voice to design.")
     instruction: str | None = Field(None, description="Qwen3-TTS: delivery instruction for a built-in speaker.")
     emotion: str = Field("neutral", description="Qwen3-TTS: delivery hint.")
-    speed: float | None = Field(None, description="Speaking-rate multiplier. XTTS applies it; Miso and Qwen ignore it.")
+    speed: float | None = Field(
+        None,
+        description=(
+            f"Speaking-rate multiplier, {SPEED_MIN} to {SPEED_MAX} (clamped, not refused; unset, non-positive or "
+            "non-finite is 1.0). XTTS applies it in inference, Grok passes it to xAI, and Miso and Qwen time-stretch "
+            "their output (pitch kept). 1.0 leaves the audio untouched."
+        ),
+    )
     device: Literal["cpu"] | None = Field(
         None,
         description=(
@@ -80,6 +92,14 @@ class SynthesiseRequest(BaseModel):
             "reproducible differs by engine and route: see docs/api.md."
         ),
     )
+
+
+def effective_speed(speed: float | None) -> float:
+    """The speaking rate an engine applies for a request's ``speed``: clamped to [:data:`SPEED_MIN`,
+    :data:`SPEED_MAX`], and ``1.0`` when unset, non-positive or non-finite."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
 
 
 class LoadCheckpointRequest(BaseModel):

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import math
 import os
 import re
 import time
@@ -100,7 +101,7 @@ ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 
 CAPABILITIES = ["tts"]
 SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing is resampled
-SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range
+SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range, and the tts contract's
 CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)
 
 # xAI's languages (docs.x.ai, Text to Speech), keyed by lowercase code. A bare code xAI only knows by region maps to
@@ -324,8 +325,9 @@ def _tts_body(req: SynthesiseRequest, *, stream: bool) -> dict[str, Any]:
         "output_format": {"codec": "pcm", "sample_rate": SAMPLE_RATE},
         "text_normalization": TEXT_NORMALIZATION if req.text_normalization is None else req.text_normalization,
     }
-    if req.speed is not None and req.speed > 0:
-        # Clamped, not refused: one body works on every engine, and XTTS takes rates outside xAI's range.
+    if req.speed is not None and math.isfinite(req.speed) and req.speed > 0:
+        # Clamped, not refused, as on every engine: xAI's range is the contract's. Unset (or non-positive, or not a
+        # number) is xAI's own default, 1.0.
         body["speed"] = min(SPEED_MAX, max(SPEED_MIN, req.speed))
     if req.replace:
         body["replace"] = req.replace

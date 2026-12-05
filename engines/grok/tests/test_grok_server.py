@@ -141,6 +141,13 @@ def test_speed_is_clamped_to_xais_range_and_other_engines_fields_are_ignored(xai
     assert second["speed"] == 0.7 and second["replace"] == {"Argus": "AR-gus"}
 
 
+def test_unset_or_non_positive_speed_is_not_sent(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    for speed in (None, 0, -1.0):
+        assert client.post("/synthesise/stream", json={"text": "a", "speed": speed}).status_code == 200
+    assert all("speed" not in b for b in xai.bodies("/v1/tts"))
+
+
 def test_synthesise_stores_a_wav_and_serves_it(xai, client):
     xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:5], PCM[5:]])
     r = client.post("/synthesise", json={"text": "hello", "seed": 3})
