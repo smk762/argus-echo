@@ -1049,6 +1049,7 @@ def _health_fields() -> dict:
     """Whisper's own ``/health`` fields, beside ServiceHealth's."""
     body = {
         "engine": "whisper",
+        "languages": sorted(LANGUAGES),  # what `language` may be; absent, the language is detected
         "model": MODEL_REPO,
         "revision": MODEL_REVISION,
         "device": DEVICE,

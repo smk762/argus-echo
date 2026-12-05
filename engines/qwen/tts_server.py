@@ -177,6 +177,12 @@ _LANGUAGE_TO_ISO: dict[str, str] = {
     "portuguese": "pt", "russian": "ru", "spanish": "es",
 }
 
+# The optional /synthesise fields Qwen applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (speed, device). The instruction fields drop out on the 0.6B CustomVoice model, which ignores
+# instructions (see _honoured_fields).
+HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "voice_description", "instruction", "emotion", "seed"]
+_INSTRUCTION_FIELDS = ("voice_description", "instruction", "emotion")
+
 _CLONE_CACHE_MAX = 50
 
 # Names this engine in /health and in every clone's meta.json.
@@ -2494,10 +2500,21 @@ async def list_speakers():
 # ── GET /health ───────────────────────────────────────────────────────────────
 
 
+def _honoured_fields() -> list[str]:
+    """``HONOURED_FIELDS``, less the instruction fields when the CustomVoice model ignores instructions (0.6B: an
+    ``instruction`` or ``emotion`` has no effect and a ``voice_description`` is a 422). Read from the loaded model,
+    else ``TTS_MODEL_SIZE``, as ``_instruct_ignored`` does."""
+    if _instruct_ignored(_mgr.custom_model):
+        return [f for f in HONOURED_FIELDS if f not in _INSTRUCTION_FIELDS]
+    return list(HONOURED_FIELDS)
+
+
 async def _health_fields() -> dict:
     """Qwen's own ``/health`` fields, beside ServiceHealth's."""
     return {
         "engine": _ENGINE,
+        "languages": _get_supported_languages(),
+        "honoured_fields": _honoured_fields(),
         "model": MODEL_SIZE,
         "model_size": MODEL_SIZE,
         "device": DEVICE,

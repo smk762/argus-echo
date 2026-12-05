@@ -13,7 +13,9 @@
 #
 # Each engine container is labelled argus.peer, the name callers ask for (ARGUS_<PEER>_URL in argus_cortex.peers):
 # miso, xtts, tts (Qwen), whisper and grok. argus-iris's agents read the labels to list the suite's services.
-# compose.suite.yaml (optional) mounts the suite settings file into the engines.
+# Each engine mounts /etc/argus read-only, for the suite settings file /etc/argus/suite.env (argus_cortex.settings;
+# root-owned, group argus = gid 8120, mode 640), and joins gid 8120 so it can read it. A host without the directory
+# still starts. compose.suite.yaml (optional) mounts a directory from elsewhere instead.
 
 x-gpu: &gpu
   deploy:
@@ -31,6 +33,9 @@ x-s3: &s3
   S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
   S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
   S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+
+# The suite settings directory (see the header). A list item, so each engine names it in its own volumes.
+x-suite-dir: &suite-dir /etc/argus:/etc/argus:ro
 
 x-health: &health
   interval: 30s
@@ -88,7 +93,9 @@ services:
       NO_TORCH_COMPILE: "1"
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
+      - *suite-dir
       # Hugging Face cache: the ~33 GB checkpoint downloads here once. Point HF_HOME
       # at an existing cache to reuse it.
       - ${HF_HOME:-./cache/huggingface}:/hf-cache
@@ -132,7 +139,9 @@ services:
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+    group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
+      - *suite-dir
       - ${XTTS_CHECKPOINT_ROOT:-./checkpoints/xtts}:/checkpoints:ro
       - ${ECHO_GPU_TENANT:-./gpu-tenant.yaml}:/app/gpu-tenant.yaml:ro
     healthcheck:
@@ -177,7 +186,9 @@ services:
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+    group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
+      - *suite-dir
       - ${QWEN_CHECKPOINT_ROOT:-./checkpoints/qwen}:/checkpoints:ro
       - ${ECHO_GPU_TENANT:-./gpu-tenant.yaml}:/app/gpu-tenant.yaml:ro
     healthcheck:
@@ -224,7 +235,9 @@ services:
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+    group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
+      - *suite-dir
       - ${ECHO_GPU_TENANT:-./gpu-tenant.yaml}:/app/gpu-tenant.yaml:ro
     healthcheck:
       <<: *health
@@ -261,7 +274,9 @@ services:
       GROK_MEDIA_TTL_S: ${GROK_MEDIA_TTL_S:-86400}
       GROK_MEDIA_MAX_FILES: ${GROK_MEDIA_MAX_FILES:-500}
       ARGUS_PEER: grok  # the argus.peer label above, which a process cannot read; /health repeats it
+    group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
+      - *suite-dir
       - ${GROK_DATA_DIR:-./data/grok}:/data
     healthcheck:
       <<: *health
@@ -300,7 +315,6 @@ services:
       WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/MisoLabs/MisoTTS
       WYOMING_TTS_LANGUAGE: en
-      WYOMING_TTS_LANGUAGES: en
 
   # Qwen renders the whole clip before sending it, so first audio arrives only when
   # the utterance is done (Miso and XTTS start within a sentence). Qwen has no
@@ -322,7 +336,6 @@ services:
       WYOMING_TTS_ATTRIBUTION_NAME: Qwen
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
       WYOMING_TTS_LANGUAGE: en
-      WYOMING_TTS_LANGUAGES: en,zh,ja,ko,de,fr,ru,pt,es,it
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
   wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
@@ -343,7 +356,6 @@ services:
       WYOMING_TTS_ATTRIBUTION_NAME: xAI
       WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
       WYOMING_TTS_LANGUAGE: en
-      WYOMING_TTS_LANGUAGES: en,ar,bn,zh,fr,de,hi,id,it,ja,ko,pt,ru,es,tr,vi
 
   # Wyoming ASR bridge (CPU, same image): buffers each utterance and posts it to the
   # whisper engine's POST /transcribe. Home Assistant adds it as a speech-to-text service.

@@ -182,6 +182,10 @@ ISO_TO_XTTS: dict[str, str] = {
     "korean": "ko", "chinese": "zh-cn",
 }
 
+# The optional /synthesise fields XTTS applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (voice_description, instruction, emotion).
+HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "speed", "device", "seed"]
+
 _CLONE_CACHE_MAX = 50
 _STREAM_QUEUE_MAX = 64      # buffered PCM chunks per stream (backpressure bound)
 _STREAM_PUT_POLL_S = 0.5    # producer/consumer poll slice for disconnect checks
@@ -2533,6 +2537,8 @@ async def _health_fields() -> dict:
     """XTTS's own ``/health`` fields, beside ServiceHealth's."""
     return {
         "engine": "xtts-v2",
+        "languages": sorted(set(ISO_TO_XTTS.values())),
+        "honoured_fields": list(HONOURED_FIELDS),
         "model": XTTS_MODEL,
         "device": DEVICE,
         "model_state": _mgr.state.value,
