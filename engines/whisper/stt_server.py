@@ -72,11 +72,14 @@ import os
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import structlog
+from argus_cortex import ModelState
+from argus_cortex import settings as suite_settings
 from argus_cortex.auth import bearer
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.limits import (
@@ -90,8 +93,6 @@ from argus_cortex.limits import (
 )
 from argus_cortex.net import UrlRefused, afetch
 from argus_cortex.service import DependencyCheck, install_health
-from argus_cortex import ModelState
-from argus_cortex import settings as suite_settings
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
@@ -114,8 +115,8 @@ def _env_float(name: str, default: float) -> float:
 MODEL_REPO = os.getenv("STT_MODEL", "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
 MODEL_REVISION = os.getenv("STT_MODEL_REVISION", "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf")
 # The image's identity, baked in at build time (release.yml); None for a local build.
-ECHO_VERSION: Optional[str] = os.getenv("ECHO_VERSION", "").strip() or None
-ECHO_REVISION: Optional[str] = os.getenv("ECHO_REVISION", "").strip() or None
+ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
+ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 MODEL_PATH = os.getenv("STT_MODEL_PATH", "")
 DEVICE = os.getenv("STT_DEVICE", "cuda")
 COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "float16" if DEVICE.startswith("cuda") else "int8")
@@ -135,7 +136,9 @@ STREAM_PARTIAL_S = _env_float("STT_STREAM_PARTIAL_S", 1.0)
 VAD_THRESHOLD = _env_float("STT_VAD_THRESHOLD", 0.5)
 # /transcriptions (agent-composer's route). Its byte and duration caps are MAX_UPLOAD_BYTES and MAX_SECONDS.
 VAD_FILTER = os.getenv("STT_VAD_FILTER", "1") == "1"
-AUDIO_URL_ALLOWED_HOSTS = tuple(h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip())
+AUDIO_URL_ALLOWED_HOSTS = tuple(
+    h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip()
+)
 AUDIO_URL_MAX_REDIRECTS = max(0, suite_settings.get_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
 DOWNLOAD_TIMEOUT = _env_float("STT_DOWNLOAD_TIMEOUT", 30)
 DECODE_TIMEOUT = _env_float("STT_DECODE_TIMEOUT", 120)
@@ -152,7 +155,7 @@ CAPABILITIES = ["stt"]
 
 # Whisper's languages (faster_whisper.tokenizer._LANGUAGE_CODES), so a bad code is a 422 before the model loads.
 LANGUAGES = frozenset(
-    "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy "
+    "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy "  # noqa: SIM905
     "id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru "
     "sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue".split()
 )
@@ -162,7 +165,7 @@ class LanguageError(ValueError):
     pass
 
 
-def normalise_language(raw: Optional[str]) -> Optional[str]:
+def normalise_language(raw: str | None) -> str | None:
     """``None``/blank -> None (detect); ``en-US`` -> ``en``. Raises LanguageError for a code Whisper lacks."""
     if raw is None or not raw.strip():
         return None
@@ -185,7 +188,12 @@ class Backend(Protocol):
     def to_device(self) -> None: ...
     def free(self) -> None: ...
     def transcribe(
-        self, samples: np.ndarray, sample_rate: int, language: Optional[str], word_timestamps: bool, vad_filter: bool = False
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        language: str | None,
+        word_timestamps: bool,
+        vad_filter: bool = False,
     ) -> dict: ...
 
 
@@ -195,7 +203,9 @@ def resample(samples: np.ndarray, rate: int, target: int = SAMPLE_RATE) -> np.nd
         return np.ascontiguousarray(samples, dtype=np.float32)
     import av
 
-    frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(samples, dtype=np.float32)[None, :], format="flt", layout="mono")
+    frame = av.AudioFrame.from_ndarray(
+        np.ascontiguousarray(samples, dtype=np.float32)[None, :], format="flt", layout="mono"
+    )
     frame.sample_rate = rate
     resampler = av.AudioResampler(format="flt", layout="mono", rate=target)
     out = [f.to_ndarray().reshape(-1) for f in [*resampler.resample(frame), *resampler.resample(None)]]
@@ -233,7 +243,12 @@ class WhisperBackend:
         gc.collect()
 
     def transcribe(
-        self, samples: np.ndarray, sample_rate: int, language: Optional[str], word_timestamps: bool, vad_filter: bool = False
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        language: str | None,
+        word_timestamps: bool,
+        vad_filter: bool = False,
     ) -> dict:
         audio = resample(samples, sample_rate)
         segments, info = self._model.transcribe(
@@ -249,7 +264,12 @@ class WhisperBackend:
             seg: dict[str, Any] = {"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
             if word_timestamps:
                 seg["words"] = [
-                    {"start": round(w.start, 3), "end": round(w.end, 3), "word": w.word, "probability": round(w.probability, 4)}
+                    {
+                        "start": round(w.start, 3),
+                        "end": round(w.end, 3),
+                        "word": w.word,
+                        "probability": round(w.probability, 4),
+                    }
                     for w in (s.words or [])
                 ]
             out.append(seg)
@@ -273,13 +293,13 @@ class ModelManager:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
         self.state = ModelState.UNLOADED
-        self.error: Optional[str] = None
-        self.backend: Optional[Backend] = None
+        self.error: str | None = None
+        self.backend: Backend | None = None
         self.last_used = 0.0
         self.active = 0
         self._lock = asyncio.Lock()
-        self._evict_task: Optional[asyncio.Task] = None
-        self._transition: Optional[asyncio.Task] = None
+        self._evict_task: asyncio.Task | None = None
+        self._transition: asyncio.Task | None = None
 
     @property
     def resident_device(self) -> bool:
@@ -437,7 +457,7 @@ async def take_intake() -> bool:
     """Wait (up to QUEUE_TIMEOUT_S) for an _intake permit. False when none came: answer 503."""
     try:
         await asyncio.wait_for(_intake.acquire(), timeout=QUEUE_TIMEOUT_S)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return False
     return True
 
@@ -447,12 +467,12 @@ class Busy(Exception):
 
 
 async def run_transcription(
-    samples: np.ndarray, rate: int, language: Optional[str], word_timestamps: bool, *, vad_filter: bool = False
+    samples: np.ndarray, rate: int, language: str | None, word_timestamps: bool, *, vad_filter: bool = False
 ) -> dict:
     """Wait (bounded) for a slot, take a lease and transcribe in a thread."""
     try:
         await asyncio.wait_for(_slots.acquire(), timeout=QUEUE_TIMEOUT_S)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         raise Busy() from None
     try:
         async with mgr.lease() as backend:
@@ -478,12 +498,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="argus-echo — Whisper STT", version="1.0.0", lifespan=lifespan)
 
 
-def _error(status: int, message: str, retry_after: Optional[int] = None) -> JSONResponse:
+def _error(status: int, message: str, retry_after: int | None = None) -> JSONResponse:
     headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
     return JSONResponse(status_code=status, content={"error": message}, headers=headers)
 
 
-def _model_failure(exc: RuntimeError) -> Optional[JSONResponse]:
+def _model_failure(exc: RuntimeError) -> JSONResponse | None:
     text = str(exc).lower()
     if "out of memory" in text or "cuda" in text or "not ready" in text:
         logger.error("stt_model_error", error=str(exc))
@@ -494,9 +514,9 @@ def _model_failure(exc: RuntimeError) -> Optional[JSONResponse]:
 @app.post("/transcribe")
 async def transcribe(
     audio: UploadFile = File(...),
-    language: Optional[str] = Form(None),
+    language: str | None = Form(None),
     word_timestamps: bool = Form(False),
-    language_query: Optional[str] = Query(None, alias="language"),
+    language_query: str | None = Query(None, alias="language"),
 ):
     # `language` as a form field, or as a query parameter (agent-composer's sidecar took it there, and rag-chat sends
     # it so); the form field wins when both are given.
@@ -543,7 +563,7 @@ async def transcribe(
 AUDIO_URL_REJECTED = "audio_url is not an allowed http(s) URL"
 AUDIO_URL_FAILED = "Could not download audio_url"
 #: Tests replace these: a resolver (host, port) -> addresses for afetch, and an httpx transport.
-audio_url_resolver: Optional[Callable[[str, int], list[str]]] = None
+audio_url_resolver: Callable[[str, int], list[str]] | None = None
 audio_url_transport: Any = None
 # argus_cortex.net's UrlRefused reasons for a fetch that was allowed but failed (502); every other refusal is a 400.
 # cortex gives no structured reason, so these match its messages: test_transcriptions.py's
@@ -562,9 +582,9 @@ _UPSTREAM_FAILURES = (
 class TranscriptionsRequest(BaseModel):
     """composer's body; unknown fields are ignored, as composer did."""
 
-    audio_url: Optional[str] = None
-    audio_base64: Optional[str] = None
-    language: Optional[str] = None
+    audio_url: str | None = None
+    audio_base64: str | None = None
+    language: str | None = None
 
 
 class AudioURLError(Exception):
@@ -774,7 +794,7 @@ class Endpointer:
         self._silence_run = 0
         self._frames = 0
 
-    def feed(self, prob: float) -> Optional[str]:
+    def feed(self, prob: float) -> str | None:
         if not self.in_speech:
             self._speech_run = self._speech_run + 1 if prob >= self.threshold else 0
             if self._speech_run >= self.min_speech:
@@ -859,7 +879,7 @@ async def _stream(ws: WebSocket) -> None:
     # The frames that confirmed the onset, plus 200 ms before it, so the first word is not clipped.
     preroll_frames = endpointer.min_speech + round(0.2 / frame_s)
     vad = vad_factory()
-    language: Optional[str] = None
+    language: str | None = None
     word_timestamps = False
     started = False
     pending = b""
@@ -884,7 +904,7 @@ async def _stream(ws: WebSocket) -> None:
         await ws.send_json({"type": "error", "error": message})
         await ws.close(code=1011)
 
-    async def run(samples: list[np.ndarray], *, partial: bool = False) -> Optional[dict]:
+    async def run(samples: list[np.ndarray], *, partial: bool = False) -> dict | None:
         """A transcript, or None once the stream is closed with an error. A partial that finds no slot raises Busy
         instead: it is best effort, so the caller skips it and the stream, with its utterance, goes on."""
         try:
@@ -963,9 +983,8 @@ async def _stream(ws: WebSocket) -> None:
                 if len(recent) > preroll_frames:
                     recent.pop(0)
             frames_seen += 1
-            if event == "end":
-                if not await finish():
-                    return
+            if event == "end" and not await finish():
+                return
         if endpointer.in_speech and STREAM_PARTIAL_S > 0 and utterance:
             frames_in = len(utterance)
             if (frames_in - last_partial_frames) * frame_s >= STREAM_PARTIAL_S:
@@ -977,13 +996,15 @@ async def _stream(ws: WebSocket) -> None:
                     continue  # the next partial, or the final, tries again
                 if result is None:
                     return
-                await ws.send_json({"type": "partial", "start": round(utt_start_frame * frame_s, 3), "text": result["text"]})
+                await ws.send_json(
+                    {"type": "partial", "start": round(utt_start_frame * frame_s, 3), "text": result["text"]}
+                )
 
 
 # ── Health and admin (argus-cortex resident contract) ────────────────────────
 
 
-def _idle_s() -> Optional[float]:
+def _idle_s() -> float | None:
     if not mgr.last_used or mgr.active:
         return None
     return round(time.time() - mgr.last_used, 1)
@@ -1049,7 +1070,7 @@ def _health_fields() -> dict:
     return body
 
 
-async def _health_unready() -> Optional[dict]:
+async def _health_unready() -> dict | None:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     model loads, the body Whisper has always sent then (not ServiceHealth)."""
     return {"status": "loading"} if mgr.state == ModelState.LOADING else None
@@ -1115,7 +1136,9 @@ if not os.environ.get("ARGUS_ADMIN_TOKEN", "").strip():
 
 
 def _busy() -> JSONResponse:
-    return JSONResponse(status_code=409, content={"status": "busy", "active": mgr.active, "model_state": mgr.state.value})
+    return JSONResponse(
+        status_code=409, content={"status": "busy", "active": mgr.active, "model_state": mgr.state.value}
+    )
 
 
 @app.post("/admin/evict", dependencies=[Depends(_require_admin)])
@@ -1123,7 +1146,12 @@ async def admin_evict():
     was_gpu = mgr.state == ModelState.GPU
     if not await mgr.evict() and mgr.active:
         return _busy()
-    return {"status": "evicted", "unloaded": was_gpu and mgr.state == ModelState.CPU, "model_state": mgr.state.value, "gpu": _gpu_block()}
+    return {
+        "status": "evicted",
+        "unloaded": was_gpu and mgr.state == ModelState.CPU,
+        "model_state": mgr.state.value,
+        "gpu": _gpu_block(),
+    }
 
 
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])

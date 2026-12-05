@@ -27,7 +27,6 @@ import logging
 import os
 import wave
 from functools import partial
-from typing import Optional
 
 import httpx
 from wyoming.asr import Transcribe, Transcript
@@ -60,7 +59,7 @@ MAX_BYTES = int(MAX_SECONDS * RATE * WIDTH * CHANNELS)
 
 # Whisper's languages, as the whisper engine accepts them (kept in step with its LANGUAGES by hand:
 # an engine must not import another's code).
-LANGUAGES = (
+LANGUAGES = (  # noqa: SIM905
     "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy "
     "id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru "
     "sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue"
@@ -111,7 +110,7 @@ class SttError(RuntimeError):
     pass
 
 
-def normalise_language(raw: Optional[str]) -> Optional[str]:
+def normalise_language(raw: str | None) -> str | None:
     """A client's language as Whisper knows it (``en-US`` -> ``en``), or None (detect) for one it doesn't.
 
     The engine would refuse an unknown code with a 422; detecting is the better answer to a voice
@@ -127,7 +126,7 @@ def normalise_language(raw: Optional[str]) -> Optional[str]:
     return code
 
 
-async def transcribe(pcm: bytes, language: Optional[str]) -> tuple[str, Optional[str]]:
+async def transcribe(pcm: bytes, language: str | None) -> tuple[str, str | None]:
     """POST one clip to the engine's /transcribe; return (text, language). Raises SttError on any failure."""
     data = {"language": language} if language else {}
     files = {"audio": ("audio.wav", to_wav(pcm), "audio/wav")}
@@ -166,7 +165,7 @@ class AsrEventHandler(AsyncEventHandler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._reset()
-        self._language: Optional[str] = None
+        self._language: str | None = None
 
     def _reset(self) -> None:
         self._converter = AudioChunkConverter(rate=RATE, width=WIDTH, channels=CHANNELS)
