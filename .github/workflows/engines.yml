@@ -35,8 +35,14 @@ jobs:
         working-directory: .
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      # Engines are held to the root pyproject's full ruff rules; these four are linted for errors only (and excluded
+      # in pyproject.toml) until each is cleaned up (#8). A new engine gets the full rules.
       - name: ruff (errors only)
+        if: contains(fromJSON('["miso", "xtts", "qwen", "grok"]'), matrix.engine)
         run: uvx ruff@0.15.16 check --select E9,F63,F7,F82 .
+      - name: ruff (full, root config)
+        if: ${{ !contains(fromJSON('["miso", "xtts", "qwen", "grok"]'), matrix.engine) }}
+        run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: pytest (miso)
         if: matrix.engine == 'miso'
         run: uv run --python 3.11 --with-requirements requirements-test.txt python -m pytest -q
@@ -52,8 +58,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - name: ruff (errors only)
-        run: uvx ruff@0.15.16 check --select E9,F63,F7,F82 .
+      - name: ruff (full, root config)
+        run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: imports
         run: uv run --no-project --python 3.11 --with-requirements requirements.txt python -c "import tts_bridge, asr_bridge"
       - name: pytest

@@ -23,9 +23,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from test_stt_server import EngineTest, FakeBackend, wav  # noqa: E402
-
 import stt_server  # noqa: E402
+from test_stt_server import EngineTest, FakeBackend, wav  # noqa: E402
 
 HOSTS = {
     "public.example": ["93.184.216.34"],
@@ -83,8 +82,12 @@ class Base64Test(TranscriptionsTest):
     def test_returns_composers_shape_with_vad_on(self):
         r = self.tx(audio_base64=b64(wav()))
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"text": "heard 16000 samples", "language": "en", "duration_seconds": 1.0, "confidence": 0.98})
-        self.assertEqual(self.backend.calls[0], {"n": 16000, "rate": 16000, "language": None, "words": False, "vad": True})
+        self.assertEqual(
+            r.json(), {"text": "heard 16000 samples", "language": "en", "duration_seconds": 1.0, "confidence": 0.98}
+        )
+        self.assertEqual(
+            self.backend.calls[0], {"n": 16000, "rate": 16000, "language": None, "words": False, "vad": True}
+        )
 
     def test_vad_follows_the_setting(self):
         with mock.patch.object(stt_server, "VAD_FILTER", False):
@@ -138,9 +141,10 @@ class Base64Test(TranscriptionsTest):
         self.assertEqual(r.status_code, 413)
 
     def test_a_body_over_the_cap_is_413_before_parsing(self):
-        with mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 1000), mock.patch.object(
-            stt_server.TranscriptionsRequest, "model_validate_json"
-        ) as parse:
+        with (
+            mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 1000),
+            mock.patch.object(stt_server.TranscriptionsRequest, "model_validate_json") as parse,
+        ):
             r = self.tx(audio_base64="A" * 200_000)
         self.assertEqual(r.status_code, 413)
         parse.assert_not_called()
@@ -151,8 +155,9 @@ class Base64Test(TranscriptionsTest):
         self.assert_nothing_loaded()
 
     def test_busy_is_503_with_retry_after(self):
-        with mock.patch.object(stt_server, "_slots", asyncio.Semaphore(0)), mock.patch.object(
-            stt_server, "QUEUE_TIMEOUT_S", 0.01
+        with (
+            mock.patch.object(stt_server, "_slots", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
         ):
             r = self.tx(audio_base64=b64(wav()))
         self.assertEqual(r.status_code, 503)
@@ -202,7 +207,8 @@ class FfmpegTest(TranscriptionsTest):
 
         def run(cmd, **kw):
             path = cmd[cmd.index("-i") + 1].removeprefix("file:")
-            seen.update(cmd=cmd, kw=kw, path=path, data=open(path, "rb").read())
+            with open(path, "rb") as f:
+                seen.update(cmd=cmd, kw=kw, path=path, data=f.read())
             seen["file_mode"] = os.stat(path).st_mode & 0o777
             seen["dir_mode"] = os.stat(os.path.dirname(path)).st_mode & 0o777
             pcm = np.zeros(8000, dtype="<i2").tobytes()
@@ -496,8 +502,9 @@ class IntakeTest(TranscriptionsTest):
     def test_a_full_intake_is_503_and_fetches_nothing(self):
         for send in (lambda: self.url("http://public.example/a.wav"), lambda: self.tx(audio_base64=b64(wav()))):
             # A fresh semaphore each time: one that made a request wait is bound to that request's event loop.
-            with mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)), mock.patch.object(
-                stt_server, "QUEUE_TIMEOUT_S", 0.01
+            with (
+                mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)),
+                mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
             ):
                 r = send()
             self.assertEqual(r.status_code, 503)
@@ -508,8 +515,9 @@ class IntakeTest(TranscriptionsTest):
 
     def test_the_slot_is_given_back_however_the_request_ends(self):
         self.upstream = lambda r: httpx.Response(404)
-        with mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)), mock.patch.object(
-            stt_server, "QUEUE_TIMEOUT_S", 0.5
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.5),
         ):
             self.assertEqual(self.url("http://public.example/a.wav").status_code, 502)
             self.assertEqual(self.tx(audio_base64="!!!").status_code, 400)

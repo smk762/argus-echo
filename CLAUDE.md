@@ -60,7 +60,7 @@ Run one test: `uv run --no-sync pytest tests/test_x.py::test_name -q`.
 - **`GET /speakers` loads the model on XTTS and Qwen** (it takes a model lease). Nothing read-only may call it on an unloaded engine; `check` skips it.
 - **Each engine calls `argus_cortex.settings.apply()` at import**, before it reads its configuration, so shared values may come from the suite file. Engine tests turn the file off in `conftest.py` (`ARGUS_ENV_FILE=off`).
 - **Engines keep their own environment variable prefixes** (`MISO_*`, `XTTS_*`, `TTS_*` for Qwen, `GROK_*`; Grok's key keeps xAI's own name, `XAI_API_KEY`); compose maps `QWEN_*` onto Qwen's `TTS_*`.
-- The engines are linted for errors only (ruff E9/F63/F7/F82); `engines/` is excluded from the package's ruff config until they are cleaned up.
+- **whisper and wyoming are held to the root ruff config** (full rules, `make lint` and their CI jobs run `ruff check` and `ruff format --check`); keep them clean. miso, xtts, qwen and grok are linted for errors only (ruff E9/F63/F7/F82) and excluded from the root config until each is cleaned up (#8). A new engine starts under the full rules: don't add it to the exclude list or to `engines.yml`'s errors-only list.
 
 ## Branches
 

@@ -97,7 +97,6 @@ class CloneKeyTests(_CacheCase):
         upstream.assert_not_called()
         self.assertEqual([c.args[0].type for c in handler.write_event.call_args_list], ["audio-start", "audio-stop"])
 
-
     async def test_blank_text_gets_an_empty_clip_and_no_upstream_request(self):
         for text in ("", "   \n\t"):
             handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
@@ -156,10 +155,12 @@ class SynthesizeStreamTests(unittest.IsolatedAsyncioTestCase):
 class CloneCacheTests(_CacheCase):
     async def test_deleted_clone_leaves_the_key_cache(self):
         calls = []
-        both = {"clones": [
-            {"companion_id": "alice", "voice_clone_id": "voice_clones/alice/prompt.pt"},
-            {"companion_id": "bob", "voice_clone_id": "voice_clones/bob/prompt.pt"},
-        ]}
+        both = {
+            "clones": [
+                {"companion_id": "alice", "voice_clone_id": "voice_clones/alice/prompt.pt"},
+                {"companion_id": "bob", "voice_clone_id": "voice_clones/bob/prompt.pt"},
+            ]
+        }
         with _sidecar({"clones": both}, calls):
             await tts_bridge._fetch_clones()
         self.assertEqual(set(tts_bridge._CLONE_KEYS), {"alice", "bob"})
@@ -176,7 +177,14 @@ class CloneCacheTests(_CacheCase):
         self.assertEqual(tts_bridge._CLONE_KEYS, {"alice": "voice_clones/alice/prompt.pt"})
 
     async def test_malformed_entries_are_skipped(self):
-        body = {"clones": ["junk", None, {"companion_id": 7, "voice_clone_id": None}, {"companion_id": "a", "voice_clone_id": "k"}]}
+        body = {
+            "clones": [
+                "junk",
+                None,
+                {"companion_id": 7, "voice_clone_id": None},
+                {"companion_id": "a", "voice_clone_id": "k"},
+            ]
+        }
         with _sidecar({"clones": body}, []):
             listed = await tts_bridge._fetch_clones()
         self.assertEqual(len(listed), 2)

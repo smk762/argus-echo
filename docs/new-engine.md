@@ -57,7 +57,7 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 - [ ] Admin routes closed without a token, open with it, 409 while busy.
 - [ ] Upload caps refuse before the model loads.
 - [ ] The manager: leases block eviction, keep-alive demotes then frees, a failed load lands in `error`.
-- [ ] Lint: `uvx ruff@0.15.16 check --select E9,F63,F7,F82 .` at least; new engines should pass full `ruff check`.
+- [ ] Lint: the root config's full rules (`uvx ruff@0.15.16 check .` and `uvx ruff@0.15.16 format --check .` from the engine's directory, as whisper and wyoming do). Add the directory to `make lint`/`make format`; don't add it to `pyproject.toml`'s exclude list or `engines.yml`'s errors-only list.
 
 ## Wiring
 

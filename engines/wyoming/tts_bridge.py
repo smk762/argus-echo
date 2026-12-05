@@ -27,7 +27,7 @@ import logging
 import os
 import re
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 import numpy as np
@@ -40,9 +40,7 @@ from wyoming.tts import Synthesize
 # Engine identity (advertised to Home Assistant). Defaults describe XTTS; the
 # compose wyoming-miso service overrides them via env.
 PROGRAM_NAME = os.getenv("WYOMING_TTS_PROGRAM_NAME", "xtts").strip() or "xtts"
-PROGRAM_DESC = os.getenv(
-    "WYOMING_TTS_PROGRAM_DESC", "XTTS-v2 (zero-shot voice cloning + streaming)"
-)
+PROGRAM_DESC = os.getenv("WYOMING_TTS_PROGRAM_DESC", "XTTS-v2 (zero-shot voice cloning + streaming)")
 ATTRIBUTION_NAME = os.getenv("WYOMING_TTS_ATTRIBUTION_NAME", "Coqui XTTS-v2")
 ATTRIBUTION_URL = os.getenv("WYOMING_TTS_ATTRIBUTION_URL", "https://github.com/coqui-ai/TTS")
 
@@ -57,9 +55,7 @@ DEFAULT_LANGUAGE = os.getenv("WYOMING_TTS_LANGUAGE", "en").strip() or "en"
 REQUEST_TIMEOUT = float(os.getenv("WYOMING_TTS_TIMEOUT", "300"))
 # Advertise all built-in studio speakers (off by default — fetching them wakes
 # the XTTS GPU; clones + the default speaker are always advertised regardless).
-LIST_SPEAKERS = os.getenv("WYOMING_TTS_LIST_SPEAKERS", "0").strip().lower() in (
-    "1", "true", "yes", "on",
-)
+LIST_SPEAKERS = os.getenv("WYOMING_TTS_LIST_SPEAKERS", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # XTTS native stream output is 24 kHz mono float32; Wyoming wants signed 16-bit.
 SAMPLE_RATE = 24000
@@ -69,10 +65,7 @@ CHANNELS = 1
 # Languages advertised per voice. Defaults to XTTS-v2's (ISO codes accepted by the
 # sidecar's normaliser); WYOMING_TTS_LANGUAGES (comma-separated) overrides it for an
 # engine with another list (compose sets Qwen's ten and Miso's English).
-_XTTS_LANGS = [
-    "en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl",
-    "cs", "ar", "zh-cn", "ja", "hu", "ko", "hi",
-]
+_XTTS_LANGS = ["en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh-cn", "ja", "hu", "ko", "hi"]
 SUPPORTED_LANGS = [
     code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").split(",") if code.strip()
 ] or _XTTS_LANGS
@@ -186,9 +179,7 @@ async def _build_info() -> Info:
     if DEFAULT_SPEAKER not in names:
         names = [DEFAULT_SPEAKER, *names]
 
-    voices: list[TtsVoice] = [
-        _voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})") for name in names
-    ]
+    voices: list[TtsVoice] = [_voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})") for name in names]
     for clone in await _fetch_clones():
         cid = (clone.get("companion_id") or "").strip()
         if not cid:
@@ -232,7 +223,7 @@ class XttsEventHandler(AsyncEventHandler):
         return True
 
     def _resolve_payload(self, synth: Synthesize) -> dict[str, Any]:
-        voice_name: Optional[str] = None
+        voice_name: str | None = None
         language = DEFAULT_LANGUAGE
         if synth.voice is not None:
             voice_name = synth.voice.name
@@ -266,45 +257,41 @@ class XttsEventHandler(AsyncEventHandler):
 
         # AudioStart waits for the response headers: the stream's X-Sample-Rate is the
         # engine's (24 kHz on XTTS and Miso, the model's rate on Qwen).
-        rate: Optional[int] = None
+        rate: int | None = None
         leftover = b""
         timestamp = 0
         try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-                async with client.stream(
-                    "POST", f"{XTTS_URL}/synthesise/stream", json=payload
-                ) as resp:
-                    resp.raise_for_status()
-                    rate = _stream_rate(resp.headers)
-                    await self.write_event(
-                        AudioStart(rate=rate, width=SAMPLE_WIDTH, channels=CHANNELS).event()
+            async with (
+                httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client,
+                client.stream("POST", f"{XTTS_URL}/synthesise/stream", json=payload) as resp,
+            ):
+                resp.raise_for_status()
+                rate = _stream_rate(resp.headers)
+                await self.write_event(AudioStart(rate=rate, width=SAMPLE_WIDTH, channels=CHANNELS).event())
+                async for raw in resp.aiter_bytes():
+                    if not raw:
+                        continue
+                    buf = leftover + raw
+                    # float32 = 4 bytes; keep any trailing partial sample.
+                    usable = len(buf) - (len(buf) % 4)
+                    leftover = buf[usable:]
+                    if usable == 0:
+                        continue
+                    f32 = np.frombuffer(buf[:usable], dtype="<f4")
+                    chunk = AudioChunk(
+                        rate=rate,
+                        width=SAMPLE_WIDTH,
+                        channels=CHANNELS,
+                        audio=_float_to_pcm16(f32),
+                        timestamp=timestamp,
                     )
-                    async for raw in resp.aiter_bytes():
-                        if not raw:
-                            continue
-                        buf = leftover + raw
-                        # float32 = 4 bytes; keep any trailing partial sample.
-                        usable = len(buf) - (len(buf) % 4)
-                        leftover = buf[usable:]
-                        if usable == 0:
-                            continue
-                        f32 = np.frombuffer(buf[:usable], dtype="<f4")
-                        chunk = AudioChunk(
-                            rate=rate,
-                            width=SAMPLE_WIDTH,
-                            channels=CHANNELS,
-                            audio=_float_to_pcm16(f32),
-                            timestamp=timestamp,
-                        )
-                        await self.write_event(chunk.event())
-                        timestamp += chunk.milliseconds
+                    await self.write_event(chunk.event())
+                    timestamp += chunk.milliseconds
         except Exception as exc:  # noqa: BLE001 — always close the stream cleanly
             _LOGGER.error("synthesis failed: %s", exc)
         finally:
             if rate is None:  # failed before the headers: still answer with an (empty) clip
-                await self.write_event(
-                    AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event()
-                )
+                await self.write_event(AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event())
             await self.write_event(AudioStop(timestamp=timestamp).event())
 
 

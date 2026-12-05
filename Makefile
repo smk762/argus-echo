@@ -16,12 +16,12 @@ install:  ## Create venv and install with test extras
 	$(UV) pip install -e ".[dev]"
 
 lint:  ## Ruff check + format check
-	$(UV)x ruff@0.15.16 check src/ tests/
-	$(UV)x ruff@0.15.16 format --check src/ tests/
+	$(UV)x ruff@0.15.16 check src/ tests/ engines/whisper/ engines/wyoming/
+	$(UV)x ruff@0.15.16 format --check src/ tests/ engines/whisper/ engines/wyoming/
 
 format:  ## Ruff autoformat + autofix
-	$(UV)x ruff@0.15.16 format src/ tests/
-	$(UV)x ruff@0.15.16 check --fix src/ tests/
+	$(UV)x ruff@0.15.16 format src/ tests/ engines/whisper/ engines/wyoming/
+	$(UV)x ruff@0.15.16 check --fix src/ tests/ engines/whisper/ engines/wyoming/
 
 test:  ## Run the test suite
 	$(UV) run --no-sync pytest --tb=short -q

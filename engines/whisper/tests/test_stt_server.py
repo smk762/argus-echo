@@ -4,9 +4,9 @@ import asyncio
 import io
 import json
 import os
-import sys
 import shutil
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -15,12 +15,11 @@ import soundfile as sf
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import stt_server  # noqa: E402
 from argus_cortex.gpu_wire import ResidentHealth  # noqa: E402
 from argus_cortex.service import ServiceHealth  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
-
-import stt_server  # noqa: E402
 
 
 class FakeBackend:
@@ -189,8 +188,9 @@ class TranscribeTest(EngineTest):
         self.assertEqual(r.status_code, 413)
 
     def test_busy_is_503_with_retry_after(self):
-        with mock.patch.object(stt_server, "_slots", asyncio.Semaphore(0)), mock.patch.object(
-            stt_server, "QUEUE_TIMEOUT_S", 0.01
+        with (
+            mock.patch.object(stt_server, "_slots", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
         ):
             r = self.post()
         self.assertEqual(r.status_code, 503)
@@ -198,9 +198,11 @@ class TranscribeTest(EngineTest):
 
     def test_a_full_decode_intake_is_503_and_decodes_nothing(self):
         # Shared with /transcriptions: at most STT_MAX_DECODES decodes (maybe ffmpeg processes) at once.
-        with mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)), mock.patch.object(
-            stt_server, "QUEUE_TIMEOUT_S", 0.01
-        ), mock.patch.object(stt_server, "decode_audio_bytes") as dec:
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
+            mock.patch.object(stt_server, "decode_audio_bytes") as dec,
+        ):
             r = self.post()
         self.assertEqual(r.status_code, 503)
         self.assertIn("Retry-After", r.headers)
@@ -252,8 +254,23 @@ class HealthTest(EngineTest):
         health = ServiceHealth.model_validate(body)
         self.assertEqual((health.service, health.status, health.capability_names), ("argus-echo", "ok", ("stt",)))
         self.assertIs(body["checks"]["model"]["ok"], True)
-        before = {"status", "engine", "model", "revision", "device", "compute_type", "capabilities", "model_state",
-                  "busy", "idle_s", "keep_alive_gpu", "keep_alive_cpu", "streams", "gpu", "image"}
+        before = {
+            "status",
+            "engine",
+            "model",
+            "revision",
+            "device",
+            "compute_type",
+            "capabilities",
+            "model_state",
+            "busy",
+            "idle_s",
+            "keep_alive_gpu",
+            "keep_alive_cpu",
+            "streams",
+            "gpu",
+            "image",
+        }
         self.assertLessEqual(before, set(body))  # what clients read before it was a ServiceHealth
         self.assertIs(body["busy"], False)  # ResidentHealth's fields stay top-level
 
@@ -263,8 +280,10 @@ class HealthTest(EngineTest):
         self.assertEqual((r.status_code, r.json()), (503, {"status": "loading"}))
 
     def test_a_failed_load_is_degraded_and_still_200_with_its_error(self):
-        with mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.ERROR), \
-                mock.patch.object(stt_server.mgr, "error", "load failed"):
+        with (
+            mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.ERROR),
+            mock.patch.object(stt_server.mgr, "error", "load failed"),
+        ):
             r = self.client.get("/health")
         self.assertEqual(r.status_code, 200)  # argus-iris raises on anything else
         body = r.json()
@@ -274,13 +293,20 @@ class HealthTest(EngineTest):
     def test_health_reports_the_image_and_runtime_libraries(self):
         import importlib.metadata
 
-        versions = {"faster-whisper": "1.2.1", "ctranslate2": "4.9.0", "nvidia-cublas-cu12": "12.4.5.8",
-                    "nvidia-cudnn-cu12": "9.1.0.70", "numpy": "2.4.6"}
+        versions = {
+            "faster-whisper": "1.2.1",
+            "ctranslate2": "4.9.0",
+            "nvidia-cublas-cu12": "12.4.5.8",
+            "nvidia-cudnn-cu12": "9.1.0.70",
+            "numpy": "2.4.6",
+        }
         stt_server._runtime.cache_clear()
         self.addCleanup(stt_server._runtime.cache_clear)
-        with mock.patch.object(importlib.metadata, "version", lambda name: versions[name]), \
-                mock.patch.object(stt_server, "ECHO_VERSION", "0.3.0"), \
-                mock.patch.object(stt_server, "ECHO_REVISION", "abc"):
+        with (
+            mock.patch.object(importlib.metadata, "version", lambda name: versions[name]),
+            mock.patch.object(stt_server, "ECHO_VERSION", "0.3.0"),
+            mock.patch.object(stt_server, "ECHO_REVISION", "abc"),
+        ):
             image = self.client.get("/health").json()["image"]
         self.assertEqual((image["version"], image["revision"]), ("0.3.0", "abc"))
         self.assertEqual(image["runtime"], {"python": image["runtime"]["python"], **versions})
@@ -440,7 +466,9 @@ class StreamTest(EngineTest):
     def test_speech_then_silence_gives_partials_then_a_final(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:
             ready = ws.receive_json()
-            self.assertEqual((ready["type"], ready["sample_rate"], ready["audio_format"]), ("ready", 16000, "pcm_s16le"))
+            self.assertEqual(
+                (ready["type"], ready["sample_rate"], ready["audio_format"]), ("ready", 16000, "pcm_s16le")
+            )
             ws.send_text(json.dumps({"type": "start", "language": "en", "word_timestamps": True}))
             ws.send_bytes(pcm(1.0, 0.0))
             for _ in range(10):  # 1.5 s of speech in 150 ms messages
@@ -467,14 +495,16 @@ class StreamTest(EngineTest):
                 raise stt_server.Busy()
             return await real(*args, **kwargs)
 
-        with mock.patch.object(stt_server, "run_transcription", first_call_busy):
-            with self.client.websocket_connect("/transcribe/stream") as ws:
-                ws.receive_json()
-                ws.send_bytes(pcm(0.5, 0.0))
-                for _ in range(10):
-                    ws.send_bytes(pcm(0.15, 0.5))
-                ws.send_bytes(pcm(0.6, 0.0))
-                msgs = self.collect(ws, {"final", "error"})
+        with (
+            mock.patch.object(stt_server, "run_transcription", first_call_busy),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            ws.send_bytes(pcm(0.5, 0.0))
+            for _ in range(10):
+                ws.send_bytes(pcm(0.15, 0.5))
+            ws.send_bytes(pcm(0.6, 0.0))
+            msgs = self.collect(ws, {"final", "error"})
         self.assertEqual(msgs[-1]["type"], "final", msgs)
         self.assertGreater(len(attempts), 1)
 
@@ -503,18 +533,22 @@ class StreamTest(EngineTest):
                 self.assertEqual(ws.receive_json()["type"], "error")
 
     def test_oversized_frame_is_refused(self):
-        with mock.patch.object(stt_server, "STREAM_MAX_MESSAGE_BYTES", 1024):
-            with self.client.websocket_connect("/transcribe/stream") as ws:
-                ws.receive_json()
-                ws.send_bytes(b"\x00" * 2048)
-                self.assertEqual(ws.receive_json()["type"], "error")
+        with (
+            mock.patch.object(stt_server, "STREAM_MAX_MESSAGE_BYTES", 1024),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            ws.send_bytes(b"\x00" * 2048)
+            self.assertEqual(ws.receive_json()["type"], "error")
 
     def test_session_limit(self):
-        with mock.patch.object(stt_server, "STREAM_MAX_SESSIONS", 1):
-            with self.client.websocket_connect("/transcribe/stream") as ws:
-                ws.receive_json()
-                with self.client.websocket_connect("/transcribe/stream") as ws2:
-                    self.assertEqual(ws2.receive_json()["type"], "error")
+        with (
+            mock.patch.object(stt_server, "STREAM_MAX_SESSIONS", 1),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            with self.client.websocket_connect("/transcribe/stream") as ws2:
+                self.assertEqual(ws2.receive_json()["type"], "error")
 
 
 class IntSettingTest(unittest.TestCase):
@@ -526,7 +560,9 @@ class IntSettingTest(unittest.TestCase):
                "STT_MAX_DECODES": "-3"}  # fmt: skip
         code = "import stt_server as s; print(s.BEAM_SIZE, s.CONCURRENCY, s.MAX_DECODES)"
         engine = os.path.join(os.path.dirname(__file__), "..")
-        r = subprocess.run([sys.executable, "-c", code], cwd=engine, env=env, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(
+            [sys.executable, "-c", code], cwd=engine, env=env, capture_output=True, text=True, timeout=120
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[-1].split(), ["5", "1", "1"])  # structlog's warnings go to stdout
         self.assertIn("STT_BEAM_SIZE", r.stdout + r.stderr)
