@@ -1200,6 +1200,134 @@ class _EdgeFader:
         return tail
 
 
+# ── speed: time-stretch after synthesis ───────────────────────────────────────
+# The contract's speed range is xAI's (Grok's): 0.7 to 1.5. Unset, non-positive or non-finite means 1.0; anything
+# else outside the range is clamped to it, as Grok does. 1.0 returns the model's samples untouched.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
+
+
+def _effective_speed(speed) -> float:
+    """The speaking-rate multiplier a request's ``speed`` asks for, within the contract's range."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
+
+
+class _TimeStretcher:
+    """Pitch-preserving time-stretch (WSOLA) that works on a stream.
+
+    Output frames of 40 ms are taken every 20 ms of output from input positions ``speed`` times as far apart, each
+    shifted by up to 10 ms to the offset that best continues the previous frame, and overlap-added under a Hann
+    window. Waveform-similarity overlap-add keeps the pitch and suits speech (no phase-vocoder phasiness), and needs
+    only a little look-ahead, so a stream can be stretched chunk by chunk. A frame is taken only once all the input it
+    may read has arrived, so the output does not depend on how the input was chunked: a stream's concatenated output
+    equals one ``push`` of the whole clip. The output is ``round(len(input) / speed)`` samples long.
+    """
+
+    def __init__(self, speed: float, sample_rate: int) -> None:
+        import numpy as np
+
+        self.speed = float(speed)
+        self._frame = max(4, 2 * (int(sample_rate * 0.02) // 2) * 2)  # 40 ms, even, so the hop is half of it
+        self._hop = self._frame // 2  # synthesis hop
+        self._tol = self._hop // 2  # search ±10 ms
+        n = np.arange(self._frame)
+        self._window = (0.5 - 0.5 * np.cos(2 * np.pi * n / self._frame)).astype(np.float64)  # periodic: sums to 1
+        self._in = np.zeros(0, dtype=np.float64)
+        self._in_base = 0  # absolute input index of self._in[0]
+        self._in_total = 0
+        self._out = np.zeros(0, dtype=np.float64)
+        self._wsum = np.zeros(0, dtype=np.float64)
+        self._out_base = 0  # absolute output index of self._out[0]
+        self._k = 0  # next frame
+        self._prev = None  # input position of the previous frame
+
+    def _available(self, end: int) -> bool:
+        return end <= self._in_base + self._in.size
+
+    def _take(self, start: int, length: int):
+        lo = start - self._in_base
+        return self._in[lo : lo + length]
+
+    def _next_frame(self) -> bool:
+        """Overlap-add frame ``self._k`` if its input has arrived. False when it has to wait."""
+        import numpy as np
+
+        nominal = int(round(self._k * self._hop * self.speed))
+        if self._prev is None:
+            pos = nominal
+            if not self._available(pos + self._frame):
+                return False
+        else:
+            ref_start = self._prev + self._hop
+            lo = max(0, nominal - self._tol)
+            hi = nominal + self._tol
+            if not self._available(max(ref_start, hi) + self._frame):
+                return False
+            ref = self._take(ref_start, self._frame)
+            seg = self._take(lo, hi - lo + self._frame)
+            score = np.correlate(seg, ref, mode="valid")
+            pos = lo + int(np.argmax(score))
+        self._prev = pos
+        start = self._k * self._hop - self._out_base
+        need = start + self._frame - self._out.size
+        if need > 0:
+            self._out = np.concatenate([self._out, np.zeros(need)])
+            self._wsum = np.concatenate([self._wsum, np.zeros(need)])
+        self._out[start : start + self._frame] += self._window * self._take(pos, self._frame)
+        self._wsum[start : start + self._frame] += self._window
+        self._k += 1
+        return True
+
+    def _emit(self, upto: int):
+        """Finished output up to absolute output index ``upto``, normalised by the window sum."""
+        import numpy as np
+
+        n = max(0, min(upto - self._out_base, self._out.size))
+        out, wsum = self._out[:n], self._wsum[:n]
+        done = np.divide(out, wsum, out=np.zeros_like(out), where=wsum > 1e-6).astype(np.float32)
+        self._out, self._wsum = self._out[n:], self._wsum[n:]
+        self._out_base += n
+        # Input before the next frame's earliest read is never needed again.
+        keep_from = min(int(round(self._k * self._hop * self.speed)) - self._tol, (self._prev or 0) + self._hop)
+        drop = max(0, min(keep_from - self._in_base, self._in.size))
+        self._in = self._in[drop:]
+        self._in_base += drop
+        return done
+
+    def push(self, chunk):
+        """Stretch the next chunk of input; returns the output now final (possibly empty)."""
+        import numpy as np
+
+        chunk = np.asarray(chunk, dtype=np.float64).reshape(-1)
+        self._in = np.concatenate([self._in, chunk])
+        self._in_total += chunk.size
+        while self._next_frame():
+            pass
+        # Samples before frame k's start have every contribution they will get.
+        return self._emit(self._k * self._hop)
+
+    def finish(self):
+        """The rest of the output, once the input has ended."""
+        import numpy as np
+
+        total = int(round(self._in_total / self.speed))
+        self._in = np.concatenate([self._in, np.zeros(2 * self._frame + int(self._hop * self.speed) + 2)])
+        while self._k * self._hop < total and self._next_frame():
+            pass
+        return self._emit(total)
+
+
+def _time_stretch(audio, speed: float, sample_rate: int):
+    """``audio`` played ``speed`` times as fast, pitch kept. Returns ``audio`` itself at 1.0."""
+    if speed == 1.0:
+        return audio
+    import numpy as np
+
+    stretcher = _TimeStretcher(speed, sample_rate)
+    return np.concatenate([stretcher.push(audio), stretcher.finish()])
+
+
 # ── Request context (#4) ──────────────────────────────────────────────────────
 # A client may send back its previous utterance(s) (text + the audio Miso
 # returned) so the next sentence keeps the same delivery. Stateless: nothing is
@@ -1691,7 +1819,8 @@ class SynthesiseRequest(BaseModel):
     instruction: Optional[str] = None        # unused by Miso; accepted for compat
     emotion: str = "neutral"                  # unused by Miso; accepted for compat
     language: str = Field(default="en")
-    speed: Optional[float] = None             # unused by Miso; accepted for compat
+    # Speaking rate, time-stretched after synthesis: 0.7 to 1.5, clamped (see _effective_speed).
+    speed: Optional[float] = None
     device: Optional[str] = None             # XTTS-only ("cpu"); unused by Miso, accepted for compat
     # None → clone meta.json (when present) → MISO_TEMPERATURE / MISO_TOPK.
     temperature: Optional[float] = Field(default=None, allow_inf_nan=False)
@@ -1741,7 +1870,7 @@ def _generate_audio(req: SynthesiseRequest, prepared=None):
     )
     data = _to_numpy_audio(audio)
     _log_if_capped(req.text, max_audio_ms, data.size, "synthesise")
-    return _apply_fades(data)
+    return _apply_fades(_time_stretch(data, _effective_speed(req.speed), SAMPLE_RATE))
 
 
 def _generate_stream_chunks(req: SynthesiseRequest, stop, prepared=None):
@@ -1752,6 +1881,8 @@ def _generate_stream_chunks(req: SynthesiseRequest, stop, prepared=None):
     speaker, context, temperature, topk, max_audio_ms = prepared or _prepare_generation(req)
     _seed_rngs(req.seed)
     fader = _EdgeFader()
+    speed = _effective_speed(req.speed)
+    stretcher = _TimeStretcher(speed, SAMPLE_RATE) if speed != 1.0 else None
     raw_samples = 0
     for audio in _mgr.generator.generate_stream(
         text=req.text,
@@ -1765,12 +1896,16 @@ def _generate_stream_chunks(req: SynthesiseRequest, stop, prepared=None):
     ):
         data = _to_numpy_audio(audio)
         raw_samples += data.size
-        out = fader.push(data)
+        out = fader.push(stretcher.push(data) if stretcher else data)
         if out.size:
             yield out
         if stop.is_set():
             return
     _log_if_capped(req.text, max_audio_ms, raw_samples, "stream")
+    if stretcher:
+        out = fader.push(stretcher.finish())
+        if out.size:
+            yield out
     tail = fader.finish()
     if tail.size:
         yield tail

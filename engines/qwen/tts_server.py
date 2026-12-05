@@ -479,6 +479,154 @@ def _seeded(render, seed: Optional[int]):
     return run
 
 
+# ── speed: time-stretch after synthesis ───────────────────────────────────────
+# Qwen has no speaking-rate control, so each rendered clip (the whole text, or one streamed sentence) is stretched.
+# The contract's speed range is xAI's (Grok's): 0.7 to 1.5. Unset, non-positive or non-finite means 1.0; anything
+# else outside the range is clamped to it, as Grok does. 1.0 returns the model's samples untouched.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
+
+
+def _effective_speed(speed) -> float:
+    """The speaking-rate multiplier a request's ``speed`` asks for, within the contract's range."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
+
+
+class _TimeStretcher:
+    """Pitch-preserving time-stretch (WSOLA) that works on a stream.
+
+    Output frames of 40 ms are taken every 20 ms of output from input positions ``speed`` times as far apart, each
+    shifted by up to 10 ms to the offset that best continues the previous frame, and overlap-added under a Hann
+    window. Waveform-similarity overlap-add keeps the pitch and suits speech (no phase-vocoder phasiness), and needs
+    only a little look-ahead, so a stream can be stretched chunk by chunk. A frame is taken only once all the input it
+    may read has arrived, so the output does not depend on how the input was chunked: a stream's concatenated output
+    equals one ``push`` of the whole clip. The output is ``round(len(input) / speed)`` samples long.
+    """
+
+    def __init__(self, speed: float, sample_rate: int) -> None:
+        import numpy as np
+
+        self.speed = float(speed)
+        self._frame = max(4, 2 * (int(sample_rate * 0.02) // 2) * 2)  # 40 ms, even, so the hop is half of it
+        self._hop = self._frame // 2  # synthesis hop
+        self._tol = self._hop // 2  # search ±10 ms
+        n = np.arange(self._frame)
+        self._window = (0.5 - 0.5 * np.cos(2 * np.pi * n / self._frame)).astype(np.float64)  # periodic: sums to 1
+        self._in = np.zeros(0, dtype=np.float64)
+        self._in_base = 0  # absolute input index of self._in[0]
+        self._in_total = 0
+        self._out = np.zeros(0, dtype=np.float64)
+        self._wsum = np.zeros(0, dtype=np.float64)
+        self._out_base = 0  # absolute output index of self._out[0]
+        self._k = 0  # next frame
+        self._prev = None  # input position of the previous frame
+
+    def _available(self, end: int) -> bool:
+        return end <= self._in_base + self._in.size
+
+    def _take(self, start: int, length: int):
+        lo = start - self._in_base
+        return self._in[lo : lo + length]
+
+    def _next_frame(self) -> bool:
+        """Overlap-add frame ``self._k`` if its input has arrived. False when it has to wait."""
+        import numpy as np
+
+        nominal = int(round(self._k * self._hop * self.speed))
+        if self._prev is None:
+            pos = nominal
+            if not self._available(pos + self._frame):
+                return False
+        else:
+            ref_start = self._prev + self._hop
+            lo = max(0, nominal - self._tol)
+            hi = nominal + self._tol
+            if not self._available(max(ref_start, hi) + self._frame):
+                return False
+            ref = self._take(ref_start, self._frame)
+            seg = self._take(lo, hi - lo + self._frame)
+            score = np.correlate(seg, ref, mode="valid")
+            pos = lo + int(np.argmax(score))
+        self._prev = pos
+        start = self._k * self._hop - self._out_base
+        need = start + self._frame - self._out.size
+        if need > 0:
+            self._out = np.concatenate([self._out, np.zeros(need)])
+            self._wsum = np.concatenate([self._wsum, np.zeros(need)])
+        self._out[start : start + self._frame] += self._window * self._take(pos, self._frame)
+        self._wsum[start : start + self._frame] += self._window
+        self._k += 1
+        return True
+
+    def _emit(self, upto: int):
+        """Finished output up to absolute output index ``upto``, normalised by the window sum."""
+        import numpy as np
+
+        n = max(0, min(upto - self._out_base, self._out.size))
+        out, wsum = self._out[:n], self._wsum[:n]
+        done = np.divide(out, wsum, out=np.zeros_like(out), where=wsum > 1e-6).astype(np.float32)
+        self._out, self._wsum = self._out[n:], self._wsum[n:]
+        self._out_base += n
+        # Input before the next frame's earliest read is never needed again.
+        keep_from = min(int(round(self._k * self._hop * self.speed)) - self._tol, (self._prev or 0) + self._hop)
+        drop = max(0, min(keep_from - self._in_base, self._in.size))
+        self._in = self._in[drop:]
+        self._in_base += drop
+        return done
+
+    def push(self, chunk):
+        """Stretch the next chunk of input; returns the output now final (possibly empty)."""
+        import numpy as np
+
+        chunk = np.asarray(chunk, dtype=np.float64).reshape(-1)
+        self._in = np.concatenate([self._in, chunk])
+        self._in_total += chunk.size
+        while self._next_frame():
+            pass
+        # Samples before frame k's start have every contribution they will get.
+        return self._emit(self._k * self._hop)
+
+    def finish(self):
+        """The rest of the output, once the input has ended."""
+        import numpy as np
+
+        total = int(round(self._in_total / self.speed))
+        self._in = np.concatenate([self._in, np.zeros(2 * self._frame + int(self._hop * self.speed) + 2)])
+        while self._k * self._hop < total and self._next_frame():
+            pass
+        return self._emit(total)
+
+
+def _time_stretch(audio, speed: float, sample_rate: int):
+    """``audio`` played ``speed`` times as fast, pitch kept. Returns ``audio`` itself at 1.0."""
+    if speed == 1.0:
+        return audio
+    import numpy as np
+
+    stretcher = _TimeStretcher(speed, sample_rate)
+    return np.concatenate([stretcher.push(audio), stretcher.finish()])
+
+
+def _stretched(render, speed):
+    """``render(text)`` with its output time-stretched to ``speed`` (``_effective_speed``). ``render`` itself at
+    1.0. The stretch runs in the caller's thread, the generation thread."""
+    speed = _effective_speed(speed)
+    if speed == 1.0:
+        return render
+
+    def run(text: str):
+        audio_arrays, sample_rate = render(text)
+        if audio_arrays is None or len(audio_arrays) == 0:
+            return audio_arrays, sample_rate  # _to_pcm reports it
+        import numpy as np
+
+        audio = np.concatenate([np.asarray(a, dtype=np.float32).reshape(-1) for a in audio_arrays])
+        return [_time_stretch(audio, speed, int(sample_rate))], sample_rate
+
+    return run
+
+
 class TTSModelManager:
     """Three-state lifecycle: unloaded → gpu → cpu.
 
@@ -1121,7 +1269,8 @@ class SynthesiseRequest(BaseModel):
     instruction: Optional[str] = None
     emotion: str = "neutral"
     language: str = Field(default="en")
-    speed: Optional[float] = None  # accepted for the shared contract; Qwen ignores it (XTTS applies it)
+    # Speaking rate, time-stretched after synthesis: 0.7 to 1.5, clamped (see _effective_speed).
+    speed: Optional[float] = None
     device: Optional[str] = None  # XTTS-only ("cpu": no GPU promotion); Qwen ignores it
     # Seeds the sampler (python, numpy, torch CPU and CUDA). /synthesise seeds once; /synthesise/stream seeds
     # sentence i (from 0) with seed + i. See docs/api.md for what that does and doesn't make reproducible.
@@ -1165,7 +1314,7 @@ async def _generate_audio_leased(req: SynthesiseRequest, identity: Optional[dict
         return render
     if identity is not None:
         identity.update(_mgr.identity(render.slot))
-    return await _render(_seeded(render, req.seed), req.text, request_id)
+    return await _render(_seeded(_stretched(render, req.speed), req.seed), req.text, request_id)
 
 
 async def _render(render, text: str, request_id: str):
@@ -1583,7 +1732,7 @@ async def synthesise_stream(req: SynthesiseRequest):
             return render
         # The weights this lease holds, for the slot this path uses: /admin/load is 409 until the stream ends.
         identity = _mgr.identity(render.slot)
-        render = _seeded(render, req.seed)
+        render = _seeded(_stretched(render, req.speed), req.seed)
         sentences = _split_sentences(req.text)
         first = await _render(render, sentences[0], request_id)
         if isinstance(first, JSONResponse):

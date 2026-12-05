@@ -186,3 +186,23 @@ def test_the_suite_file_mount_is_opt_in() -> None:
     assert "target: /etc/argus/suite.env" in suite and "read_only: true" in suite
     for service in ENGINE_PEERS:
         assert re.search(rf"^  {service}:\n    volumes:\n      - \*suite-env$", suite, re.M), service
+
+
+TTS_ENGINE_SERVERS = {
+    "miso": "miso/miso_server.py",
+    "xtts": "xtts/xtts_server.py",
+    "qwen": "qwen/tts_server.py",
+    "grok": "grok/grok_server.py",
+}
+
+
+def test_every_tts_engine_uses_the_contracts_speed_range() -> None:
+    # A contract change changes every engine of the capability. Each engine states the range itself (none may import
+    # argus_echo), so this keeps the four copies equal to contract/tts.py's.
+    from argus_echo.contract import SPEED_MAX, SPEED_MIN
+
+    pattern = re.compile(r"^SPEED_MIN, SPEED_MAX = (?P<lo>[0-9.]+), (?P<hi>[0-9.]+)\b", re.MULTILINE)
+    for engine, path in TTS_ENGINE_SERVERS.items():
+        m = pattern.search((ENGINES / path).read_text())
+        assert m, f"{engine} states no SPEED_MIN, SPEED_MAX"
+        assert (float(m["lo"]), float(m["hi"])) == (SPEED_MIN, SPEED_MAX), engine

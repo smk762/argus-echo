@@ -28,7 +28,8 @@ Differences from the other engines:
   Only the 1.7B CustomVoice model applies instructions. On 0.6B, qwen-tts drops them: a `voice_description` is a
   `422` rather than a silently unchanged voice, while `instruction` and `emotion` are accepted and have no effect.
   True voice design needs qwen-tts's separate VoiceDesign model (1.7B only), which echo doesn't load (#31).
-- `speed` is accepted and ignored.
+- `speed` (`0.7` to `1.5`, clamped) time-stretches the rendered audio with the pitch kept: the whole clip on
+  `/synthesise`, each sentence on `/synthesise/stream`. Qwen has no speaking-rate control of its own.
 - `seed` seeds `/synthesise` once; `/synthesise/stream` seeds sentence *i* (from 0) with `seed + i`, so each
   sentence is reproducible on its own. See [api.md#reproducibility](api.md#reproducibility).
 

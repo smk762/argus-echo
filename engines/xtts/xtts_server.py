@@ -320,6 +320,16 @@ def _fingerprint(files: Optional[list[dict]]) -> Optional[str]:
 # ── Seeded generation ────────────────────────────────────────────────────────
 
 SEED_MAX = 2**32 - 1  # numpy's legacy seed range, and every engine's contract bound
+# The contract's speed range is xAI's (Grok's): unset, non-positive or non-finite means 1.0, and anything else
+# outside 0.7 to 1.5 is clamped to it. XTTS passes the result to inference as its speaking rate.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
+
+
+def _effective_speed(speed) -> float:
+    """The speaking-rate multiplier a request's ``speed`` asks for, within the contract's range."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
 
 
 class RngBusy(Exception):
@@ -1294,7 +1304,7 @@ async def synthesise(req: SynthesiseRequest):
             return JSONResponse(status_code=422, content={"error": str(exc)})
 
         job_id = str(uuid.uuid4())
-        speed = req.speed if req.speed and req.speed > 0 else 1.0
+        speed = _effective_speed(req.speed)
 
         t_gen0 = time.monotonic()
         try:
@@ -1364,7 +1374,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
-    speed = req.speed if req.speed and req.speed > 0 else 1.0
+    speed = _effective_speed(req.speed)
     loop = asyncio.get_running_loop()
 
     # One lease spans validation and the whole generation: the model can't be

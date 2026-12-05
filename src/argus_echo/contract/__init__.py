@@ -18,6 +18,8 @@ from argus_echo.contract.tts import (
     SAMPLE_RATE_HEADER,
     SAMPLE_WIDTH,
     SEED_MAX,
+    SPEED_MAX,
+    SPEED_MIN,
     WEIGHTS_HEADER,
     ImageIdentity,
     LoadCheckpointRequest,
@@ -27,6 +29,7 @@ from argus_echo.contract.tts import (
     SynthesiseResponse,
     WeightFile,
     Weights,
+    effective_speed,
     stream_identity,
     weights_fingerprint,
 )
@@ -48,6 +51,8 @@ __all__ = [
     "SAMPLE_RATE_HEADER",
     "SAMPLE_WIDTH",
     "SEED_MAX",
+    "SPEED_MAX",
+    "SPEED_MIN",
     "WEIGHTS_HEADER",
     "ImageIdentity",
     "LoadCheckpointRequest",
@@ -57,6 +62,7 @@ __all__ = [
     "SynthesiseResponse",
     "WeightFile",
     "Weights",
+    "effective_speed",
     "stream_identity",
     "weights_fingerprint",
 ]
