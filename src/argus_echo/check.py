@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from argus_echo.contract import (
     DEFAULT_CAPABILITIES,
+    EngineSupport,
     ImageIdentity,
     StreamFormat,
     SynthesiseRequest,
@@ -110,6 +111,7 @@ def check(
                     f"capabilities={','.join(capabilities)}",
                 )
                 _check_service(report, extra)
+                _check_support(report, extra)
                 _check_identity(report, extra)
 
         if "tts" in capabilities:
@@ -140,6 +142,31 @@ def _check_service(report: Report, health: dict) -> None:
     if failed:
         detail += f"; failed checks: {', '.join(failed)}"
     report.add("service", True, detail)
+
+
+def _check_support(report: Report, health: dict) -> None:
+    """Report the languages and honoured request fields ``/health`` lists (:class:`EngineSupport`). An engine from
+    before they were added sends neither and is not failed for that. A list that isn't strings, an empty string, or
+    no languages at all fails."""
+    if "languages" not in health and "honoured_fields" not in health:
+        return
+    try:
+        support = EngineSupport.model_validate(health)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        where = ".".join(str(part) for part in error["loc"]) or "body"
+        report.add("support", False, f"malformed {where}: {error['msg']}")
+        return
+    parts, ok = [], True
+    for name, values in (("languages", support.languages), ("honoured_fields", support.honoured_fields)):
+        if values is None:
+            continue
+        if (name == "languages" and not values) or not all(v.strip() for v in values):
+            ok = False
+            parts.append(f"{name} is empty or names an empty value")
+        else:
+            parts.append(f"{name}={','.join(values)}")
+    report.add("support", ok, "; ".join(parts))
 
 
 def _check_identity(report: Report, health: dict) -> None:

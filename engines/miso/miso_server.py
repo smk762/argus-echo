@@ -263,6 +263,9 @@ REF_PREPROCESS = os.getenv("MISO_PREPROCESS", "1") == "1"
 
 # Miso supports English only.
 SUPPORTED_LANGS = ["en"]
+# The optional /synthesise fields Miso applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (voice_description, instruction, emotion, speed, device).
+HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "seed", "temperature", "topk", "context"]
 
 
 def _primary_language(value: Optional[str]) -> str:
@@ -2814,6 +2817,8 @@ def _health_fields(busy: Optional[dict]) -> dict:
         "busy": busy is not None,
         "active": busy,
         "engine": "miso",
+        "languages": list(SUPPORTED_LANGS),
+        "honoured_fields": list(HONOURED_FIELDS),
         "model": MODEL_SOURCE,
         "device": DEVICE,
         "model_state": _mgr.state.value,

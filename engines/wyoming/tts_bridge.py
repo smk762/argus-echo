@@ -66,31 +66,51 @@ SAMPLE_RATE = 24000
 SAMPLE_WIDTH = 2
 CHANNELS = 1
 
-# Languages advertised per voice. Defaults to XTTS-v2's (ISO codes accepted by the
-# sidecar's normaliser); WYOMING_TTS_LANGUAGES (comma-separated) overrides it for an
-# engine with another list (compose sets Qwen's ten and Miso's English).
+# Languages advertised per voice: WYOMING_TTS_LANGUAGES (comma-separated) when set,
+# else the engine's own list from GET /health `languages`, else (an engine from before
+# /health listed them, or one that can't be reached yet) XTTS-v2's.
 _XTTS_LANGS = [
     "en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl",
     "cs", "ar", "zh-cn", "ja", "hu", "ko", "hi",
 ]
-SUPPORTED_LANGS = [
-    code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").split(",") if code.strip()
-] or _XTTS_LANGS
+_ENV_LANGS = [code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").split(",") if code.strip()]
+SUPPORTED_LANGS = _ENV_LANGS or _XTTS_LANGS
+# The last list the engine's /health gave; kept when a later read fails (a 503 while loading).
+_HEALTH_LANGS: list[str] = []
 
 
 def _attribution() -> Attribution:
     return Attribution(name=ATTRIBUTION_NAME, url=ATTRIBUTION_URL)
 
 
-def _voice(name: str, description: str) -> TtsVoice:
+def _voice(name: str, description: str, languages: Optional[list[str]] = None) -> TtsVoice:
     return TtsVoice(
         name=name,
         description=description,
         attribution=_attribution(),
         installed=True,
         version=None,
-        languages=list(SUPPORTED_LANGS),
+        languages=list(languages or SUPPORTED_LANGS),
     )
+
+
+async def _fetch_languages() -> list[str]:
+    """The languages to advertise (see SUPPORTED_LANGS). /health loads no model, so
+    reading it on every Describe is cheap."""
+    if _ENV_LANGS:
+        return list(_ENV_LANGS)
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{XTTS_URL}/health")
+            resp.raise_for_status()
+            body = resp.json()
+    except Exception as exc:  # noqa: BLE001 — loading (503) or down: keep what we had
+        _LOGGER.warning("could not read languages from %s/health: %s", XTTS_URL, exc)
+        body = None
+    languages = body.get("languages") if isinstance(body, dict) else None
+    if isinstance(languages, list) and languages and all(isinstance(c, str) and c.strip() for c in languages):
+        _HEALTH_LANGS[:] = [c.strip() for c in languages]
+    return list(_HEALTH_LANGS or SUPPORTED_LANGS)
 
 
 # companion_id → full S3 key (the value XTTS expects as `voice_clone_id`, e.g.
@@ -186,15 +206,16 @@ async def _build_info() -> Info:
     if DEFAULT_SPEAKER not in names:
         names = [DEFAULT_SPEAKER, *names]
 
+    languages = await _fetch_languages()
     voices: list[TtsVoice] = [
-        _voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})") for name in names
+        _voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})", languages) for name in names
     ]
     for clone in await _fetch_clones():
         cid = (clone.get("companion_id") or "").strip()
         if not cid:
             continue
         label = clone.get("name") or cid
-        voices.append(_voice(f"clone:{cid}", f"Cloned voice: {label}"))
+        voices.append(_voice(f"clone:{cid}", f"Cloned voice: {label}", languages))
 
     return Info(
         tts=[
