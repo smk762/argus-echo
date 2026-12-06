@@ -343,6 +343,42 @@ class LifecycleTest(EngineTest):
 
         asyncio.run(go())
 
+    def test_forced_unload_waits_for_leases_before_freeing(self):
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1  # no timers
+            backend = await m.acquire()
+            unload = asyncio.create_task(m.unload(force=True))
+            await asyncio.sleep(0.05)
+            # The lease still holds the backend: nothing is freed and no second backend can be built meanwhile.
+            self.assertEqual(backend.events, ["load"])
+            self.assertFalse(unload.done())
+            second = asyncio.create_task(m.acquire())
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(FakeBackend.instances), 1)
+            m.release()
+            self.assertTrue(await unload)
+            self.assertEqual(backend.events, ["load", "free"])
+            await second
+            self.assertEqual(len(FakeBackend.instances), 2)
+            m.release()
+
+        asyncio.run(go())
+
+    def test_forced_unload_frees_nothing_while_a_lease_outlives_the_wait(self):
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            backend = await m.acquire()
+            with mock.patch.object(stt_server, "FORCE_UNLOAD_WAIT_S", 0.05):
+                self.assertFalse(await m.unload(force=True))
+            self.assertEqual(backend.events, ["load"])
+            self.assertEqual(m.state, stt_server.ModelState.GPU)
+            self.assertEqual(m.active, 1)
+            m.release()
+
+        asyncio.run(go())
+
     def test_idle_gpu_moves_to_ram_then_frees(self):
         async def go():
             m = stt_server.mgr
