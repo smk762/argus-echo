@@ -33,7 +33,7 @@ jobs:
         if: matrix.engine == 'miso'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
         working-directory: .
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       # Engines are held to the root pyproject's full ruff rules; these four are linted for errors only (and excluded
       # in pyproject.toml) until each is cleaned up (#8). A new engine gets the full rules.
@@ -56,7 +56,7 @@ jobs:
       run:
         working-directory: engines/wyoming
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - name: ruff (full, root config)
         run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
@@ -68,7 +68,7 @@ jobs:
   compose:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Every profile resolves
         run: |
           for p in miso xtts qwen whisper grok wyoming-xtts wyoming-miso wyoming-qwen wyoming-grok wyoming-whisper; do
@@ -79,7 +79,7 @@ jobs:
     # gpu-tenant.yaml must validate as argus-cortex's TenantManifest (argus-iris refuses unknown fields).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - run: >-
           uv run --no-project --python 3.12 --with "argus-cortex[yaml]>=0.19,<0.20"
