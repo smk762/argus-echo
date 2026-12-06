@@ -33,12 +33,18 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # App code (generator.py carries the low-RAM meta-load + ungated-tokenizer patch).
 COPY generator.py models.py moshi_compat.py watermarking.py miso_server.py ./
 
+# Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
+RUN groupadd --gid 1000 echo \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/echo --shell /usr/sbin/nologin echo \
+    && mkdir -p /data /hf-cache && chown echo:echo /data /hf-cache
+
 # Ungated Llama-3.2 tokenizer mirror (meta-llama is gated); override if you have
 # Meta access. HF cache + model dir are mounted at runtime (see compose).
 ENV MISO_TTS_TOKENIZER=unsloth/Llama-3.2-1B \
     MISO_DEVICE=cuda \
     MISO_PORT=8031 \
     HF_HOME=/hf-cache \
+    MISO_DATA_DIR=/data \
     NO_TORCH_COMPILE=1 \
     PYTHONUNBUFFERED=1
 
@@ -50,6 +56,9 @@ ENV ECHO_VERSION=${ECHO_VERSION} \
     ECHO_REVISION=${ECHO_REVISION}
 
 EXPOSE 8031
+
+ENV HOME=/home/echo
+USER echo
 
 # Invoke the venv interpreter directly rather than `uv run` — the server deps
 # (fastapi/uvicorn/…) are added via `uv pip install` and are NOT in pyproject,

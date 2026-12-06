@@ -55,7 +55,13 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 ENV COQUI_TOS_AGREED=1
 ENV XTTS_MODEL=tts_models/multilingual/multi-dataset/xtts_v2
 
-# Bake the XTTS-v2 weights into the image so first-run is instant.
+# Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
+RUN groupadd --gid 1000 echo \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/echo --shell /usr/sbin/nologin echo
+ENV HOME=/home/echo
+USER echo
+
+# Bake the XTTS-v2 weights into the image so first-run is instant (as echo: under its home).
 RUN python -c "\
 from TTS.utils.manage import ModelManager; \
 ModelManager().download_model('${XTTS_MODEL}')"

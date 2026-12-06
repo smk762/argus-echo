@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Changed
+- **Every engine image runs as `echo` (uid/gid 1000), never root.** The XTTS and Qwen images bake their weights as
+  that user, and Miso's image sets `MISO_DATA_DIR=/data` (compose already did). **Migration:** host directories
+  compose bind-mounts writable must be writable by uid 1000: `sudo chown -R 1000:1000 data/miso data/grok` and
+  Miso's Hugging Face cache (`cache/huggingface`, or the directory `HF_HOME` points at). The suite file is still
+  read through `group_add: ["8120"]`.
 - **The suite settings directory is mounted in every engine** (#72). `compose.yaml` mounts the host's `/etc/argus`
   read-only and adds `group_add: ["8120"]`, so the engines read `/etc/argus/suite.env` (root-owned, group argus,
   mode 640; cortex ADR-0009) with no override file. A host without the directory still starts.

@@ -15,10 +15,17 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY tts_bridge.py asr_bridge.py ./
 
+# Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
+RUN groupadd --gid 1000 echo \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/echo --shell /usr/sbin/nologin echo
+
 ENV PYTHONUNBUFFERED=1
 # 10200: the TTS bridge (the default command). 10300: the ASR bridge, run with
 #   command: ["python", "asr_bridge.py"]
 # which forwards to a speech-to-text engine's POST /transcribe (STT_URL).
 EXPOSE 10200 10300
+
+ENV HOME=/home/echo
+USER echo
 
 CMD ["python", "tts_bridge.py"]

@@ -38,6 +38,10 @@ ENV CT2_CUDA_ALLOCATOR=cub_caching CT2_CUDA_CACHING_ALLOCATOR_CONFIG=4,3,12,2097
 
 COPY stt_server.py .
 
+# Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
+RUN groupadd --gid 1000 echo \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/echo --shell /usr/sbin/nologin echo
+
 # The release and git revision (release.yml passes both), reported in /health as `image`; empty for a local build.
 ARG ECHO_VERSION=
 ARG ECHO_REVISION=
@@ -46,5 +50,8 @@ ENV ECHO_VERSION=${ECHO_VERSION} \
 
 EXPOSE 8031
 ENV STT_DEVICE=cuda
+
+ENV HOME=/home/echo
+USER echo
 
 CMD ["uvicorn", "stt_server:app", "--host", "0.0.0.0", "--port", "8031"]
