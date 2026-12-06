@@ -1,11 +1,13 @@
 """/admin/* bearer auth (ARGUS_ADMIN_TOKEN) and the upload caps on /clone-voice,
 /analyze-clips and /clones/import. The model manager is mocked; no model loads."""
 
+import ast
 import importlib.util
 import io
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -39,7 +41,8 @@ class AdminAuthTest(unittest.TestCase):
             self.assertEqual(self.client.post("/admin/wake").status_code, 401)
 
     def test_token_required_when_set(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "s3cret"}):
+        # Isolate the insecure flag: an ambient ARGUS_ADMIN_INSECURE=1 must not select another dependency.
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "s3cret", "ARGUS_ADMIN_INSECURE": ""}):
             for route in ("/admin/evict", "/admin/unload", "/admin/wake"):
                 self.assertEqual(self.client.post(route).status_code, 401, route)
                 bad = {"Authorization": "Bearer wrong"}
@@ -49,6 +52,43 @@ class AdminAuthTest(unittest.TestCase):
         srv._mgr.unload.assert_awaited_once()
         srv._mgr.demote_to_cpu.assert_awaited_once()
         srv._mgr.ensure_ready.assert_awaited_once()
+
+
+def _module_level_fail_open(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` outside a function."""
+    hits: list[int] = []
+
+    def walk(node: ast.AST, depth: int) -> None:
+        named = isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_admin_open" for target in node.targets
+        )
+        annotated = (
+            isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_admin_open"
+        )
+        opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
+        if named or annotated or opened:
+            hits.append(node.lineno)
+        nested = depth + 1 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else depth
+        for child in ast.iter_child_nodes(node):
+            walk(child, nested)
+
+    walk(ast.parse(source), 0)
+    return hits
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name == "bearer" and any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
+def test_no_module_level_fail_open_admin_bearer() -> None:
+    # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
+    hits = _module_level_fail_open(Path(srv.__file__).read_text())
+    assert hits == [], hits
 
 
 class UploadCapTest(unittest.TestCase):
@@ -135,7 +175,7 @@ class UploadBodyCapTest(unittest.TestCase):
     def test_chunked_oversized_body_is_413(self):
         boundary = "b0undary"
         head = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"archive\"; filename=\"v.zip\"\r\n"
+            f'--{boundary}\r\nContent-Disposition: form-data; name="archive"; filename="v.zip"\r\n'
             "Content-Type: application/zip\r\n\r\n"
         ).encode()
 
@@ -155,8 +195,10 @@ class UploadBodyCapTest(unittest.TestCase):
             spooled += len(data)
             return await real_write(self, data)
 
-        with mock.patch.object(UploadFile, "write", counting_write), \
-             mock.patch.object(srv, "read_upload", side_effect=AssertionError("handler ran")) as handler:
+        with (
+            mock.patch.object(UploadFile, "write", counting_write),
+            mock.patch.object(srv, "read_upload", side_effect=AssertionError("handler ran")) as handler,
+        ):
             r = self.client.post(
                 "/clones/import",
                 content=body(),
