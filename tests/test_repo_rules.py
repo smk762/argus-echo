@@ -212,3 +212,56 @@ def test_every_tts_engine_uses_the_contracts_speed_range() -> None:
         m = pattern.search((ENGINES / path).read_text())
         assert m, f"{engine} states no SPEED_MIN, SPEED_MAX"
         assert (float(m["lo"]), float(m["hi"])) == (SPEED_MIN, SPEED_MAX), engine
+
+
+#: Every engine image, and the user its server runs as.
+ENGINE_IMAGES = ("miso", "xtts", "qwen", "whisper", "grok", "wyoming")
+IMAGE_USER = "echo"
+
+#: Engines that bake model weights into the image under the user's home (the HF cache, Coqui's data dir), and the text
+#: of that RUN: it must run as the image's user, or the server looks in its own empty home and downloads them again.
+HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "ModelManager().download_model"}
+
+#: Directories a server writes at runtime (compose mounts them; unmounted, the image's own copy is used).
+WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
+
+
+def _instructions(dockerfile: str) -> list[str]:
+    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
+    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
+    return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def _users(instructions: list[str]) -> list[str]:
+    return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
+
+
+def test_no_engine_image_runs_as_root() -> None:
+    # A process that escapes the server as root owns the container; every image ends on an unprivileged user.
+    for engine in ENGINE_IMAGES:
+        instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
+        users = _users(instructions)
+        assert users and users[-1] == IMAGE_USER, f"{engine}: last USER is {users[-1:] or 'unset (root)'}"
+        assert any(i.startswith("RUN") and "useradd --uid 1000" in i for i in instructions), f"{engine}: no useradd"
+        assert f"ENV HOME=/home/{IMAGE_USER}" in instructions, f"{engine}: HOME isn't the user's"
+
+
+def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
+    for engine, bake in HOME_BAKES.items():
+        instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
+        at = next(n for n, i in enumerate(instructions) if i.startswith("RUN") and bake in i)
+        assert _users(instructions[:at])[-1:] == [IMAGE_USER], f"{engine}: weights baked as root, served as echo"
+
+
+def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
+    for engine, dirs in WRITABLE_DIRS.items():
+        runs = [i for i in _instructions((ENGINES / engine / "Dockerfile").read_text()) if i.startswith("RUN")]
+        for d in dirs:
+            assert any("mkdir -p" in r and d in r and f"chown {IMAGE_USER}:{IMAGE_USER}" in r for r in runs), (
+                f"{engine}: {d} isn't created and chowned to {IMAGE_USER}"
+            )
+
+
+def test_the_user_scan_bites() -> None:
+    assert _users(_instructions("FROM x\nUSER echo\nRUN a\nUSER root\nCMD y\n")) == ["echo", "root"]
+    assert _users(_instructions("FROM x\n# USER echo\nCMD y\n")) == []
