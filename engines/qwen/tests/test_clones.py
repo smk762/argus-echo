@@ -271,6 +271,18 @@ class LoadPromptTests(_Base):
         with self.assertRaisesRegex(ValueError, "not a Qwen clone"):
             tts_server._load_prompt(b"garbage")
 
+    def test_prompt_is_not_unpickled_without_scoped_safe_globals(self):
+        """A torch without the safe_globals context manager would need add_safe_globals, which widens the
+        weights_only allowlist for the whole process: refuse rather than unpickle."""
+        torch = sys.modules["torch"]
+        added = []
+        serialization = types.SimpleNamespace(add_safe_globals=added.extend)
+        with mock.patch.object(torch, "serialization", serialization), \
+                mock.patch.object(torch, "load", side_effect=AssertionError("unpickled without safe_globals")):
+            with self.assertRaises(ValueError):
+                tts_server._load_prompt(saved([xvec_item()]))
+        self.assertEqual(added, [])
+
     def test_stored_clone_loads_for_synthesis_and_is_cached(self):
         self.store("alice", [icl_item()])
         key = "voice_clones/alice/prompt.pt"
