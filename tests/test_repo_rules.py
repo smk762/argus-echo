@@ -265,3 +265,133 @@ def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
 def test_the_user_scan_bites() -> None:
     assert _users(_instructions("FROM x\nUSER echo\nRUN a\nUSER root\nCMD y\n")) == ["echo", "root"]
     assert _users(_instructions("FROM x\n# USER echo\nCMD y\n")) == []
+
+
+#: GPU engines whose `/admin/*` routes use one fail-closed bearer. Grok has no admin routes.
+GPU_ADMIN_SERVERS = {
+    "miso": "miso/miso_server.py",
+    "xtts": "xtts/xtts_server.py",
+    "qwen": "qwen/tts_server.py",
+    "whisper": "whisper/stt_server.py",
+}
+
+
+def _fail_open_admin_lines(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or that call ``bearer(..., open_when_unset=True)`` at module level.
+
+    A call inside a function is not module level: nothing at import can hand that dependency to a route.
+    """
+    hits: list[int] = []
+
+    def walk(node: ast.AST, depth: int) -> None:
+        named = isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_admin_open" for target in node.targets
+        )
+        annotated = (
+            isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_admin_open"
+        )
+        opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
+        if named or annotated or opened:
+            hits.append(node.lineno)
+        nested = depth + 1 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else depth
+        for child in ast.iter_child_nodes(node):
+            walk(child, nested)
+
+    walk(ast.parse(source), 0)
+    return hits
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    if name != "bearer":
+        return False
+    return any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
+def test_no_gpu_engine_defines_a_module_level_fail_open_admin_bearer() -> None:
+    # dev assigns `_admin_open = bearer(..., open_when_unset=True)` next to the closed dependency.
+    assert _fail_open_admin_lines("_admin_open = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)\n")
+    assert _fail_open_admin_lines("x = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)\n")
+    assert _fail_open_admin_lines("def f():\n    _admin_open = None\n")
+    assert _fail_open_admin_lines("_admin_closed = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=False)\n") == []
+    assert (
+        _fail_open_admin_lines(
+            "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n"
+        )
+        == []
+    )
+    for engine, path in GPU_ADMIN_SERVERS.items():
+        hits = _fail_open_admin_lines((ENGINES / path).read_text())
+        assert hits == [], f"{engine} defines a module-level fail-open admin bearer on lines {hits}"
+
+
+def _unquoted(line: str) -> str:
+    """*line* without an unquoted trailing comment."""
+    out: list[str] = []
+    quote: str | None = None
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = None
+            out.append(char)
+            continue
+        if char in {"'", '"'}:
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1].isspace()):
+            break
+        out.append(char)
+    return "".join(out).rstrip()
+
+
+def _admin_value_blanks_when_unset(value: str) -> bool:
+    """True when *value* is a blank whenever the host variable is missing.
+
+    ``${VAR}``, ``${VAR:-}`` and ``${VAR-}`` (and a quoted blank) always set the container variable, to empty
+    when the host left it unset. A missing value (``VAR:`` or ``- VAR``) is Compose pass-through: a set host
+    value is copied and an unset one is left unset, so the suite file can still fill it.
+    """
+    value = value.strip()
+    if value == "":
+        return False
+    if value in {'""', "''"}:
+        return True
+    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}", value)
+    if match is None:
+        return False
+    default = match.group(2)
+    return default is None or not default.strip()
+
+
+def _blank_admin_env(text: str) -> list[str]:
+    """Compose lines that set ``ARGUS_ADMIN_TOKEN`` or ``ARGUS_ADMIN_INSECURE`` to a blank default."""
+    key = r"ARGUS_ADMIN_TOKEN|ARGUS_ADMIN_INSECURE"
+    mapped = re.compile(rf"^\s*(?:{key})\s*:\s*(?P<value>.*)$")
+    listed = re.compile(rf"^\s*-\s*(?:{key})(?:\s*=\s*(?P<value>.*))?$")
+    bad: list[str] = []
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = _unquoted(raw).strip()
+        match = mapped.match(line) or listed.match(line)
+        if match is None:
+            continue
+        value = match.groupdict().get("value")
+        if value is None or not _admin_value_blanks_when_unset(value):
+            continue
+        bad.append(f"line {number}: {raw.strip()}")
+    return bad
+
+
+def test_compose_does_not_blank_default_admin_env() -> None:
+    # dev sets both on every GPU service as ${VAR:-}, so the container always has them, empty.
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE-}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN}\n")
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: ""\n')
+    assert _blank_admin_env("      - ARGUS_ADMIN_INSECURE=${ARGUS_ADMIN_INSECURE:-}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN:\n      ARGUS_ADMIN_INSECURE:\n") == []
+    assert _blank_admin_env("      - ARGUS_ADMIN_TOKEN\n      - ARGUS_ADMIN_INSECURE\n") == []
+    assert _blank_admin_env("      ARGUS_PEER: miso\n") == []
+    assert _blank_admin_env((ROOT / "compose.yaml").read_text()) == []

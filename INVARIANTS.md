@@ -8,6 +8,8 @@ there. CLAUDE.md keeps what no check catches, including rules still waiting for 
 | A new suite-rule violation (argus-ci's lint catalogue) | CI `suite-rules` job; `.suite-rules-baseline.json` may only shrink |
 | A CLAUDE.md without the argus-suite block | CI `suite` job (argus-ci suite-check) |
 | An engine's `/admin/*` open while `ARGUS_ADMIN_TOKEN` is unset, unless `ARGUS_ADMIN_INSECURE=1` | `engines/miso/test_admin_uploads.py`; xtts/qwen admin tests (CI `engines`) |
+| A module-level fail-open admin bearer (`_admin_open`, or `bearer(..., open_when_unset=True)` outside a function) on a GPU engine | `tests/test_repo_rules.py::test_no_gpu_engine_defines_a_module_level_fail_open_admin_bearer`; each engine's admin auth tests |
+| `compose.yaml` setting `ARGUS_ADMIN_TOKEN` or `ARGUS_ADMIN_INSECURE` to a blank default (`${VAR:-}`, `${VAR}`, or `""`) | `tests/test_repo_rules.py::test_compose_does_not_blank_default_admin_env` |
 | A `/health` that isn't argus-cortex `ResidentHealth` and `ServiceHealth`, that doesn't name the engine's capabilities, that drops a field it had, or whose `503` bodies change (`loading`, Miso's `stuck`, XTTS's `gpu_error`, which argus-proof reads) | each engine's `test_health` (`engines/miso/test_health.py`, `engines/{xtts,qwen}/tests/test_health.py`, `engines/whisper/tests/test_stt_server.py`; CI `engines`); `argus-echo check` against a running engine |
 | Two engines sharing an S3 bucket (clone keys collide, formats differ) | `tests/test_repo_rules.py::test_no_two_engines_share_an_s3_bucket` (distinct `S3_BUCKET_NAME` defaults and variables in `compose.yaml`) |
 | An engine importing `argus_echo` (their environments conflict) | `tests/test_repo_rules.py::test_no_engine_imports_argus_echo` |

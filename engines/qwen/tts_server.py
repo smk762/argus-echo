@@ -2746,15 +2746,20 @@ install_health(
 # development. The same rule holds on every argus-echo engine. Read per request, so rotating
 # the token needs no restart.
 def _admin_insecure() -> bool:
+    # Value check, not presence: blank or anything but 1/true/yes stays closed.
     return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
 
 
 _admin_closed = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=False)
-_admin_open = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
 
 
 async def _require_admin(conn: HTTPConnection) -> None:
-    await (_admin_open if _admin_insecure() else _admin_closed)(conn)
+    # No module-level fail-open bearer. The opt-in allows this request only while no token
+    # is configured (environment or suite file). A token wins, and the closed bearer reads it
+    # on this call, so rotating the token needs no restart.
+    if _admin_insecure() and not suite_settings.get("ARGUS_ADMIN_TOKEN"):
+        return
+    await _admin_closed(conn)
 
 
 def _free_vram_mb() -> Optional[int]:

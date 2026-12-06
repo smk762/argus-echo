@@ -64,9 +64,10 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 ## Wiring
 
 - [ ] **`compose.yaml`**: a profile named after the engine, `ports: "${ECHO_BIND:-127.0.0.1}:${<ENGINE>_PORT:-81xx}:8031"`,
-      the env mapping, `ARGUS_ADMIN_TOKEN`/`ARGUS_ADMIN_INSECURE`, `ARGUS_GPU_BROKER_URL`/`ARGUS_GPU_BROKER_TOKEN`,
+      the env mapping, `ARGUS_GPU_BROKER_URL`/`ARGUS_GPU_BROKER_TOKEN`,
       the `gpu-tenant.yaml` mount at `/app/gpu-tenant.yaml`, the shared `*health` healthcheck and `*gpu` blocks.
-      Add it to `.env.example`.
+      Pass `ARGUS_ADMIN_TOKEN` and `ARGUS_ADMIN_INSECURE` through with no value (`VAR:`), never `${VAR:-}`:
+      an unset host variable must stay unset so the suite file can fill it. Add the engine to `.env.example`.
 - [ ] **Broker registration**: the lifespan wraps its body in
       `async with aregistered(coordinator_from_env()):` (`argus_cortex.gpu`, with cortex's `[remote,yaml]` extras),
       and a `test_broker_registration` like whisper's.
