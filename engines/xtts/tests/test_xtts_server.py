@@ -551,6 +551,22 @@ def test_clip_whose_snr_could_not_be_measured_ranks_last(monkeypatch):
     assert out["clips"][0]["score"] < out["clips"][1]["score"]
 
 
+def test_clip_with_no_speech_is_flagged_very_short_and_not_recommended(monkeypatch):
+    # speech_seconds 0.0 is a measurement (VAD found nothing), not a missing value.
+    def metrics(path):
+        return {**_GOOD, "flags": [], "speech_seconds": 0.0 if path == "silent" else 8.0}
+
+    monkeypatch.setattr(xs, "ANALYZE_SCORE_THRESHOLD", 0)
+    monkeypatch.setattr(xs, "_quick_clip_metrics", metrics)
+    monkeypatch.setattr(xs, "_mgr", type("M", (), {"model": _EmbedModel()})())
+    out = xs._analyze_clips(["good", "silent"], ["good", "silent"])
+    silent = out["clips"][1]
+    assert "very_short" in silent["flags"]
+    assert silent["recommended"] is False
+    assert out["clips"][0]["recommended"] is True
+    assert "very_short" not in out["clips"][0]["flags"]
+
+
 def test_clip_whose_embedding_failed_is_not_given_neutral_consistency(monkeypatch):
     out = _analyze(monkeypatch, ["good1", "noembed", "good2"], _EmbedModel(fail=["noembed"]))
     clip = out["clips"][1]
