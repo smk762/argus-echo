@@ -37,6 +37,7 @@
   for each request, so rotating `XAI_API_KEY` needs no restart.
 
 ### Fixed
+- **Admin auth no longer keeps a fail-open bearer, and Compose no longer invents a blank admin env.** The four GPU engines drop the module-level `bearer(..., open_when_unset=True)`. `/admin/*` stays closed (503) while the token is unset, unless `ARGUS_ADMIN_INSECURE` is `1`, `true`, or `yes`; a set token still wins and is read on each request. `compose.yaml` passes `ARGUS_ADMIN_TOKEN` and `ARGUS_ADMIN_INSECURE` through only when the host sets them, so an unset variable stays unset and the suite file can still fill it.
 - **XTTS speaks text longer than one sentence limit.** The engine synthesises with `enable_text_splitting=True`,
   and coqui-tts splits text over the language's character limit (250 for English) into sentences with spaCy, which
   it doesn't declare and the image didn't install: every such utterance failed with

@@ -1,5 +1,6 @@
 """The Whisper engine with a fake model and a fake VAD: no weights, no GPU, no faster-whisper."""
 
+import ast
 import asyncio
 import io
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -396,14 +398,58 @@ class AdminAuthTest(EngineTest):
 
     def test_token_required_when_set(self):
         # A fresh token each run: no credential-shaped literal in the repo for a scanner (or a person) to reuse.
+        # ARGUS_ADMIN_INSECURE is cleared too: an ambient "1" would take the open dependency instead of the
+        # fail-closed one this test is about.
         token = secrets.token_urlsafe(16)
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token}):
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token, "ARGUS_ADMIN_INSECURE": ""}):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 401, route)
                 wrong = {"Authorization": f"Bearer {token}x"}
                 self.assertEqual(self.client.post(route, headers=wrong).status_code, 401, route)
                 ok = {"Authorization": f"Bearer {token}"}
                 self.assertEqual(self.client.post(route, headers=ok).status_code, 200, route)
+
+    def test_token_wins_over_insecure(self):
+        token = secrets.token_urlsafe(16)
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token, "ARGUS_ADMIN_INSECURE": "1"}):
+            for route in self.ROUTES:
+                self.assertEqual(self.client.post(route).status_code, 401, route)
+
+    def test_no_module_level_fail_open_admin_bearer(self):
+        # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
+        hits = _module_level_fail_open(Path(stt_server.__file__).read_text())
+        self.assertEqual(hits, [])
+
+
+def _module_level_fail_open(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` outside a function."""
+    hits: list[int] = []
+
+    def walk(node: ast.AST, depth: int) -> None:
+        named = isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_admin_open" for target in node.targets
+        )
+        annotated = (
+            isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_admin_open"
+        )
+        opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
+        if named or annotated or opened:
+            hits.append(node.lineno)
+        nested = depth + 1 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else depth
+        for child in ast.iter_child_nodes(node):
+            walk(child, nested)
+
+    walk(ast.parse(source), 0)
+    return hits
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name == "bearer" and any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
 
 
 class LanguageTest(unittest.TestCase):

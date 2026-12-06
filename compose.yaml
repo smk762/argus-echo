@@ -83,8 +83,12 @@ services:
       MISO_STT_URL: ${MISO_STT_URL:-${ARGUS_WHISPER_URL:-}}
       MISO_STT_TIMEOUT_S: ${MISO_STT_TIMEOUT_S:-60}
       ARGUS_PEER: miso  # the argus.peer label above, which a process cannot read; /health repeats it
-      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}
-      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE:-}
+      # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
+      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
+      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
+      ARGUS_ADMIN_TOKEN:
+      ARGUS_ADMIN_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -133,8 +137,12 @@ services:
       # Fine-tuned checkpoints POST /admin/load reads (docs/xtts.md#fine-tuned-checkpoints), mounted read-only.
       XTTS_CHECKPOINT_ROOT: /checkpoints
       ARGUS_PEER: xtts  # the argus.peer label above, which a process cannot read; /health repeats it
-      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}
-      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE:-}
+      # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
+      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
+      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
+      ARGUS_ADMIN_TOKEN:
+      ARGUS_ADMIN_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -180,8 +188,12 @@ services:
       # from QWEN_CHECKPOINT_ROOT.
       TTS_CHECKPOINT_ROOT: /checkpoints
       ARGUS_PEER: tts  # the argus.peer label above, which a process cannot read; /health repeats it
-      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}
-      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE:-}
+      # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
+      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
+      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
+      ARGUS_ADMIN_TOKEN:
+      ARGUS_ADMIN_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -229,8 +241,12 @@ services:
       STT_INPUT_FORMATS: ${WHISPER_INPUT_FORMATS:-wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au}
       STT_DECODE_TIMEOUT: ${WHISPER_DECODE_TIMEOUT:-120}
       ARGUS_PEER: whisper  # the argus.peer label above, which a process cannot read; /health repeats it
-      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}
-      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE:-}
+      # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
+      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
+      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
+      ARGUS_ADMIN_TOKEN:
+      ARGUS_ADMIN_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
