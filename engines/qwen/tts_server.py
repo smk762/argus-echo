@@ -177,6 +177,13 @@ _LANGUAGE_TO_ISO: dict[str, str] = {
     "portuguese": "pt", "russian": "ru", "spanish": "es",
 }
 
+# Native language (ISO 639-1) of each Qwen3-TTS CustomVoice speaker, from the model card. The model doesn't
+# report it; GET /speakers says null for a speaker missing here rather than guess. Keys are lowercase.
+SPEAKER_NATIVE_LANGUAGE: dict[str, str] = {
+    "vivian": "zh", "serena": "zh", "uncle_fu": "zh", "dylan": "zh", "eric": "zh",
+    "ryan": "en", "aiden": "en", "ono_anna": "ja", "sohee": "ko",
+}
+
 # The optional /synthesise fields Qwen applies, listed in /health as `honoured_fields`; it accepts and ignores the
 # contract's others (speed, device). The instruction fields drop out on the 0.6B CustomVoice model, which ignores
 # instructions (see _honoured_fields).
@@ -2620,7 +2627,8 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
 async def list_speakers():
     """List available predefined CustomVoice speakers.
 
-    Returns structured objects per speaker with id, name, and language.
+    Returns structured objects per speaker with id, name, native language (null when unknown) and the
+    languages it can speak.
     Clients use it to validate a speaker name or to fill a voice picker.
     """
     if _mgr.state == ModelState.LOADING:
@@ -2637,7 +2645,7 @@ async def list_speakers():
         {
             "id": name,
             "name": name,
-            "language": "en",
+            "language": SPEAKER_NATIVE_LANGUAGE.get(name.lower()),
             "languages": supported_langs,
         }
         for name in sorted(raw_speakers)
