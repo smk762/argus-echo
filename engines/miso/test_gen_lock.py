@@ -110,7 +110,10 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
             srv, "GEN_TIMEOUT_FACTOR", 0.0
         ), mock.patch.object(srv, "logger") as log:
             resp = await srv.synthesise_stream(srv.SynthesiseRequest(text="hello"))
-            chunks = [c async for c in resp.body_iterator]
+            chunks = []
+            with self.assertRaises(srv.StreamAborted):  # truncated audio is not a clean end
+                async for c in resp.body_iterator:
+                    chunks.append(c)
             self.assertTrue(await self._until_released())
         self.assertGreater(len(chunks), 0)
         self.assertLess(len(chunks), 1000)
@@ -122,10 +125,45 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(srv, "STREAM_CHUNK_TIMEOUT_S", 0.3):
             resp = await srv.synthesise_stream(srv.SynthesiseRequest(text="hello"))
             t0 = time.monotonic()
-            chunks = [c async for c in resp.body_iterator]
+            chunks = []
+            with self.assertRaises(srv.StreamAborted):
+                async for c in resp.body_iterator:
+                    chunks.append(c)
         self.assertEqual(chunks, [])
         self.assertLess(time.monotonic() - t0, 3)
         release.set()  # the "stuck" model returns; the lock follows
+        self.assertTrue(await self._until_released())
+
+    async def test_failed_stream_aborts_instead_of_ending_cleanly(self):
+        """A generation error after the 200 headers must not look like complete audio:
+        the body never gets its final (more_body=False) message, so the server drops
+        the connection and the client sees an incomplete chunked body."""
+
+        class _FailingGen(_SlowGen):
+            def generate_stream(self, **kwargs):
+                yield torch.from_numpy(CHUNK)
+                raise RuntimeError("CUDA error: device-side assert")
+
+        self.mgr._generator = _FailingGen()
+        msgs = [{"type": "http.request", "body": b'{"text": "hello"}', "more_body": False}]
+        sent = []
+
+        async def receive():
+            if msgs:
+                return msgs.pop(0)
+            await asyncio.sleep(30)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        with mock.patch.object(srv, "logger"):
+            with self.assertRaises(Exception):
+                await asyncio.wait_for(srv.app(_scope("/synthesise/stream"), receive, send), 10)
+        self.assertEqual(sent[0]["status"], 200)
+        bodies = [m for m in sent if m["type"] == "http.response.body"]
+        self.assertTrue(any(m.get("body") for m in bodies))  # the audio before the failure went out
+        self.assertFalse([m for m in bodies if not m.get("more_body", False)], "stream ended as if complete")
         self.assertTrue(await self._until_released())
 
     async def test_busy_gpu_answers_503_and_health_reports_holder(self):
