@@ -29,6 +29,7 @@ Env vars:
   GROK_API_BASE           — default https://api.x.ai/v1
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
+  GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
   GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
@@ -114,6 +115,8 @@ ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 
 CAPABILITIES = ["tts"]
 SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing is resampled
+# /synthesise holds the whole reply in memory to write a WAV: bound it (int16 mono), as CONCURRENCY multiplies it.
+MAX_PCM_BYTES = int(_env_float("GROK_MAX_AUDIO_S", 1800) * SAMPLE_RATE * 2)
 SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range, and the tts contract's
 CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)
 
@@ -461,6 +464,8 @@ async def synthesise(req: SynthesiseRequest):
         try:
             async for chunk in upstream.aiter_bytes():
                 pcm += chunk
+                if len(pcm) > MAX_PCM_BYTES:
+                    raise ApiError(502, f"xAI returned more than {MAX_PCM_BYTES // (SAMPLE_RATE * 2)} s of audio")
         except httpx.HTTPError as exc:
             raise _transport_error(exc) from None
         finally:
