@@ -1,0 +1,51 @@
+rules:
+  - id: token-compare
+    languages: [python]
+    severity: WARNING
+    message: >-
+      A secret is compared with == or !=, which leaks it through timing. For an admin route use argus_cortex.auth.bearer(...); otherwise hmac.compare_digest on bytes.
+    metadata:
+      class: secret_exposure
+      catalogue: argus-ci/suite-rules
+    paths:
+      exclude:
+        - "tests/"
+        - "test_*.py"
+        - "*_test.py"
+        - "conftest.py"
+    patterns:
+      - pattern-either:
+          # An HMAC computed here and compared with ==
+          - pattern: $A == hmac.new(...).$D()
+          - pattern: hmac.new(...).$D() == $A
+          - pattern: $A != hmac.new(...).$D()
+          - pattern: hmac.new(...).$D() != $A
+          # A secret-named value. The words that mark a count, a limit, a hash or a name only count as a whole
+          # part of the identifier (split at `_`, `.` or a camelCase hump): `min` in `admin_token` and `sha` in
+          # `shared_secret` are not words of their own. Keep this regex the same as $B's below.
+          - patterns:
+              - pattern-either:
+                  - pattern: $A == $B
+                  - pattern: $A != $B
+              - metavariable-regex:
+                  metavariable: $A
+                  regex: '^(?!.*(?:(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:count|len|length|limit|budget|usage|total|type|kind|name|max|maximum|min|minimum|num|number|expir[a-z]*|ttl|scope|format|prefix|path|url|sha\d*|digest|hash|checksum|etag)(?i:s|es|er|ers|ed|ing)?(?:(?![A-Za-z])|(?<=[a-z])(?=[A-Z]))|(?i:_id\b|\.id\b|_at\b))).*(?i:token|secret|api_?key|password|passwd|authorization|bearer|credential)'
+          - patterns:
+              - pattern-either:
+                  - pattern: $A == $B
+                  - pattern: $A != $B
+              - metavariable-regex:
+                  metavariable: $B
+                  regex: '^(?!.*(?:(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:count|len|length|limit|budget|usage|total|type|kind|name|max|maximum|min|minimum|num|number|expir[a-z]*|ttl|scope|format|prefix|path|url|sha\d*|digest|hash|checksum|etag)(?i:s|es|er|ers|ed|ing)?(?:(?![A-Za-z])|(?<=[a-z])(?=[A-Z]))|(?i:_id\b|\.id\b|_at\b))).*(?i:token|secret|api_?key|password|passwd|authorization|bearer|credential)'
+      # Both sides must be values: comparing with a literal or None isn't checking a secret.
+      - pattern-not: $A == "..."
+      - pattern-not: $A != "..."
+      - pattern-not: '"..." == $B'
+      - pattern-not: '"..." != $B'
+      - pattern-not: $A == None
+      - pattern-not: $A != None
+      # SQL filters compare in the database, not in Python.
+      - pattern-not-inside: $Q.where(...)
+      - pattern-not-inside: $Q.filter(...)
+      - pattern-not-inside: $Q.filter_by(...)
+      - pattern-not-inside: select(...).where(...)

@@ -1,0 +1,38 @@
+rules:
+  - id: peer-url-fallback
+    languages: [python]
+    severity: WARNING
+    message: >-
+      This reads a peer's URL variable ($NAME) itself, so the peer has no suite-wide fallback. Resolve it with
+      argus_cortex.peers.peer_url("<peer>", "$NAME") (or resolve_peer, or apeer_url on an event loop): your
+      variable first, then ARGUS_<PEER>_URL, through the suite settings file, with `off` and a malformed URL
+      handled the suite's way.
+    metadata:
+      class: unhandled_error
+      catalogue: argus-ci/suite-rules
+    paths:
+      exclude:
+        - "argus_cortex/"
+        - "tests/"
+        - "test_*.py"
+        - "*_test.py"
+        - "conftest.py"
+    patterns:
+      - pattern-either:
+          # os.environ.get(...), settings.get(...) (argus_cortex.settings), env.get(...) on a passed-in mapping
+          - pattern: $MAP.get("$NAME", ...)
+          - pattern: $MAP["$NAME"]
+          - pattern: os.getenv("$NAME", ...)
+          # pydantic / pydantic-settings
+          - pattern: Field(..., alias="$NAME", ...)
+          - pattern: Field(..., validation_alias="$NAME", ...)
+          - pattern: AliasChoices(..., "$NAME", ...)
+      # Setting or removing the variable is not a read.
+      - pattern-not-inside: $MAP["$NAME"] = $V
+      - pattern-not-inside: del $MAP["$NAME"]
+      # A peer is a name argus-iris's directory lists (a compose `argus.peer` label) or one SUITE.md names
+      # (comfyui, ollama, echo). Keep this list in step with the labels across the suite. The suite-wide name,
+      # ARGUS_<PEER>_URL with a one-word peer, passes: a hyphenated peer name added here needs that lookahead widened.
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: ^(?!ARGUS_[A-Z0-9]+_URL$)([A-Z][A-Z0-9]*_)*(A2F|ATLAS|C2PA|COMFYUI|CURATOR|DARKROOM|ECHO|ERAX|FACES|FORGE|GROK|HERALD|LENS|MASK|MINT|MISO|NUDENET|OCR|OLLAMA|PROOF|PUPPET|QUARRY|SCOUT|SINGGUARD|SURVEY|SYNTHETIC|TTS|WATERMARK|WHISPER|XTTS)_URL$

@@ -1140,13 +1140,13 @@ def _load_prompt(data) -> list:
 
     cls = _prompt_item_cls()
     buf = data if hasattr(data, "read") else io.BytesIO(data)
+    # The allowance is scoped to this call (torch >= 2.5; the image pins 2.6.0). Older torch has only
+    # add_safe_globals, which widens the weights_only allowlist for the whole process: refuse instead.
+    safe_globals = getattr(torch.serialization, "safe_globals", None)
+    if safe_globals is None:
+        raise ValueError("prompt.pt can't be loaded safely: torch >= 2.5 is required (torch.serialization.safe_globals)")
     try:
-        safe_globals = getattr(torch.serialization, "safe_globals", None)
-        if safe_globals is not None:
-            with safe_globals([cls]):
-                loaded = torch.load(buf, map_location="cpu", weights_only=True)
-        else:  # torch < 2.5
-            torch.serialization.add_safe_globals([cls])
+        with safe_globals([cls]):
             loaded = torch.load(buf, map_location="cpu", weights_only=True)
     except Exception as exc:
         raise ValueError("prompt.pt is not a Qwen clone (it does not load as one)") from exc
