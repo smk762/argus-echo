@@ -2,8 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A pushed pre-release tag (`v0.2.0-rc1`, `v0.2.0rc1`, `v0.2.0b1`) no longer moves the images' `latest`: only a final
+  `vX.Y.Z` does, on a push as on a cortex dispatch.
+
 ### Security
 
+- Miso's image copies uv 0.11.9 from `ghcr.io/astral-sh/uv`, pinned by digest, instead of piping astral's live install
+  script into `sh` at build time.
+- ADR 0005 records the torch pins below 2.10 (GHSA-63cw-57p8-fm3p) as an accepted risk, with the surface left exposed
+  and when to revisit.
 - **`ECHO_CLONE_TOKEN` closes the clone routes.** Once it is set, `POST /clone-voice`, `POST /clones/import`,
   `GET /clones/{id}/download` and `DELETE /clones/{id}` on Miso, XTTS and Qwen (and `/clone-voice` and
   `DELETE /clones/{voice_id}` on Grok) need `Authorization: Bearer <ECHO_CLONE_TOKEN>`. Unset, they stay open as

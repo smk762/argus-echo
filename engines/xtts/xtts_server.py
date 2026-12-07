@@ -1380,11 +1380,36 @@ async def synthesise(req: SynthesiseRequest):
 # ── POST /synthesise/stream ───────────────────────────────────────────────────
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
+class _PCMStreamResponse(StreamingResponse):
+    """A stream that sets *stop* however the response ends: finished, failed, cancelled, or before its body was
+    iterated at all (the client gone while the headers went out). The body generator's own ``finally`` never runs
+    in that last case, and without *stop* the producer would hold the lease and the sampler for the stall timeout."""
+
+    def __init__(self, content, stop: threading.Event, **kwargs):
+        super().__init__(content, **kwargs)
+        self._stop = stop
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stop.set()
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM as it is generated (XTTS
-    inference_stream). The client concatenates chunks; the trailing
-    `X-Sample-Rate`/`X-Audio-Format` headers describe the byte layout."""
+    inference_stream). The client concatenates chunks; the
+    `X-Sample-Rate`/`X-Audio-Format` headers describe the byte layout.
+
+    A stream that fails after the 200 headers (a generation error, or a client
+    that took nothing for the stall timeout) is aborted, as Miso's is: the
+    connection closes without the chunked body's terminator, so a client sees an
+    incomplete response, never a clean end of truncated audio."""
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
@@ -1459,9 +1484,11 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             import torch
 
             stream = None
+            aborted = None  # why the stream ended early; None once every chunk was delivered
             try:
                 if stop.is_set():
-                    return  # the client left before generation started
+                    aborted = "client left before generation started"
+                    return
                 stream = _mgr.model.inference_stream(
                     req.text,
                     language,
@@ -1476,8 +1503,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                     if isinstance(chunk, torch.Tensor):
                         chunk = chunk.detach().cpu().to(torch.float32).numpy()
                     if not _put(chunk.tobytes()):
-                        break  # client went away: stop generating
+                        aborted = "client stopped taking chunks"  # gone or stalled: stop generating
+                        break
             except Exception as exc:  # surface as stream termination
+                aborted = f"generation failed: {exc}"
                 logger.error("xtts_stream_failed", error=str(exc), exc_info=True)
                 if isinstance(exc, RuntimeError) and not _is_oom(exc) and "cuda" in str(exc).lower():
                     global _gpu_fault
@@ -1488,9 +1517,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                     with contextlib.suppress(Exception):  # closing an abandoned stream generator is best-effort
                         close()
                 leave_gate()
-                # The end-of-stream sentinel bypasses ``slots``: it is always
-                # delivered, so a consumer can never wait forever.
-                _deliver(None)
+                # The end-of-stream item bypasses ``slots``: it is always
+                # delivered, so a consumer can never wait forever. None is a
+                # complete stream; a StreamAborted makes the consumer abort.
+                _deliver(None if aborted is None else StreamAborted(aborted))
                 try:
                     loop.call_soon_threadsafe(_mgr.release)
                 except RuntimeError:  # loop already closed (shutdown)
@@ -1510,13 +1540,18 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 item = await chunks.get()
                 if item is None:
                     break
+                if isinstance(item, StreamAborted):
+                    # Raising after the headers aborts the response: the client sees an
+                    # incomplete chunked body, not a clean end of truncated audio.
+                    raise item
                 slots.release()
                 yield item
         finally:
             stop.set()
 
-    return StreamingResponse(
+    return _PCMStreamResponse(
         event_stream(),
+        stop,
         media_type="application/octet-stream",
         headers={
             "X-Sample-Rate": str(SAMPLE_RATE),

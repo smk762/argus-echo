@@ -563,6 +563,46 @@ class CloneVoiceMetaTests(_Base):
         self.base.create_voice_clone_prompt.assert_not_called()
         self.assertEqual(self.s3.objects, {})
 
+    def test_undecodable_audio_is_400_before_the_model(self):
+        # A corrupt WAV (libsndfile raises a RuntimeError subclass on it) and something that isn't audio were a 500.
+        for name, data in (("corrupt.wav", b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 40), ("x.mp4", b"not audio")):
+            with self.subTest(name=name):
+                r = self.client.post("/clone-voice", files={"audio": (name, data, "audio/wav")},
+                                     data={"companion_id": "carol"})
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertIn("error", r.json())
+        self.base.create_voice_clone_prompt.assert_not_called()
+        self.assertEqual(tts_server._mgr._in_use, 0)
+        self.assertEqual(self.s3.objects, {})
+
+    def test_a_clip_over_the_duration_cap_is_413_and_never_decoded_whole(self):
+        # Ten minutes of silence is a small FLAC; decoded whole it was 58 MB of float32 per channel.
+        buf = io.BytesIO()
+        sf.write(buf, np.zeros(600 * 24000, dtype="float32"), 24000, format="FLAC")
+        self.assertLess(len(buf.getvalue()), tts_server.CLIP_MAX_BYTES)
+        reads = []
+        real_read = sf.SoundFile.read
+
+        def counting_read(f, frames=-1, *args, **kwargs):
+            reads.append(frames)
+            return real_read(f, frames, *args, **kwargs)
+
+        with mock.patch.object(sf.SoundFile, "read", counting_read):
+            r = self.client.post("/clone-voice", files={"audio": ("long.flac", buf.getvalue(), "audio/flac")},
+                                 data={"companion_id": "carol"})
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertNotIn(-1, reads)  # nothing read to the end of the stream
+        self.base.create_voice_clone_prompt.assert_not_called()
+
+    def test_the_model_gets_the_decoded_clip_not_a_file(self):
+        r = self.client.post("/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                             data={"companion_id": "carol", "reference_text": "the transcript"})
+        self.assertEqual(r.status_code, 200, r.text)
+        (audio,), kwargs = self.base.create_voice_clone_prompt.call_args
+        wav, sr = audio
+        self.assertEqual((wav.dtype, wav.ndim, len(wav), sr), (np.float32, 1, 4 * 24000, 24000))
+        self.assertEqual((kwargs["ref_text"], kwargs["x_vector_only_mode"]), ("the transcript", False))
+
 
 # ── /analyze-clips ────────────────────────────────────────────────────────────
 
@@ -643,11 +683,13 @@ class AnalyzeClipsTests(unittest.TestCase):
     def setUp(self):
         self.base = mock.Mock()
         self.embeddings = []
+        # (x_vector_only_mode, samples, sample rate) per call, checked in the test body: /analyze-clips turns an
+        # exception from the embedding into a clip's embed_failed flag, so an assertion in here would be swallowed.
+        self.embed_calls = []
 
         def prompt(audio, x_vector_only_mode):
-            self.assertTrue(x_vector_only_mode)
             wav, sr = audio
-            self.assertLessEqual(len(wav), tts_server._ANALYZE_EMBED_SECONDS * sr)
+            self.embed_calls.append((x_vector_only_mode, len(wav), sr))
             return [types.SimpleNamespace(ref_spk_embedding=np.asarray(self.embeddings.pop(0)))]
 
         self.base.create_voice_clone_prompt.side_effect = prompt
@@ -686,6 +728,24 @@ class AnalyzeClipsTests(unittest.TestCase):
         self.assertEqual([body["clips"][i]["rank"] for i in body["order"]], list(range(5)))
         self.assertEqual(self.base.create_voice_clone_prompt.call_count, 3)  # not for silence or junk
         self.assertEqual(self.mgr._in_use, 0)
+        self.assertEqual([c[0] for c in self.embed_calls], [True] * 3)
+        self.assertFalse([c for c in body["clips"] if any(f.startswith("embed_failed") for f in c["flags"])])
+
+    def test_only_the_first_seconds_of_a_clip_are_embedded(self):
+        self.embeddings = [[1, 0, 0]]
+        with mock.patch.object(tts_server, "_ANALYZE_EMBED_SECONDS", 2.0):
+            r = self._post([("long.wav", encode(speechy(bursts=8)))])  # 6.4 s
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn("embed_failed", " ".join(r.json()["clips"][0]["flags"]))
+        self.assertEqual(self.embed_calls, [(True, 2 * 24000, 24000)])
+
+    def test_a_clip_over_the_duration_cap_is_flagged_not_decoded(self):
+        with mock.patch.object(tts_server, "CLIP_MAX_SECONDS", 3.0):
+            r = self._post([("long.wav", encode(speechy(bursts=8)))])  # 6.4 s
+        self.assertEqual(r.status_code, 200, r.text)
+        clip = r.json()["clips"][0]
+        self.assertTrue(any(f.startswith("unreadable:") for f in clip["flags"]), clip["flags"])
+        self.base.create_voice_clone_prompt.assert_not_called()
 
     def test_limits(self):
         with mock.patch.object(tts_server, "MAX_CLIPS", 2):

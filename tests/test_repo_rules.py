@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -277,28 +279,15 @@ GPU_ADMIN_SERVERS = {
 
 
 def _fail_open_admin_lines(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or that call ``bearer(..., open_when_unset=True)`` at module level.
+    """Lines that assign `_admin_open`, or that call ``bearer(..., open_when_unset=True)`` anywhere.
 
-    A call inside a function is not module level: nothing at import can hand that dependency to a route.
+    A call inside a function body is no safer than one at import: made per request, it opens /admin just the same.
     """
-    hits: list[int] = []
-
-    def walk(node: ast.AST, depth: int) -> None:
-        opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
-        if _binds_admin_open(node) or opened:
-            hits.append(node.lineno)
-        for field, value in ast.iter_fields(node):
-            # Only a function's body runs later: its decorators, defaults and annotations run at import.
-            inner = depth + 1 if field == "body" and isinstance(node, _FUNCTIONS) else depth
-            for child in value if isinstance(value, list) else [value]:
-                if isinstance(child, ast.AST):
-                    walk(child, inner)
-
-    walk(ast.parse(source), 0)
-    return hits
-
-
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if _binds_admin_open(node) or (isinstance(node, ast.Call) and _is_fail_open_bearer(node))
+    )
 
 
 def _binds_admin_open(node: ast.AST) -> bool:
@@ -328,25 +317,25 @@ def _is_fail_open_bearer(node: ast.Call) -> bool:
     )
 
 
-def test_no_gpu_engine_defines_a_module_level_fail_open_admin_bearer() -> None:
+def test_no_gpu_engine_defines_a_fail_open_admin_bearer() -> None:
     # dev assigns `_admin_open = bearer(..., open_when_unset=True)` next to the closed dependency.
     assert _fail_open_admin_lines("_admin_open = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)\n")
     assert _fail_open_admin_lines("x = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)\n")
     assert _fail_open_admin_lines("def f():\n    _admin_open = None\n")
     assert _fail_open_admin_lines("_admin_closed = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=False)\n") == []
-    assert (
-        _fail_open_admin_lines(
-            "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n"
-        )
-        == []
+    assert _fail_open_admin_lines(
+        "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n"
     )
     for engine, path in GPU_ADMIN_SERVERS.items():
         hits = _fail_open_admin_lines((ENGINES / path).read_text())
         assert hits == [], f"{engine} defines a module-level fail-open admin bearer on lines {hits}"
 
 
-#: Sources the guard must flag: import-time code around a function, and every way to bind `_admin_open`.
+#: Sources the guard must flag: a fail-open bearer anywhere (a call made per request opens /admin just the same),
+#: and every way to bind `_admin_open`.
 _FAIL_OPEN = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
     "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
     "async def x():\n    pass\n",
     "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
@@ -360,15 +349,15 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
 }
 
-#: Sources it must pass: the call is made when a request arrives, not at import.
+#: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
 _CLOSED = {
-    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
-    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
     "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+    "default closed bearer": "_admin_closed = bearer('K')\n",
+    "closed call in a function body": "async def _require_admin(conn):\n    await bearer('K')(conn)\n",
 }
 
 
-def test_the_fail_open_guard_sees_import_time_code_and_every_binding() -> None:
+def test_the_fail_open_guard_sees_every_call_and_binding() -> None:
     for case, source in _FAIL_OPEN.items():
         assert _fail_open_admin_lines(source), case
     for case, source in _CLOSED.items():
@@ -506,3 +495,68 @@ def test_the_clone_route_scan_bites() -> None:
     admin = '@app.post("/clone-voice", dependencies=[Depends(_require_admin)])\nasync def c():\n    pass\n'
     assert _clone_routes(admin) == {"/clone-voice": False}
     assert _clone_routes('@app.get("/clones")\nasync def l():\n    pass\n') == {}
+
+
+# A shell installer fetched at build time, piped into a shell: whatever the URL serves that day runs in the build.
+_PIPED_INSTALLER = re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
+# An image a build copies from, pinned to an exact tag and digest.
+_PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
+
+
+def _piped_installers(dockerfile: str) -> list[str]:
+    return [i for i in _instructions(dockerfile) if i.startswith("RUN") and _PIPED_INSTALLER.search(i)]
+
+
+def test_no_engine_image_pipes_a_downloaded_installer_into_a_shell() -> None:
+    offenders = {
+        engine.name: found
+        for engine in sorted(ENGINES.iterdir())
+        if (engine / "Dockerfile").is_file() and (found := _piped_installers((engine / "Dockerfile").read_text()))
+    }
+    assert offenders == {}
+
+
+def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
+    # uv resolves and installs every package in the image, so the uv itself is fixed by version and digest.
+    copies = [i for i in _instructions((ENGINES / "miso" / "Dockerfile").read_text()) if "astral-sh/uv" in i]
+    assert copies and all(i.startswith("COPY") and _PINNED_FROM.search(i) for i in copies), copies
+
+
+def test_the_installer_scan_bites() -> None:
+    assert _piped_installers("RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n")
+    assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")
+    assert not _piped_installers("RUN curl -fsS http://localhost:8031/health | grep ok\n")
+
+
+RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _release_tag_script() -> str:
+    """The `run` script of release-tag's `tag` step, dedented."""
+    text = RELEASE.read_text()
+    match = re.search(
+        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", text, re.M
+    )
+    assert match, "release.yml has no release-tag `tag` step with a run script"
+    return "\n".join(line[10:] for line in match["body"].splitlines()) + "\n"
+
+
+def _release_tag_outputs(ref_name: str, tmp_path: Path) -> dict[str, str]:
+    out = tmp_path / f"out-{ref_name}"
+    env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_REF_NAME": ref_name, "GITHUB_SHA": "abc"}
+    env["GITHUB_OUTPUT"] = str(out)
+    subprocess.run(["bash", "-e", "-c", _release_tag_script()], env=env, check=True, cwd=tmp_path)
+    return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
+    # A pushed pre-release used to reach the unconditional `type=raw,value=latest`, so :latest pointed at it.
+    for tag in ("v0.2.0", "v10.11.12"):
+        assert _release_tag_outputs(tag, tmp_path)["final"] == "true", tag
+    for tag in ("v0.2.0-rc1", "v0.2.0rc1", "v0.2.0b1", "v0.2.0a1", "v0.2.0.dev1", "v0.2"):
+        assert _release_tag_outputs(tag, tmp_path)["final"] == "false", tag
+    text = RELEASE.read_text()
+    assert "final: ${{ steps.tag.outputs.final }}" in text
+    latest = [line.strip() for line in text.splitlines() if re.search(r"\blatest\b", line) and "value=" in line]
+    assert latest == ["type=raw,value=latest,enable=${{ needs.release-tag.outputs.final == 'true' }}"], latest
+    assert re.search(r"^\s*flavor: latest=false\s*$", text, re.M), "metadata-action must not add `latest` itself"
