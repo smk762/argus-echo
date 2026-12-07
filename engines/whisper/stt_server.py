@@ -126,6 +126,8 @@ KEEP_ALIVE_GPU = _env_float("STT_KEEP_ALIVE_GPU", 300)
 KEEP_ALIVE_CPU = _env_float("STT_KEEP_ALIVE_CPU", 600)
 CONCURRENCY = max(1, suite_settings.get_int("STT_CONCURRENCY", 1))
 QUEUE_TIMEOUT_S = _env_float("STT_QUEUE_TIMEOUT_S", 30)
+#: How long a forced unload (shutdown) waits for held leases to drop before giving up without freeing the model.
+FORCE_UNLOAD_WAIT_S = 30.0
 MAX_DECODES = max(1, suite_settings.get_int("STT_MAX_DECODES", 2))
 MAX_UPLOAD_BYTES = int(_env_float("STT_MAX_UPLOAD_MB", 50) * 1024 * 1024)
 MAX_SECONDS = _env_float("STT_MAX_SECONDS", 600)
@@ -397,8 +399,19 @@ class ModelManager:
         return True
 
     async def unload(self, force: bool = False) -> bool:
+        """Free the model. False while a lease is held; force waits (up to FORCE_UNLOAD_WAIT_S) for leases to drop.
+
+        A lease holder still runs on its backend, so even a forced unload never frees it under them. The lock stays
+        held while it waits, so no new lease or load starts in the meantime.
+        """
         async with self._lock:
             if self.active > 0 and not force:
+                return False
+            deadline = time.monotonic() + FORCE_UNLOAD_WAIT_S
+            while self.active > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            if self.active > 0:
+                logger.warning("stt_unload_leased", active=self.active)
                 return False
             await self._await_transition()
             self._cancel_evict()
