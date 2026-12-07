@@ -331,3 +331,22 @@ def test_listing_skips_malformed_sidecars(client, monkeypatch):
     assert [c["companion_id"] for c in xs._list_clones()] == ["f", "a", "d", "e"]
     r = client.get("/clones")
     assert r.status_code == 200
+
+
+def test_a_seeded_streams_stall_timeout_is_capped_by_the_sampler_wait_it_checked(monkeypatch):
+    # The cap must use _rng_timeout()'s value, not RNG_WAIT_S read again: if they ever disagree (a disabled wait, a
+    # runtime override), the stall timeout follows the effective sampler wait.
+    monkeypatch.setattr(xs, "RNG_WAIT_S", 3600.0)
+    monkeypatch.setattr(xs, "_rng_timeout", lambda: 5.0)
+    assert xs._stream_stall_timeout(seed=7) == 5.0
+    assert xs._stream_stall_timeout(seed=None) == xs._STREAM_STALL_TIMEOUT_S
+    monkeypatch.setattr(xs, "_rng_timeout", lambda: None)  # the wait is off: no cap, whatever RNG_WAIT_S says
+    monkeypatch.setattr(xs, "RNG_WAIT_S", 1.0)
+    assert xs._stream_stall_timeout(seed=7) == xs._STREAM_STALL_TIMEOUT_S
+
+
+def test_a_seeded_streams_stall_timeout_with_the_real_sampler_wait(monkeypatch):
+    monkeypatch.setattr(xs, "RNG_WAIT_S", 60.0)
+    assert xs._stream_stall_timeout(seed=1) == 60.0
+    monkeypatch.setattr(xs, "RNG_WAIT_S", 0.0)  # XTTS_RNG_WAIT_S=0 turns the wait off
+    assert xs._stream_stall_timeout(seed=1) == xs._STREAM_STALL_TIMEOUT_S

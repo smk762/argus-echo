@@ -9,6 +9,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -418,6 +419,85 @@ class LifecycleTest(EngineTest):
 
         asyncio.run(go())
 
+    def test_a_cancelled_request_keeps_its_slot_and_lease_until_the_thread_ends(self):
+        started, finish = threading.Event(), threading.Event()
+
+        class Slow(FakeBackend):
+            def transcribe(self, *args, **kwargs):
+                started.set()
+                finish.wait(5)
+                return super().transcribe(*args, **kwargs)
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            request = asyncio.create_task(stt_server.run_transcription(np.zeros(1600, np.float32), 16000, None, False))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                await asyncio.sleep(0.05)
+                # The thread still runs on the backend: its slot and lease are still held, so nothing can unload it.
+                self.assertEqual(m.active, 1)
+                self.assertTrue(stt_server._slots.locked())
+                self.assertFalse(await m.unload())
+                self.assertFalse(request.done())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertEqual(m.active, 0)
+            self.assertFalse(stt_server._slots.locked())
+            self.assertEqual(len(self.backend.calls), 1)
+
+        with mock.patch.object(stt_server, "backend_factory", Slow):
+            asyncio.run(go())
+
+    def test_a_failing_free_still_detaches_the_backend_and_the_next_lease_builds_a_fresh_one(self):
+        class BadFree(FakeBackend):
+            def free(self):
+                super().free()
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            await m.ensure_loaded()
+            broken = self.backend
+            await m.unload()
+            self.assertIsNone(m.backend)
+            self.assertNotIn(m.state, (stt_server.ModelState.GPU, stt_server.ModelState.CPU))
+            async with m.lease() as backend:
+                self.assertIsNot(backend, broken)
+            self.assertEqual(len(FakeBackend.instances), 2)
+
+        with mock.patch.object(stt_server, "backend_factory", BadFree):
+            asyncio.run(go())
+
+    def test_a_failed_move_to_ram_frees_the_backend_and_the_eviction_loop_ends_cleanly(self):
+        class BadMove(FakeBackend):
+            def to_cpu(self):
+                raise RuntimeError("CUDA error: out of memory")
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu, m.keep_alive_cpu = 0.01, 60
+            with mock.patch.object(stt_server, "DEVICE", "cuda"):
+                async with m.lease():
+                    pass
+                for _ in range(100):
+                    if "free" in self.backend.events:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.backend.events, ["load", "free"])
+            self.assertIsNone(m.backend)
+            self.assertTrue(m._evict_task.done())
+            self.assertIsNone(m._evict_task.exception())
+
+        with mock.patch.object(stt_server, "backend_factory", BadMove):
+            asyncio.run(go())
+
 
 class AdminAuthTest(EngineTest):
     ROUTES = ("/admin/evict", "/admin/unload", "/admin/wake")
@@ -462,21 +542,37 @@ def _module_level_fail_open(source: str) -> list[int]:
     hits: list[int] = []
 
     def walk(node: ast.AST, depth: int) -> None:
-        named = isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "_admin_open" for target in node.targets
-        )
-        annotated = (
-            isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_admin_open"
-        )
         opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
-        if named or annotated or opened:
+        if _binds_admin_open(node) or opened:
             hits.append(node.lineno)
-        nested = depth + 1 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else depth
-        for child in ast.iter_child_nodes(node):
-            walk(child, nested)
+        for field, value in ast.iter_fields(node):
+            # Only a function's body runs later: its decorators, defaults and annotations run at import.
+            inner = depth + 1 if field == "body" and isinstance(node, _FUNCTIONS) else depth
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    walk(child, inner)
 
     walk(ast.parse(source), 0)
     return hits
+
+
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _binds_admin_open(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(_names_admin_open(target) for target in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return _names_admin_open(node.target)
+    return False
+
+
+def _names_admin_open(target: ast.AST) -> bool:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_names_admin_open(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _names_admin_open(target.value)
+    return isinstance(target, ast.Name) and target.id == "_admin_open"
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
@@ -486,6 +582,36 @@ def _is_fail_open_bearer(node: ast.Call) -> bool:
         kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
         for kw in node.keywords
     )
+
+
+#: Sources the guard must flag: import-time code around a function, and every way to bind `_admin_open`.
+_FAIL_OPEN = {
+    "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
+    "async def x():\n    pass\n",
+    "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "kw-only default": "async def x(*, _=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "return annotation": "def x() -> bearer('K', open_when_unset=True):\n    pass\n",
+    "lambda default": "f = lambda _=bearer('K', open_when_unset=True): None\n",
+    "tuple": "_admin_open, other = bearer('K'), None\n",
+    "list": "[other, _admin_open] = None, bearer('K')\n",
+    "starred": "*_admin_open, other = bearer('K'), None\n",
+    "augmented": "_admin_open |= True\n",
+    "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+}
+
+#: Sources it must pass: the call is made when a request arrives, not at import.
+_CLOSED = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
+    "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+}
+
+
+def test_the_fail_open_guard_sees_import_time_code_and_every_binding() -> None:
+    for case, source in _FAIL_OPEN.items():
+        assert _module_level_fail_open(source), case
+    for case, source in _CLOSED.items():
+        assert _module_level_fail_open(source) == [], case
 
 
 class LanguageTest(unittest.TestCase):
