@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -441,3 +443,68 @@ def test_compose_does_not_blank_default_admin_env() -> None:
     assert _blank_admin_env("      - ARGUS_ADMIN_TOKEN\n      - ARGUS_ADMIN_INSECURE\n") == []
     assert _blank_admin_env("      ARGUS_PEER: miso\n") == []
     assert _blank_admin_env((ROOT / "compose.yaml").read_text()) == []
+
+
+# A shell installer fetched at build time, piped into a shell: whatever the URL serves that day runs in the build.
+_PIPED_INSTALLER = re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
+# An image a build copies from, pinned to an exact tag and digest.
+_PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
+
+
+def _piped_installers(dockerfile: str) -> list[str]:
+    return [i for i in _instructions(dockerfile) if i.startswith("RUN") and _PIPED_INSTALLER.search(i)]
+
+
+def test_no_engine_image_pipes_a_downloaded_installer_into_a_shell() -> None:
+    offenders = {
+        engine.name: found
+        for engine in sorted(ENGINES.iterdir())
+        if (engine / "Dockerfile").is_file() and (found := _piped_installers((engine / "Dockerfile").read_text()))
+    }
+    assert offenders == {}
+
+
+def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
+    # uv resolves and installs every package in the image, so the uv itself is fixed by version and digest.
+    copies = [i for i in _instructions((ENGINES / "miso" / "Dockerfile").read_text()) if "astral-sh/uv" in i]
+    assert copies and all(i.startswith("COPY") and _PINNED_FROM.search(i) for i in copies), copies
+
+
+def test_the_installer_scan_bites() -> None:
+    assert _piped_installers("RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n")
+    assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")
+    assert not _piped_installers("RUN curl -fsS http://localhost:8031/health | grep ok\n")
+
+
+RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _release_tag_script() -> str:
+    """The `run` script of release-tag's `tag` step, dedented."""
+    text = RELEASE.read_text()
+    match = re.search(
+        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", text, re.M
+    )
+    assert match, "release.yml has no release-tag `tag` step with a run script"
+    return "\n".join(line[10:] for line in match["body"].splitlines()) + "\n"
+
+
+def _release_tag_outputs(ref_name: str, tmp_path: Path) -> dict[str, str]:
+    out = tmp_path / f"out-{ref_name}"
+    env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_REF_NAME": ref_name, "GITHUB_SHA": "abc"}
+    env["GITHUB_OUTPUT"] = str(out)
+    subprocess.run(["bash", "-e", "-c", _release_tag_script()], env=env, check=True, cwd=tmp_path)
+    return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
+    # A pushed pre-release used to reach the unconditional `type=raw,value=latest`, so :latest pointed at it.
+    for tag in ("v0.2.0", "v10.11.12"):
+        assert _release_tag_outputs(tag, tmp_path)["final"] == "true", tag
+    for tag in ("v0.2.0-rc1", "v0.2.0rc1", "v0.2.0b1", "v0.2.0a1", "v0.2.0.dev1", "v0.2"):
+        assert _release_tag_outputs(tag, tmp_path)["final"] == "false", tag
+    text = RELEASE.read_text()
+    assert "final: ${{ steps.tag.outputs.final }}" in text
+    latest = [line.strip() for line in text.splitlines() if re.search(r"\blatest\b", line) and "value=" in line]
+    assert latest == ["type=raw,value=latest,enable=${{ needs.release-tag.outputs.final == 'true' }}"], latest
+    assert re.search(r"^\s*flavor: latest=false\s*$", text, re.M), "metadata-action must not add `latest` itself"

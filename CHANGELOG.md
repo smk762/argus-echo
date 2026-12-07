@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A pushed pre-release tag (`v0.2.0-rc1`, `v0.2.0rc1`, `v0.2.0b1`) no longer moves the images' `latest`: only a final
+  `vX.Y.Z` does, on a push as on a cortex dispatch.
+
+### Security
+
+- Miso's image copies uv 0.11.9 from `ghcr.io/astral-sh/uv`, pinned by digest, instead of piping astral's live install
+  script into `sh` at build time.
+- ADR 0005 records the torch pins below 2.10 (GHSA-63cw-57p8-fm3p) as an accepted risk, with the surface left exposed
+  and when to revisit.
+
 ### Changed
 
 - CI calls argus-ci at its `v1.0.0` release, pinned by commit SHA, instead of the moving `@v1` tag; Dependabot proposes each later argus-ci release as a PR.
