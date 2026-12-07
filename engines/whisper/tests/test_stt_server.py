@@ -453,6 +453,40 @@ class LifecycleTest(EngineTest):
         with mock.patch.object(stt_server, "backend_factory", Slow):
             asyncio.run(go())
 
+    def test_a_cancelled_upload_keeps_its_decode_slot_until_the_decode_thread_ends(self):
+        # Otherwise clients that hang up mid-decode run more than STT_MAX_DECODES decodes (and ffmpegs) at once.
+        from starlette.datastructures import UploadFile
+
+        started, finish = threading.Event(), threading.Event()
+        real_decode = stt_server.decode_audio_bytes
+
+        def slow_decode(data):
+            started.set()
+            finish.wait(5)
+            return real_decode(data)
+
+        async def go():
+            upload = UploadFile(io.BytesIO(wav()), filename="clip.wav")
+            request = asyncio.create_task(stt_server.transcribe(upload, None, False, None))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                await asyncio.sleep(0.05)
+                self.assertTrue(stt_server._intake.locked())  # the decode still runs: its slot is still taken
+                self.assertFalse(request.done())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertFalse(stt_server._intake.locked())
+
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)),
+            mock.patch.object(stt_server, "decode_audio_bytes", slow_decode),
+        ):
+            asyncio.run(go())
+
     def test_a_failing_free_still_detaches_the_backend_and_the_next_lease_builds_a_fresh_one(self):
         class BadFree(FakeBackend):
             def free(self):
@@ -559,6 +593,10 @@ def _names_admin_open(target: ast.AST) -> bool:
         return any(_names_admin_open(element) for element in target.elts)
     if isinstance(target, ast.Starred):
         return _names_admin_open(target.value)
+    if isinstance(target, ast.Attribute):  # app.state._admin_open = ...
+        return target.attr == "_admin_open"
+    if isinstance(target, ast.Subscript):  # globals()["_admin_open"] = ...
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "_admin_open"
     return isinstance(target, ast.Name) and target.id == "_admin_open"
 
 
@@ -587,6 +625,8 @@ _FAIL_OPEN = {
     "starred": "*_admin_open, other = bearer('K'), None\n",
     "augmented": "_admin_open |= True\n",
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+    "attribute": "app.state._admin_open = bearer('K')\n",
+    "subscript": "globals()['_admin_open'] = bearer('K')\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.

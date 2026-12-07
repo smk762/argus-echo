@@ -261,6 +261,14 @@ def test_a_clip_with_no_speech_is_left_out_of_the_clone(client, monkeypatch, tmp
     assert json.loads(stored["voice_clones/abc/meta.json"])["num_clips"] == 1
 
 
+def test_a_clip_that_fails_preprocessing_is_used_raw_and_reported_so(client, monkeypatch, tmp_path):
+    r, reached, stored = _clone_reports(client, monkeypatch, tmp_path, [{}, None])
+    assert r.status_code == 200, r.text
+    assert len(reached) == 2
+    warnings = r.json()["clips"][1]["warnings"]
+    assert "preprocess_failed:cannot decode" in warnings and "used_unprocessed" in warnings
+
+
 def test_only_silent_clips_is_422_however_long(client, monkeypatch, tmp_path):
     r, reached, stored = _clone_reports(client, monkeypatch, tmp_path, [dict(SILENT, warnings=["vad_no_speech"])])
     assert r.status_code == 422
@@ -350,6 +358,24 @@ def test_a_seeded_streams_stall_timeout_with_the_real_sampler_wait(monkeypatch):
     assert xs._stream_stall_timeout(seed=1) == 60.0
     monkeypatch.setattr(xs, "RNG_WAIT_S", 0.0)  # XTTS_RNG_WAIT_S=0 turns the wait off
     assert xs._stream_stall_timeout(seed=1) == xs._STREAM_STALL_TIMEOUT_S
+
+
+def _scored(speech_seconds):
+    item = {"flags": [], "snr_db": 40.0, "clip_ratio": 0.0, "consistency": 0.95, "speech_seconds": speech_seconds}
+    xs._score_clips([item])
+    return item
+
+
+def test_clip_with_no_speech_is_very_short_and_never_recommended(monkeypatch):
+    # speech_seconds 0.0 is a measurement (VAD found no speech), not a missing value (None).
+    monkeypatch.setattr(xs, "ANALYZE_SCORE_THRESHOLD", 0)
+    silent = _scored(0.0)
+    assert "very_short" in silent["flags"]
+    assert silent["recommended"] is False
+    unmeasured = _scored(None)
+    assert "very_short" not in unmeasured["flags"]
+    assert unmeasured["recommended"] is True
+    assert "very_short" not in _scored(8.0)["flags"]
 
 
 # ── The calling consumer (ECHO_CLONE_TOKENS) is the clone's owner ─────────────

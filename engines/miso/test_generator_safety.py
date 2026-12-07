@@ -67,7 +67,8 @@ class CheckpointLoadTest(unittest.TestCase):
         with open(path, "wb") as f:
             pickle.dump({"w": _Boom()}, f)  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         _ran.clear()
-        with self.assertRaises(Exception):
+        # torch.load(weights_only=True) refuses the unknown global: that refusal, not some other failure, is the guard.
+        with self.assertRaisesRegex(pickle.UnpicklingError, "Weights only load failed"):
             gen_mod._load_model(path, None, device="cpu", dtype=torch.float32)
         self.assertEqual(_ran, [])
 

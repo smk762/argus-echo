@@ -92,11 +92,11 @@ def _fake_load(buf, map_location=None, weights_only=False):
     data = buf.read()
     if not data.startswith(b"PT"):
         raise RuntimeError("not a torch archive")
-    return pickle.loads(data[2:])
+    return pickle.loads(data[2:])  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
 
 
 def _fake_save(obj, buf):
-    buf.write(b"PT" + pickle.dumps(obj))
+    buf.write(b"PT" + pickle.dumps(obj))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
 
 
 def saved(obj) -> bytes:
