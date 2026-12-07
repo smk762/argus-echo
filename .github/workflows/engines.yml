@@ -34,7 +34,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
         working-directory: .
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       # Engines are held to the root pyproject's full ruff rules; these four are linted for errors only (and excluded
       # in pyproject.toml) until each is cleaned up (#8). A new engine gets the full rules.
       - name: ruff (errors only)
@@ -57,7 +57,7 @@ jobs:
         working-directory: engines/wyoming
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: ruff (full, root config)
         run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: imports
@@ -80,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: >-
           uv run --no-project --python 3.12 --with "argus-cortex[yaml]>=0.19,<0.20"
           python -c "from argus_cortex.gpu_wire import load_tenant_manifest as load;
