@@ -75,7 +75,7 @@ import structlog
 from argus_cortex.auth import bearer
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
-from argus_cortex.limits import BadInput, TooLarge, read_upload
+from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
@@ -136,6 +136,11 @@ TTS_MAX_NEW_TOKENS_CEILING = int(os.getenv("TTS_MAX_NEW_TOKENS_CEILING", "1024")
 # through argus-cortex's read_upload so an oversized clip costs no more than the cap.
 MAX_CLIPS: int = int(os.getenv("TTS_MAX_CLIPS", "16"))
 CLIP_MAX_BYTES: int = int(os.getenv("TTS_CLIP_MAX_BYTES", str(16 * 1024 * 1024)))
+# Each clip is decoded through argus-cortex's open_audio: WAV or FLAC (sniffed from the magic bytes), 1 or 2
+# channels, 8 to 96 kHz and at most this long (400 or 413 otherwise), checked from the header before any sample is
+# decoded and with decoding stopped at the cap, so a small FLAC of hours of silence costs no more than the cap.
+CLIP_MAX_SECONDS: float = float(os.getenv("TTS_CLIP_MAX_SECONDS", "60"))
+CLIP_RATES = tuple(sorted({*DEFAULT_SAMPLE_RATES, 88200, 96000}))
 # /analyze-clips score (0-100) below which a clip is not recommended.
 ANALYZE_SCORE_THRESHOLD: float = float(os.getenv("TTS_ANALYZE_THRESHOLD", "60"))
 
@@ -448,11 +453,39 @@ def _rng_timeout() -> Optional[float]:
     return RNG_WAIT_S if RNG_WAIT_S > 0 else None
 
 
+async def _to_the_end(fut):
+    """Await a thread's future; a caller cancelled meanwhile still waits for the thread before the cancellation goes on.
+
+    Cancelling an await on a thread doesn't stop the thread. Under a model lease that would release the lease while
+    the thread still runs on the GPU: the idle timer or /admin/evict, /admin/unload or /admin/load could then move or
+    free the models under it. So the lease outlives the work, and a failure of work nobody waits for any more is
+    logged rather than lost. (XTTS does the same.)"""
+    fut = asyncio.ensure_future(fut)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        while not fut.done():
+            try:
+                await asyncio.wait({fut})
+            except asyncio.CancelledError:
+                pass  # cancelled again: the thread still holds the models
+        if not fut.cancelled() and fut.exception() is not None:
+            exc = fut.exception()
+            logger.warning("tts_cancelled_work_failed", error=str(exc), exc_info=exc)
+        raise
+
+
+async def _thread(fn, *args):
+    """asyncio.to_thread for work done under a model lease: see _to_the_end."""
+    return await _to_the_end(asyncio.to_thread(fn, *args))
+
+
 async def _in_generation_thread(fn, *args):
-    """``fn(*args)`` on a generation thread (as asyncio.to_thread, context included, but not the shared pool)."""
+    """``fn(*args)`` on a generation thread (as asyncio.to_thread, context included, but not the shared pool).
+    A cancelled caller waits for the thread (see _to_the_end): it runs under the caller's lease."""
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
-    return await loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args))
+    return await _to_the_end(loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args)))
 
 
 def _seed_rngs(seed: int) -> None:
@@ -1426,7 +1459,7 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str):
         if base is None:
             return JSONResponse(status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"})
         try:
-            clone_prompt = await asyncio.to_thread(_get_clone_prompt, req.voice_clone_id)
+            clone_prompt = await _thread(_get_clone_prompt, req.voice_clone_id)
         except Exception as exc:
             return _generation_error(exc, request_id)
 
@@ -1532,13 +1565,6 @@ def _encode_wav(audio, sample_rate: int) -> tuple[bytes, float]:
         return wav_bytes, sf.info(tmp_path).duration
     finally:
         os.unlink(tmp_path)
-
-
-def _write_temp_wav(data: bytes) -> str:
-    """Write ``data`` to a new temp ``.wav`` and return its path. Blocking: run it in a thread."""
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        f.write(data)
-        return f.name
 
 
 @app.post("/synthesise")
@@ -1827,7 +1853,9 @@ async def clone_voice(
     ``companion_id`` must match ``^[A-Za-z0-9_-]{1,64}$`` (422 otherwise). An
     existing clone is only overwritten when ``replace`` is true (409 otherwise).
     The clip is read through argus-cortex's ``read_upload``: over
-    ``TTS_CLIP_MAX_BYTES`` is a 413. Writes ``prompt.pt`` and a ``meta.json``.
+    ``TTS_CLIP_MAX_BYTES`` is a 413. It is decoded before the model is touched
+    (``_decode_clip``): not WAV or FLAC, or unreadable, is a 400; longer than
+    ``TTS_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.pt`` and a ``meta.json``.
     This sidecar has no caller identity; ownership is enforced by the gateway.
     """
     if not _COMPANION_ID_RE.fullmatch(companion_id):
@@ -1839,8 +1867,10 @@ async def clone_voice(
 
     try:
         audio_bytes = await read_upload(audio, CLIP_MAX_BYTES, what=audio.filename or "audio clip")
+        clip = await asyncio.to_thread(_decode_clip, audio_bytes)
     except (TooLarge, BadInput) as exc:
         return _upload_refused(exc)
+    del audio_bytes
 
     lock = _clone_lock(companion_id)
     async with lock:
@@ -1851,7 +1881,7 @@ async def clone_voice(
             )
 
         async with _mgr.use():
-            return await _clone_voice_leased(audio_bytes, reference_text, companion_id, s3_key, voice_name=voice_name)
+            return await _clone_voice_leased(clip, reference_text, companion_id, s3_key, voice_name=voice_name)
 
 
 def _upload_refused(exc: ValueError) -> JSONResponse:
@@ -1859,30 +1889,26 @@ def _upload_refused(exc: ValueError) -> JSONResponse:
     return JSONResponse(status_code=413 if isinstance(exc, TooLarge) else 400, content={"error": str(exc)})
 
 
-async def _clone_voice_leased(
-    audio_bytes: bytes, reference_text: str, companion_id: str, s3_key: str, voice_name: str = ""
-):
-    """Body of ``clone_voice``; the caller holds a ``_mgr.use()`` lease."""
+async def _clone_voice_leased(clip, reference_text: str, companion_id: str, s3_key: str, voice_name: str = ""):
+    """Body of ``clone_voice``; the caller holds a ``_mgr.use()`` lease. ``clip`` is ``_decode_clip``'s
+    ``(mono float32 samples, sample_rate)``."""
     if _mgr.base_model is None:
         return JSONResponse(status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"})
 
-    import soundfile as sf
-
-    tmp_path = await asyncio.to_thread(_write_temp_wav, audio_bytes)
+    wav, sr = clip
+    duration = len(wav) / sr
+    if duration < 3.0:
+        return JSONResponse(status_code=422, content={"error": "Reference audio must be at least 3 seconds long"})
 
     try:
-        info = await asyncio.to_thread(sf.info, tmp_path)
-        duration = info.duration
-
-        if duration < 3.0:
-            return JSONResponse(status_code=422, content={"error": "Reference audio must be at least 3 seconds long"})
-
         use_xvector_only = not bool(reference_text)
-        clone_prompt = await asyncio.to_thread(
-            _mgr.base_model.create_voice_clone_prompt,
-            tmp_path,
-            ref_text=reference_text if reference_text else None,
-            x_vector_only_mode=use_xvector_only,
+        clone_prompt = await _thread(
+            functools.partial(
+                _mgr.base_model.create_voice_clone_prompt,
+                (wav, sr),
+                ref_text=reference_text if reference_text else None,
+                x_vector_only_mode=use_xvector_only,
+            )
         )
     except RuntimeError as exc:
         err_str = str(exc).lower()
@@ -1891,8 +1917,6 @@ async def _clone_voice_leased(
             logger.error("tts_clone_gpu_oom", error=str(exc), gpu=gpu_info)
             return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})
         raise
-    finally:
-        os.unlink(tmp_path)
 
     import torch
 
@@ -2421,12 +2445,14 @@ _FRAME_S = 0.03
 
 
 def _decode_clip(data: bytes):
-    """``(mono float32 samples, sample_rate)`` of an uploaded clip (anything libsndfile reads)."""
+    """``(mono float32 samples, sample_rate)`` of an uploaded clip, through argus-cortex's ``open_audio`` (see
+    ``CLIP_MAX_SECONDS``): ``TooLarge`` past a cap, ``BadInput`` for anything else it refuses."""
     import numpy as np
-    import soundfile as sf
 
-    wav, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
-    return np.ascontiguousarray(wav.mean(axis=1), dtype=np.float32), int(sr)
+    clip = open_audio(
+        data, max_seconds=CLIP_MAX_SECONDS, allowed_rates=CLIP_RATES, max_bytes=CLIP_MAX_BYTES, mono=True
+    )
+    return np.ascontiguousarray(clip.samples, dtype=np.float32), clip.sample_rate
 
 
 def _quick_clip_metrics(wav, sr: int) -> dict:
@@ -2616,7 +2642,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
         if base is None:
             return JSONResponse(status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"})
         try:
-            return await asyncio.to_thread(_analyze_clips, blobs, names, base)
+            return await _thread(_analyze_clips, blobs, names, base)
         except RuntimeError as exc:
             err = str(exc).lower()
             if "out of memory" in err or "cuda" in err:
