@@ -82,8 +82,8 @@
 - **The suite settings file.** Each engine copies argus-cortex's suite file (`~/.config/argus/suite.env`, or
   `/etc/argus/suite.env` in a container) into its environment at startup, for whatever is unset or empty there
   (`HF_TOKEN`, the `S3_*` credentials, `ARGUS_ADMIN_TOKEN`, the broker URL and token). `compose.suite.yaml` mounts
-  it, opt-in (`COMPOSE_FILE=compose.yaml:compose.suite.yaml`). The engines run as root, so today the mounted file
-  must be root-owned (smk762/argus-cortex#218).
+  it, opt-in (`COMPOSE_FILE=compose.yaml:compose.suite.yaml`). The engines run as `echo` (uid 1000), not root, and
+  read it through `group_add: ["8120"]`: keep it root-owned, group argus (8120), mode 640 (see Changed).
 - `argus-echo check` reports a `service` finding (the service, version, status, peer and any failed check) when
   `/health` is a `ServiceHealth`, and fails one that carries `service_version` but is not valid. An engine from
   before this change has no such finding and still passes.
