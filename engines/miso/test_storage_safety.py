@@ -116,6 +116,33 @@ class S3CredentialsTest(unittest.TestCase):
             store = srv.S3Storage()
         self.assertEqual((store.endpoint, store.bucket), ("https://s3.example:9000", "miso-voice"))
 
+    def _s3_with_head_error(self, code):
+        from botocore.exceptions import ClientError
+
+        with mock.patch.dict("os.environ", {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}):
+            store = srv.S3Storage()
+        store._client = mock.Mock()
+        store._client.head_object.side_effect = ClientError({"Error": {"Code": code}}, "HeadObject")
+        return store
+
+    def test_only_a_missing_object_is_not_found(self):
+        for code in ("404", "NoSuchKey", "NotFound"):
+            store = self._s3_with_head_error(code)
+            self.assertFalse(store.exists("voice_clones/alice/prompt.pt"), code)
+            self.assertFalse(store.delete("voice_clones/alice/prompt.pt"), code)
+            store._client.delete_object.assert_not_called()
+
+    def test_other_s3_errors_are_raised_not_reported_missing(self):
+        from botocore.exceptions import ClientError
+
+        for code in ("AccessDenied", "403", "NoSuchBucket", "SlowDown", "InternalError"):
+            store = self._s3_with_head_error(code)
+            with self.assertRaises(ClientError, msg=code):
+                store.exists("voice_clones/alice/prompt.pt")
+            with self.assertRaises(ClientError, msg=code):
+                store.delete("voice_clones/alice/prompt.pt")
+            store._client.delete_object.assert_not_called()
+
     def test_configured_credentials_are_used(self):
         with mock.patch.dict("os.environ", {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}):
             store = srv.S3Storage()
