@@ -350,3 +350,21 @@ def test_a_seeded_streams_stall_timeout_with_the_real_sampler_wait(monkeypatch):
     assert xs._stream_stall_timeout(seed=1) == 60.0
     monkeypatch.setattr(xs, "RNG_WAIT_S", 0.0)  # XTTS_RNG_WAIT_S=0 turns the wait off
     assert xs._stream_stall_timeout(seed=1) == xs._STREAM_STALL_TIMEOUT_S
+
+
+def _scored(speech_seconds):
+    item = {"flags": [], "snr_db": 40.0, "clip_ratio": 0.0, "consistency": 0.95, "speech_seconds": speech_seconds}
+    xs._score_clips([item])
+    return item
+
+
+def test_clip_with_no_speech_is_very_short_and_never_recommended(monkeypatch):
+    # speech_seconds 0.0 is a measurement (VAD found no speech), not a missing value (None).
+    monkeypatch.setattr(xs, "ANALYZE_SCORE_THRESHOLD", 0)
+    silent = _scored(0.0)
+    assert "very_short" in silent["flags"]
+    assert silent["recommended"] is False
+    unmeasured = _scored(None)
+    assert "very_short" not in unmeasured["flags"]
+    assert unmeasured["recommended"] is True
+    assert "very_short" not in _scored(8.0)["flags"]
