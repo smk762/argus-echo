@@ -411,6 +411,16 @@ def _rng_timeout() -> Optional[float]:
     return RNG_WAIT_S if RNG_WAIT_S > 0 else None
 
 
+def _stream_stall_timeout(seed: Optional[int]) -> float:
+    """Seconds a stream waits for its client to take a chunk. A seeded stream holds the sampler, so a client that
+    takes nothing for the sampler wait (``_rng_timeout``) ends it rather than keeping every other generation waiting
+    for the full stall timeout. Capped by the value checked, not by RNG_WAIT_S read a second time."""
+    rng_timeout = _rng_timeout()
+    if seed is not None and rng_timeout is not None:
+        return min(_STREAM_STALL_TIMEOUT_S, rng_timeout)
+    return _STREAM_STALL_TIMEOUT_S
+
+
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
     generator and every CUDA device's)."""
@@ -1411,11 +1421,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             # Gone while it waited: don't take the sampler (and the GPU) for nobody.
             logger.info("xtts_stream_client_gone_before_start")
             return Response(status_code=499)
-        # A seeded stream holds the sampler: a client that takes nothing for XTTS_RNG_WAIT_S ends it, so it can't
-        # keep every other generation waiting for the full stall timeout.
-        stall_timeout = _STREAM_STALL_TIMEOUT_S
-        if req.seed is not None and _rng_timeout() is not None:
-            stall_timeout = min(stall_timeout, RNG_WAIT_S)
+        stall_timeout = _stream_stall_timeout(req.seed)
 
         # Chunks travel on an asyncio.Queue (filled via call_soon_threadsafe), so
         # the consumer awaits without holding an executor thread; ``slots`` bounds
