@@ -39,3 +39,8 @@ py-modules = ["generator", "models", "moshi_compat", "watermarking"]
 # Security floor past moshi's own pin (aiohttp<3.12, still in 0.2.13). Miso imports only moshi.models and
 # moshi.utils; aiohttp is used by moshi's client/server CLIs alone. Drop this when moshi lifts the pin.
 override-dependencies = ["aiohttp>=3.14.4"]
+# Dependency cooldown: resolve only versions published at least a week ago, so a fresh (possibly malicious or broken)
+# release never lands in uv.lock the day it appears.
+exclude-newer = "7 days"
+# The suite's own package is exempt: echo takes each argus-cortex release as it is published (same maintainers).
+exclude-newer-package = { argus-cortex = false }
