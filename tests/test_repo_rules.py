@@ -345,6 +345,10 @@ def _names_admin_open(target: ast.AST) -> bool:
         return any(_names_admin_open(element) for element in target.elts)
     if isinstance(target, ast.Starred):
         return _names_admin_open(target.value)
+    if isinstance(target, ast.Attribute):  # app.state._admin_open = ...
+        return target.attr == "_admin_open"
+    if isinstance(target, ast.Subscript):  # globals()["_admin_open"] = ...
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "_admin_open"
     return isinstance(target, ast.Name) and target.id == "_admin_open"
 
 
@@ -389,6 +393,8 @@ _FAIL_OPEN = {
     "starred": "*_admin_open, other = bearer('K'), None\n",
     "augmented": "_admin_open |= True\n",
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+    "attribute": "app.state._admin_open = bearer('K')\n",
+    "subscript": "globals()['_admin_open'] = bearer('K')\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
