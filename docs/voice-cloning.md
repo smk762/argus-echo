@@ -53,7 +53,8 @@ and consent in depth; this page is what each engine does with what you send.
 
 ## Qwen3-TTS
 
-- `/clone-voice` takes one clip and stores the Base model's prompt.
+- `/clone-voice` takes one clip and stores the Base model's prompt. It takes WAV or FLAC only (up to 96 kHz,
+  `TTS_CLIP_MAX_SECONDS`, 60 s by default): convert MP3 or M4A first.
 - For a voice that doesn't exist, steer a CustomVoice speaker with a `voice_description` or an `instruction` (1.7B
   model only) instead of cloning.
 

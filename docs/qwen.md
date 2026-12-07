@@ -16,9 +16,13 @@ Differences from the other engines:
   is rendered. The first byte comes after the first sentence, not within it as on Miso and XTTS. The first
   sentence is rendered before the `200`, so its errors are JSON errors; a later failure ends the stream early.
   One model lease covers the whole stream. When the client disconnects no further sentence starts; the one in
-  progress finishes (generation can't be interrupted) and then releases the lease. Sentences are rendered
+  progress finishes (generation can't be interrupted) and then releases the lease. A cancelled `/synthesise`, or
+  a stream cancelled before its first sentence is out, likewise keeps its lease until the render finishes. Sentences are rendered
   independently, so prosody does not carry across a sentence boundary.
-- `/clone-voice` takes one `audio` clip (3 s or more). With `reference_text` the clone uses in-context learning
+- `/clone-voice` takes one `audio` clip (3 s or more): WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels
+  (averaged), 8 to 96 kHz, at most `TTS_CLIP_MAX_SECONDS`. It is decoded through argus-cortex's `open_audio` before
+  the model is touched: anything else is a `400`, a longer clip a `413` (checked from the header, and decoding
+  stops at the cap). With `reference_text` the clone uses in-context learning
   (the clip's codec tokens plus its transcript); without it, only the speaker embedding (x-vector). It refuses
   to overwrite an existing clone unless `replace=true` (`409`), and writes a `meta.json` (`voice_name` sets its
   `name`).
@@ -63,8 +67,9 @@ use the first index in `order`). The response has the XTTS shape (`clips`, `orde
 
 - **Quality** is engine-independent: clipping, peak, and speech seconds and SNR from an energy gate on 30 ms
   frames (numpy, no Silero VAD). A frame is speech when it is 10 dB over the clip's noise floor and within 35 dB
-  of its loud frames; a clip with no pauses counts as all speech, with `snr_db: null`. Clips are decoded with
-  libsndfile (WAV, FLAC, OGG, and MP3 where libsndfile supports it); anything else is flagged `unreadable:…`.
+  of its loud frames; a clip with no pauses counts as all speech, with `snr_db: null`. Clips are decoded as
+  `/clone-voice` decodes them (WAV or FLAC, at most `TTS_CLIP_MAX_SECONDS`); anything else is flagged
+  `unreadable:…`.
 - **Consistency** compares Qwen's own speaker embeddings (the x-vector `create_voice_clone_prompt` computes, from
   at most the first 30 s of each clip), so a clip of another voice, room or microphone is flagged `outlier`.
   It needs the Base model: `503` without it.
@@ -86,6 +91,7 @@ use the first index in `order`). The response has the XTTS shape (`clips`, `orde
 | `TTS_MAX_NEW_TOKENS_CEILING` | `1024` | Upper bound on that automatic cap (about 85 s at 12 Hz) |
 | `TTS_MAX_CLIPS` | `16` | Most clips per `/analyze-clips`; more is `413` |
 | `TTS_CLIP_MAX_BYTES` | `16777216` | Largest clip for `/clone-voice` and `/analyze-clips` (16 MiB); larger is `413` |
+| `TTS_CLIP_MAX_SECONDS` | `60` | Longest clip for `/clone-voice` (longer is `413`) and `/analyze-clips` (flagged `unreadable:…`) |
 | `TTS_ANALYZE_THRESHOLD` | `60` | `/analyze-clips` score below which a clip is not recommended |
 | `TTS_CHECKPOINT_ROOT` | empty | Directory of fine-tuned checkpoints `POST /admin/load` may load; empty, the route answers `503`. Compose sets `/checkpoints` and mounts the host's `QWEN_CHECKPOINT_ROOT` (default `./checkpoints/qwen`) there read-only. See [below](#fine-tuned-checkpoints) |
 | `ECHO_VERSION`, `ECHO_REVISION` | empty | The release and git commit, set at image build time (build args); `/health` reports them as `image` |

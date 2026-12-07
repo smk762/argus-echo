@@ -266,6 +266,42 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(custom.texts, [S1, S2])  # sentence 3 was never rendered
                 self.assertEqual(len(out.chunks), 1)
 
+    async def test_a_request_cancelled_while_the_first_sentence_renders_keeps_the_lease_until_it_finishes(self):
+        # The first sentence renders before the response exists, so _SentenceStream.close() doesn't cover it: a
+        # cancelled request must still not give the lease back while the thread runs on the models.
+        gate = threading.Event()
+        custom = FakeCustom(gates={1: gate})
+        mgr = self._use(custom)
+        task = asyncio.ensure_future(_post({"text": TEXT, "speaker": "ryan"}, Collector(), asyncio.Event()))
+        try:
+            await _until(lambda: len(custom.texts) == 1)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            self.assertEqual(mgr._in_use, 1)  # sentence 1's thread still runs: lease kept
+            self.assertFalse(task.done())
+        finally:
+            gate.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(mgr._in_use, 0)
+        self.assertEqual(custom.texts, [S1])
+
+    async def test_a_cancelled_synthesise_keeps_the_lease_until_the_render_finishes(self):
+        gate = threading.Event()
+        custom = FakeCustom(gates={1: gate})
+        mgr = self._use(custom)
+        task = asyncio.ensure_future(tts_server._generate_audio(tts_server.SynthesiseRequest(text=S1, speaker="ryan")))
+        try:
+            await _until(lambda: len(custom.texts) == 1)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            self.assertEqual(mgr._in_use, 1)
+        finally:
+            gate.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(mgr._in_use, 0)
+
     async def test_a_send_failure_releases_the_lease(self):
         custom = FakeCustom()
         mgr = self._use(custom)
