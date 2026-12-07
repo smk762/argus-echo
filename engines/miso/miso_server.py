@@ -1252,8 +1252,11 @@ class _TimeStretcher:
         self._in = np.zeros(0, dtype=np.float64)
         self._in_base = 0  # absolute input index of self._in[0]
         self._in_total = 0
+        # Output buffers grow geometrically (capacity past _out_len is zeros), so one push of a whole clip costs
+        # linear time, not a copy of the whole buffer per frame.
         self._out = np.zeros(0, dtype=np.float64)
         self._wsum = np.zeros(0, dtype=np.float64)
+        self._out_len = 0  # samples of self._out written to
         self._out_base = 0  # absolute output index of self._out[0]
         self._k = 0  # next frame
         self._prev = None  # input position of the previous frame
@@ -1286,10 +1289,12 @@ class _TimeStretcher:
             pos = lo + int(np.argmax(score))
         self._prev = pos
         start = self._k * self._hop - self._out_base
-        need = start + self._frame - self._out.size
-        if need > 0:
-            self._out = np.concatenate([self._out, np.zeros(need)])
-            self._wsum = np.concatenate([self._wsum, np.zeros(need)])
+        end = start + self._frame
+        if end > self._out.size:
+            grown = max(end, 2 * self._out.size)
+            self._out = np.concatenate([self._out, np.zeros(grown - self._out.size)])
+            self._wsum = np.concatenate([self._wsum, np.zeros(grown - self._wsum.size)])
+        self._out_len = max(self._out_len, end)
         self._out[start : start + self._frame] += self._window * self._take(pos, self._frame)
         self._wsum[start : start + self._frame] += self._window
         self._k += 1
@@ -1299,10 +1304,11 @@ class _TimeStretcher:
         """Finished output up to absolute output index ``upto``, normalised by the window sum."""
         import numpy as np
 
-        n = max(0, min(upto - self._out_base, self._out.size))
+        n = max(0, min(upto - self._out_base, self._out_len))
         out, wsum = self._out[:n], self._wsum[:n]
         done = np.divide(out, wsum, out=np.zeros_like(out), where=wsum > 1e-6).astype(np.float32)
         self._out, self._wsum = self._out[n:], self._wsum[n:]
+        self._out_len -= n
         self._out_base += n
         # Input before the next frame's earliest read is never needed again.
         keep_from = min(int(round(self._k * self._hop * self.speed)) - self._tol, (self._prev or 0) + self._hop)
