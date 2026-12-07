@@ -65,7 +65,7 @@ class CheckpointLoadTest(unittest.TestCase):
     def test_pickled_checkpoint_cannot_run_code(self):
         path = os.path.join(self.tmp.name, "model.pt")
         with open(path, "wb") as f:
-            pickle.dump({"w": _Boom()}, f)
+            pickle.dump({"w": _Boom()}, f)  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         _ran.clear()
         with self.assertRaises(Exception):
             gen_mod._load_model(path, None, device="cpu", dtype=torch.float32)
