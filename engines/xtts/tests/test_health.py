@@ -63,6 +63,14 @@ def test_a_gpu_fault_is_still_503_gpu_error_with_every_field(client, monkeypatch
     assert FIELDS_BEFORE_SERVICE_HEALTH <= set(body)
 
 
+def test_a_gpu_fault_is_reported_while_the_model_reloads(client, monkeypatch):
+    # The fault outlives the model: after an unload the next request reloads it, and /health must still say gpu_error.
+    monkeypatch.setattr(xs, "_gpu_fault", "CUDA error: device-side assert triggered")
+    monkeypatch.setattr(xs._mgr, "_state", xs.ModelState.LOADING)
+    r = client.get("/health")
+    assert (r.status_code, r.json()["status"]) == (503, "gpu_error")
+
+
 def test_a_failed_load_is_degraded_and_still_200(client, monkeypatch):
     monkeypatch.setattr(xs._mgr, "_state", xs.ModelState.ERROR)
     r = client.get("/health")

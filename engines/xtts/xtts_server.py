@@ -2608,11 +2608,12 @@ async def _health_unready() -> Optional[dict]:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     model loads, and the engine's fields with ``"status": "gpu_error"`` after a fatal CUDA error (that fails the
     container healthcheck, so the worker is recycled; argus-proof reads it as "needs a restart"). These are the
-    bodies XTTS has always sent, not ServiceHealth."""
-    if _mgr.state == ModelState.LOADING:
-        return {"status": "loading"}
+    bodies XTTS has always sent, not ServiceHealth. A fault is never cleared, so it wins over a later load: a worker
+    whose GPU died must read as "needs a restart", not as one to wait for."""
     if _gpu_fault is not None:
         return {"status": "gpu_error", "capabilities": ["tts"], **await _health_fields(), "error": _gpu_fault}
+    if _mgr.state == ModelState.LOADING:
+        return {"status": "loading"}
     return None
 
 
