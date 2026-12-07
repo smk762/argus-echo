@@ -16,7 +16,7 @@ Endpoints (mirroring the XTTS sidecar):
   POST /clones/import       — import a downloaded voice archive (zip)
   GET  /speakers            — built-in speaker ids (Miso is clone-first)
   GET  /health              — readiness + model/device/GPU state
-  GET  /media/{key}         — serve generated audio / clone artifacts (local backend)
+  GET  /media/{key}         — serve generated audio (generated/*, local backend)
   POST /admin/{evict,unload,wake} — bearer ARGUS_ADMIN_TOKEN (closed when unset)
 
 A Miso "voice clone" is one-shot: we store the (preprocessed) reference audio
@@ -2022,7 +2022,7 @@ async def synthesise(req: SynthesiseRequest):
     await asyncio.to_thread(sf.write, buf, audio_data, SAMPLE_RATE, format="WAV")
     wav_bytes = buf.getvalue()
 
-    s3_key = f"generated/voice/{job_id}.wav"
+    s3_key = f"{_MEDIA_PREFIX}/voice/{job_id}.wav"
     audio_url = await asyncio.to_thread(_storage.put, s3_key, wav_bytes, "audio/wav")
 
     logger.info(
@@ -2353,7 +2353,22 @@ async def analyze_clips(request: Request):
 # ── POST /clone-voice ─────────────────────────────────────────────────────────
 
 
-@app.post("/clone-voice")
+# ── Clone routes: ECHO_CLONE_TOKEN ────────────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice (POST /clone-voice, /clones/import,
+# GET /clones/{id}/download, DELETE /clones/{id}) need `Authorization: Bearer <ECHO_CLONE_TOKEN>` once the
+# token is set (environment or suite file); read per request, so rotating it needs no restart. Unset, they stay
+# open as the contract has always had them: set it whenever a port is reachable from beyond this machine.
+# The same rule holds on every argus-echo TTS engine (docs/api.md#security).
+_clone_token_closed = bearer("ECHO_CLONE_TOKEN", open_when_unset=False)
+
+
+async def _require_clone_token(conn: HTTPConnection) -> None:
+    if not suite_settings.get("ECHO_CLONE_TOKEN"):
+        return
+    await _clone_token_closed(conn)
+
+
+@app.post("/clone-voice", dependencies=[Depends(_require_clone_token)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
     reference_text: str = Form(""),
@@ -2613,7 +2628,7 @@ def _delete_clone(companion_id: str) -> bool:
     return removed > 0
 
 
-@app.delete("/clones/{companion_id}")
+@app.delete("/clones/{companion_id}", dependencies=[Depends(_require_clone_token)])
 async def delete_clone(companion_id: str):
     try:
         removed = await asyncio.to_thread(_delete_clone, companion_id)
@@ -2742,7 +2757,7 @@ def _build_clone_zip(companion_id: str) -> bytes:
     return zip_buf.getvalue()
 
 
-@app.get("/clones/{companion_id}/download")
+@app.get("/clones/{companion_id}/download", dependencies=[Depends(_require_clone_token)])
 async def download_clone(companion_id: str):
     try:
         data = await asyncio.to_thread(_build_clone_zip, companion_id)
@@ -2867,7 +2882,7 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
     return {**meta, "duration": meta["total_seconds"]}
 
 
-@app.post("/clones/import")
+@app.post("/clones/import", dependencies=[Depends(_require_clone_token)])
 async def import_clone(
     archive: UploadFile = File(...),
     voice_name: str = Form(""),
@@ -3036,10 +3051,11 @@ install_health(
 
 
 # ── GET /media/{key} ──────────────────────────────────────────────────────────
-# Serves generated audio / clone artifacts for the local storage backend so
-# `audio_url` is directly fetchable. (With the S3 backend, URLs point at MinIO
+# Serves generated audio (generated/*) for the local storage backend so
+# `audio_url` is directly fetchable. Clone artifacts are never served here. (With the S3 backend, URLs point at MinIO
 # and this route is unused.)
 
+_MEDIA_PREFIX = "generated"
 _MEDIA_CTYPES = {".wav": "audio/wav", ".json": "application/json", ".pt": "application/octet-stream", ".zip": "application/zip"}
 
 
@@ -3047,6 +3063,12 @@ _MEDIA_CTYPES = {".wav": "audio/wav", ".json": "application/json", ".pt": "appli
 async def serve_media(key: str):
     if not isinstance(_storage, LocalStorage):
         return JSONResponse(status_code=404, content={"error": "media route only serves the local backend"})
+    # Only generated audio (the audio_url /synthesise returns). voice_clones/* holds a person's reference audio
+    # and conditioning, which only the clone routes may hand out (they take ECHO_CLONE_TOKEN). Every segment is
+    # checked, so "generated/../voice_clones/..." can't step out of the prefix.
+    parts = key.split("/")
+    if parts[0] != _MEDIA_PREFIX or len(parts) < 2 or any(p in ("", ".", "..") or "\\" in p for p in parts):
+        return JSONResponse(status_code=404, content={"error": "not found"})
     try:
         found = _storage.exists(key)
     except ValueError:

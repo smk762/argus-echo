@@ -90,7 +90,7 @@ Cloning a real person's voice needs their consent, as on every engine ([api.md#s
 
 The engine authenticates as the operator's xAI team with `XAI_API_KEY` (`Authorization: Bearer`). The key is read
 for each request (a new key applies on the next request, without a restart), sent only to `GROK_API_BASE`
-(redirects aren't followed), and never logged or returned in an answer. Like every echo route, synthesis is unauthenticated, so **anyone who can reach port 8145 spends your xAI
+(redirects aren't followed), and never logged or returned in an answer. Like every echo synthesis route, synthesis is unauthenticated (only `/clone-voice` and `DELETE /clones/{voice_id}` take `ECHO_CLONE_TOKEN`, once it is set), so **anyone who can reach port 8145 spends your xAI
 credit**. Keep it on loopback or a trusted network (`ECHO_BIND`), or put an authenticating gateway in front of it.
 
 There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from

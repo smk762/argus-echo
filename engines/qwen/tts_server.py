@@ -1814,7 +1814,22 @@ def _clone_lock(companion_id: str) -> asyncio.Lock:
     return lock
 
 
-@app.post("/clone-voice")
+# ── Clone routes: ECHO_CLONE_TOKEN ────────────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice (POST /clone-voice, /clones/import,
+# GET /clones/{id}/download, DELETE /clones/{id}) need `Authorization: Bearer <ECHO_CLONE_TOKEN>` once the
+# token is set (environment or suite file); read per request, so rotating it needs no restart. Unset, they stay
+# open as the contract has always had them: set it whenever a port is reachable from beyond this machine.
+# The same rule holds on every argus-echo TTS engine (docs/api.md#security).
+_clone_token_closed = bearer("ECHO_CLONE_TOKEN", open_when_unset=False)
+
+
+async def _require_clone_token(conn: HTTPConnection) -> None:
+    if not suite_settings.get("ECHO_CLONE_TOKEN"):
+        return
+    await _clone_token_closed(conn)
+
+
+@app.post("/clone-voice", dependencies=[Depends(_require_clone_token)])
 async def clone_voice(
     audio: UploadFile = File(...),
     reference_text: str = Form(""),
@@ -2167,7 +2182,7 @@ def _build_clone_zip(companion_id: str) -> bytes:
     return zip_buf.getvalue()
 
 
-@app.get("/clones/{companion_id}/download")
+@app.get("/clones/{companion_id}/download", dependencies=[Depends(_require_clone_token)])
 async def download_clone(companion_id: str):
     """Download a clone's prompt and metadata as ``<companion_id>.zip``."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
@@ -2224,7 +2239,7 @@ def _delete_clone(companion_id: str) -> int:
     return deleted
 
 
-@app.delete("/clones/{companion_id}")
+@app.delete("/clones/{companion_id}", dependencies=[Depends(_require_clone_token)])
 async def delete_clone(companion_id: str):
     """Permanently delete a stored voice clone (``prompt.pt`` + ``meta.json``).
     A partial delete (some objects refused by S3) is a 500, never ``deleted``."""
@@ -2374,7 +2389,7 @@ def _store_imported_clone(companion_id: str, items: list, src_meta: dict, name_o
     return {**meta, "duration": meta["total_seconds"]}
 
 
-@app.post("/clones/import")
+@app.post("/clones/import", dependencies=[Depends(_require_clone_token)])
 async def import_clone(
     archive: UploadFile = File(...),
     voice_name: str = Form(""),

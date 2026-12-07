@@ -7,7 +7,9 @@ with every route and status code, is ``docs/api.md``.
 - ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage).
 - ``POST /synthesise/stream`` takes the same body and streams raw PCM. The format is in the response headers
   (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today.
-- ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices.
+- ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. Once
+  ``ECHO_CLONE_TOKEN`` is set, ``POST /clone-voice``, ``POST /clones/import``, ``GET /clones/{id}/download`` and
+  ``DELETE /clones/{id}`` take ``Authorization: Bearer $ECHO_CLONE_TOKEN`` (401 without it); unset, they are open.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
   (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
   as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines

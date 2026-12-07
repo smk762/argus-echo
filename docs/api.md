@@ -362,10 +362,17 @@ compare checkpoints fairly clone the reference under each.
   the routes answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them for local development only.
 - **Grok spends money.** Every utterance on the grok engine is billed to the operator's xAI team, so an open
   port lets anyone spend that credit. `GROK_MAX_CHARS` limits each request; only the network limits how many.
-- **No other route is authenticated.** Anyone who can reach an engine can synthesise, and can create, replace,
-  download and delete clones. The engines have no idea who is calling, so nothing stops one caller from using or
-  deleting another's clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or put a gateway in
-  front that authenticates callers and owns the `companion_id` namespace.
+- **The clone routes take `ECHO_CLONE_TOKEN`.** Once it is set (environment or suite file), `POST /clone-voice`,
+  `POST /clones/import`, `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok,
+  `/clone-voice` and `DELETE /clones/{voice_id}`) need `Authorization: Bearer <ECHO_CLONE_TOKEN>` and answer `401`
+  without it. It is a token of its own: the admin token does not open them. **Unset, they are open**, as they were
+  before the token existed, so set it whenever a port is reachable from beyond this machine, and give it to the
+  apps that manage voices.
+- Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
+- **No other route is authenticated**: synthesis, `GET /clones` (a clone's id, name and metadata, which the Wyoming
+  bridge reads) and `/analyze-clips`. One token covers every clone, and the engines have no idea who is calling, so
+  any holder of it can use or delete any clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or
+  put a gateway in front that authenticates callers and owns the `companion_id` namespace.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
 

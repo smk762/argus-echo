@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Security
+
+- **`ECHO_CLONE_TOKEN` closes the clone routes.** Once it is set, `POST /clone-voice`, `POST /clones/import`,
+  `GET /clones/{id}/download` and `DELETE /clones/{id}` on Miso, XTTS and Qwen (and `/clone-voice` and
+  `DELETE /clones/{voice_id}` on Grok) need `Authorization: Bearer <ECHO_CLONE_TOKEN>`. Unset, they stay open as
+  before. **Migration:** set it whenever `ECHO_BIND` is not loopback, and give it to the apps that manage voices.
+- **Miso's `GET /media` serves generated audio only.** A clone's files (`voice_clones/...`: `prompt.pt`,
+  `meta.json`) were readable through it on the local backend by anyone who could reach the port.
+
 ### Changed
 
 - CI calls argus-ci at its `v1.0.0` release, pinned by commit SHA, instead of the moving `@v1` tag; Dependabot proposes each later argus-ci release as a PR.

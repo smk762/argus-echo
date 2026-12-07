@@ -64,12 +64,14 @@ import httpx
 import numpy as np
 import structlog
 from argus_cortex import settings as suite_settings
+from argus_cortex.auth import bearer
 from argus_cortex.fs import PathRefused, safe_join, safe_name
 from argus_cortex.limits import TooLarge, read_upload
 from argus_cortex.service import DependencyCheck, install_health
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import HTTPConnection
 
 logger = structlog.get_logger()
 
@@ -601,7 +603,22 @@ CLONE_FORBIDDEN = (
 )
 
 
-@app.post("/clone-voice")
+# ── Clone routes: ECHO_CLONE_TOKEN ────────────────────────────────────────────
+# The routes that create or delete a custom voice (POST /clone-voice, DELETE /clones/{voice_id}; Grok has no
+# download or import) need `Authorization: Bearer <ECHO_CLONE_TOKEN>` once the
+# token is set (environment or suite file); read per request, so rotating it needs no restart. Unset, they stay
+# open as the contract has always had them: set it whenever a port is reachable from beyond this machine.
+# The same rule holds on every argus-echo TTS engine (docs/api.md#security).
+_clone_token_closed = bearer("ECHO_CLONE_TOKEN", open_when_unset=False)
+
+
+async def _require_clone_token(conn: HTTPConnection) -> None:
+    if not suite_settings.get("ECHO_CLONE_TOKEN"):
+        return
+    await _clone_token_closed(conn)
+
+
+@app.post("/clone-voice", dependencies=[Depends(_require_clone_token)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
     companion_id: str = Form(...),
@@ -652,7 +669,7 @@ async def clone_voice(
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
 
-@app.delete("/clones/{voice_id}")
+@app.delete("/clones/{voice_id}", dependencies=[Depends(_require_clone_token)])
 async def delete_clone(voice_id: str):
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")

@@ -105,8 +105,10 @@ clones (xAI stores its custom voices) and keeps its WAVs on local disk for a day
 
 ## Security
 
-`/admin/*` is closed until `ARGUS_ADMIN_TOKEN` is set (`openssl rand -hex 32`). **Every other route is open**,
-clone creation and deletion included: keep the ports on a trusted network or behind an authenticating gateway.
+`/admin/*` is closed until `ARGUS_ADMIN_TOKEN` is set (`openssl rand -hex 32`). The clone routes (create, download,
+replace, delete) close once `ECHO_CLONE_TOKEN` is set: **set it before you widen `ECHO_BIND`**, since unset they are
+open to anyone who can reach a port. **Synthesis and `GET /clones` are always open** (on Grok, synthesis spends your
+xAI credit): keep the ports on a trusted network or behind an authenticating gateway.
 On the grok engine an open port also lets anyone spend your xAI credit.
 Clone a real person's voice only with their consent. Details: [docs/api.md#security](docs/api.md#security).
 

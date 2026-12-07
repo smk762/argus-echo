@@ -441,3 +441,68 @@ def test_compose_does_not_blank_default_admin_env() -> None:
     assert _blank_admin_env("      - ARGUS_ADMIN_TOKEN\n      - ARGUS_ADMIN_INSECURE\n") == []
     assert _blank_admin_env("      ARGUS_PEER: miso\n") == []
     assert _blank_admin_env((ROOT / "compose.yaml").read_text()) == []
+
+
+#: Each TTS engine's server, and the clone routes that create, export, replace or delete a stored voice.
+CLONE_GUARDED = {
+    "miso/miso_server.py": {
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}/download",
+        "/clones/{companion_id}",
+    },
+    "xtts/xtts_server.py": {
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}/download",
+        "/clones/{companion_id}",
+    },
+    "qwen/tts_server.py": {
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}/download",
+        "/clones/{companion_id}",
+    },
+    "grok/grok_server.py": {"/clone-voice", "/clones/{voice_id}"},
+}
+_CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones/")
+
+
+def _clone_routes(source: str) -> dict[str, bool]:
+    """Every ``@app.<method>(path, ...)`` route on a clone path that isn't a GET of ``/clones`` itself, and whether
+    its decorator depends on ``_require_clone_token``."""
+    found: dict[str, bool] = {}
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for deco in node.decorator_list:
+            if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute) and deco.args):
+                continue
+            path = deco.args[0]
+            if not (isinstance(path, ast.Constant) and isinstance(path.value, str) and _CLONE_ROUTE.match(path.value)):
+                continue
+            guarded = any(
+                isinstance(n, ast.Name) and n.id == "_require_clone_token"
+                for kw in deco.keywords
+                if kw.arg == "dependencies"
+                for n in ast.walk(kw.value)
+            )
+            found[path.value] = found.get(path.value, True) and guarded
+    return found
+
+
+def test_every_clone_route_takes_the_clone_token() -> None:
+    # dev leaves clone download, delete and import open to anyone who can reach the port, with no way to close them.
+    for path, expected in CLONE_GUARDED.items():
+        routes = _clone_routes((ENGINES / path).read_text())
+        assert set(routes) == expected, f"{path}: clone routes {sorted(routes)}; update CLONE_GUARDED"
+        assert all(routes.values()), f"{path}: unguarded clone routes {sorted(r for r, ok in routes.items() if not ok)}"
+
+
+def test_the_clone_route_scan_bites() -> None:
+    guarded = '@app.delete("/clones/{x}", dependencies=[Depends(_require_clone_token)])\nasync def d(x):\n    pass\n'
+    assert _clone_routes(guarded) == {"/clones/{x}": True}
+    assert _clone_routes('@app.delete("/clones/{x}")\nasync def d(x):\n    pass\n') == {"/clones/{x}": False}
+    admin = '@app.post("/clone-voice", dependencies=[Depends(_require_admin)])\nasync def c():\n    pass\n'
+    assert _clone_routes(admin) == {"/clone-voice": False}
+    assert _clone_routes('@app.get("/clones")\nasync def l():\n    pass\n') == {}
