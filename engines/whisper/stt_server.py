@@ -67,6 +67,7 @@ import asyncio
 import contextlib
 import functools
 import gc
+import ipaddress
 import json
 import math
 import os
@@ -76,13 +77,14 @@ import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import numpy as np
 import structlog
 from argus_cortex import ModelState
 from argus_cortex import settings as suite_settings
 from argus_cortex.auth import bearer
-from argus_cortex.gpu import aregistered, coordinator_from_env
+from argus_cortex.gpu import aregistered, build_coordinator, coordinator_from_env
 from argus_cortex.limits import (
     DEFAULT_SAMPLE_RATES,
     BadInput,
@@ -537,11 +539,63 @@ async def run_transcription(
 # ── App ───────────────────────────────────────────────────────────────────────
 
 
+# ── GPU broker: no token over plain http ─────────────────────────────────────
+# argus-cortex 0.19's coordinator sends ARGUS_GPU_BROKER_TOKEN and the admin token to the broker however its URL is
+# written. Over plain http to a host that is neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (comma-
+# separated host or host:port, as argus-cortex reads it), the engine registers nothing and falls back to the local
+# coordinator, with an error in the log. Drop this once echo pins an argus-cortex that refuses it itself (0237caa).
+# The same block is in every argus-echo GPU engine (tests/test_repo_rules.py checks they match).
+def _plaintext_broker_host() -> str | None:
+    """``host:port`` of ARGUS_GPU_BROKER_URL when a token would cross the network to it in cleartext, else None."""
+    url = suite_settings.get("ARGUS_GPU_BROKER_URL") or ""
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "http":
+        return None
+    token_env = os.environ.get("ARGUS_GPU_ADMIN_TOKEN_ENV", "ARGUS_ADMIN_TOKEN").strip()
+    if not suite_settings.get("ARGUS_GPU_BROKER_TOKEN") and not (token_env and suite_settings.get(token_env)):
+        return None
+    host = (parts.hostname or "").lower().rstrip(".")
+    try:
+        port = parts.port or 80
+    except ValueError:
+        return host or "?"
+    try:
+        if host == "localhost" or ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    for entry in (suite_settings.get("ARGUS_PLAIN_HTTP_KEY_HOSTS") or "").split(","):
+        entry = entry.strip().lower()
+        allowed_host, _, allowed_port = entry.rpartition(":") if entry.count(":") == 1 else (entry, "", "")
+        if allowed_host == host and (not allowed_port or allowed_port == str(port)):
+            return None
+    return f"{host}:{port}"
+
+
+def _gpu_coordinator():
+    """``coordinator_from_env()``, unless that would hand a token to a plain-http broker."""
+    refused = _plaintext_broker_host()
+    if refused is None:
+        return coordinator_from_env()
+    fallback = suite_settings.get("ARGUS_GPU_BROKER_FALLBACK", "lease")
+    logger.error(
+        "gpu_broker_plain_http_refused",
+        broker=refused,
+        fallback=fallback,
+        hint="use an https:// ARGUS_GPU_BROKER_URL, or list the host in ARGUS_PLAIN_HTTP_KEY_HOSTS",
+    )
+    device = suite_settings.get("ARGUS_GPU_DEVICE")
+    return build_coordinator(fallback, lock_path=suite_settings.get("ARGUS_GPU_LEASE_PATH"), device=int(device or 0))
+
+
+# ── end of the GPU broker guard ──────────────────────────────────────────────
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Registers gpu-tenant.yaml with argus-iris when ARGUS_GPU_BROKER_URL is set (a no-op otherwise), renews it, and
     # signs off on the way out. It never blocks startup or fails on the broker's account.
-    async with aregistered(coordinator_from_env()):
+    async with aregistered(_gpu_coordinator()):
         if PRELOAD:
             await mgr.ensure_loaded()
         yield

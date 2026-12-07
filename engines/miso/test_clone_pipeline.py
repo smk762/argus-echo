@@ -266,6 +266,34 @@ class CloneVoiceTest(_LocalStorageCase):
         self.assertEqual(r.json()["reference_text_source"], "request")
         self.assertNotIn("reference_text_stt", r.json())
 
+    def test_the_calling_consumer_is_the_clones_owner_on_create_and_import(self):
+        # The clone routes record the named consumer (ECHO_CLONE_TOKENS) that made or imported the clone.
+        tokens = "argus-mask:mask-token-0123456789abcdef,agent-composer:composer-token-0123456789abcdef"
+        self._preprocess(torch.full((3 * SR,), 0.25))
+        self._stt(lambda req, i: httpx.Response(500))
+        with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": tokens}):
+            mask = {"Authorization": "Bearer mask-token-0123456789abcdef"}
+            r = self.client.post(
+                "/clone-voice",
+                files=[("audio", ("a.wav", b"clip-0", "audio/wav"))],
+                data={"companion_id": "alice", "reference_text": "my own words"},
+                headers=mask,
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["owner"], "argus-mask")
+            meta = json.loads(self.storage.get("voice_clones/alice/meta.json"))
+            self.assertEqual(meta["owner"], "argus-mask")
+            archive = _archive({"ref_audio": torch.zeros(SR)}, {**meta, "owner": "someone-else"})
+            composer = {"Authorization": "Bearer composer-token-0123456789abcdef"}
+            r = self.client.post(
+                "/clones/import",
+                files={"archive": ("a.zip", archive, "application/zip")},
+                data={"companion_id": "alice-copy"},
+                headers=composer,
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(json.loads(self.storage.get("voice_clones/alice-copy/meta.json"))["owner"], "agent-composer")
+
     def test_clips_the_cap_cuts_out_are_not_counted(self):
         self._preprocess(torch.full((3 * SR,), 0.25), torch.full((3 * SR,), 0.25), torch.full((3 * SR,), 0.25))
         with mock.patch.object(srv, "STT_URL", ""), mock.patch.object(srv, "REF_MAX_SECONDS", 5.0):

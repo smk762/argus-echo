@@ -13,10 +13,26 @@
   script into `sh` at build time.
 - ADR 0005 records the torch pins below 2.10 (GHSA-63cw-57p8-fm3p) as an accepted risk, with the surface left exposed
   and when to revisit.
-- **`ECHO_CLONE_TOKEN` closes the clone routes.** Once it is set, `POST /clone-voice`, `POST /clones/import`,
-  `GET /clones/{id}/download` and `DELETE /clones/{id}` on Miso, XTTS and Qwen (and `/clone-voice` and
-  `DELETE /clones/{voice_id}` on Grok) need `Authorization: Bearer <ECHO_CLONE_TOKEN>`. Unset, they stay open as
-  before. **Migration:** set it whenever `ECHO_BIND` is not loopback, and give it to the apps that manage voices.
+- **Breaking: the clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
+  `GET /clones/{id}/download` and `DELETE /clones/{id}` on Miso, XTTS and Qwen (`/clone-voice` and
+  `DELETE /clones/{voice_id}` on Grok) were open to anyone who could reach the port. They now need
+  `Authorization: Bearer <token>` with a token from `ECHO_CLONE_TOKENS` (`consumer:token` pairs), answer `401`
+  without one, and are closed (`503`) while none is configured unless `ECHO_CLONE_INSECURE=1`. The engine logs the
+  consumer's name on each call (never the token) and records it as the clone's `owner` in `meta.json` on create
+  and import; ownership is not yet enforced on download or delete. `GET /clones`, `/speakers`, `/analyze-clips`
+  and synthesis are unchanged. **Migration:**
+  1. Generate one token per consumer (`openssl rand -hex 32`) and set
+     `ECHO_CLONE_TOKENS=argus-mask:<token-a>,agent-composer:<token-b>` in `.env` or the suite file.
+  2. argus-mask (Voices page) and agent-composer (`rag-chat` `/api/voice/clones*` and its `/clone-voice` proxy)
+     call these routes with no bearer today: give each its token and have it send `Authorization: Bearer <token>`
+     on `/clone-voice`, `/clones/import`, `/clones/{id}/download` and `DELETE /clones/{id}`. Until they do, their
+     clone management fails with `503` (no tokens set) or `401`.
+  3. For local development only, `ECHO_CLONE_INSECURE=1` keeps the routes open while no token is set.
+- **A GPU engine never hands a token to a plain-http broker.** argus-cortex 0.19 sends `ARGUS_GPU_BROKER_TOKEN` and
+  the admin token to `ARGUS_GPU_BROKER_URL` however it is written. With a plain `http://` URL to a host that is not
+  loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`, and either token set, Miso, XTTS, Qwen and Whisper now register
+  nothing, log `gpu_broker_plain_http_refused` and use `ARGUS_GPU_BROKER_FALLBACK`. **Migration:** point
+  `ARGUS_GPU_BROKER_URL` at iris's https address, or list a trusted LAN host in `ARGUS_PLAIN_HTTP_KEY_HOSTS`.
 - **Miso's `GET /media` serves generated audio only.** A clone's files (`voice_clones/...`: `prompt.pt`,
   `meta.json`) were readable through it on the local backend by anyone who could reach the port.
 

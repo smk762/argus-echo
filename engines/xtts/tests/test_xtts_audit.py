@@ -350,3 +350,38 @@ def test_a_seeded_streams_stall_timeout_with_the_real_sampler_wait(monkeypatch):
     assert xs._stream_stall_timeout(seed=1) == 60.0
     monkeypatch.setattr(xs, "RNG_WAIT_S", 0.0)  # XTTS_RNG_WAIT_S=0 turns the wait off
     assert xs._stream_stall_timeout(seed=1) == xs._STREAM_STALL_TIMEOUT_S
+
+
+# ── The calling consumer (ECHO_CLONE_TOKENS) is the clone's owner ─────────────
+
+
+def test_the_calling_consumer_is_the_clones_owner(client, monkeypatch, tmp_path):
+    class _Tensor:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+    stored = {}
+
+    def preprocess(raw_path):
+        out = tmp_path / f"proc-{len(list(tmp_path.iterdir()))}.wav"
+        out.write_bytes(b"")
+        return str(out), {"applied": [], "warnings": [], "kept_seconds": 4.0}
+
+    monkeypatch.setattr(xs, "PREPROCESS", True)
+    monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
+    monkeypatch.setattr(xs, "_conditioning_latents", lambda paths: (_Tensor(), _Tensor()))
+    monkeypatch.setattr(xs, "_store_clone", lambda companion_id, prompt, meta: stored.update(meta))
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    files = [("audio", (f"c{i}.wav", b"x" * 10, "audio/wav")) for i in range(2)]
+    r = client.post(
+        "/clone-voice",
+        files=files,
+        data={"companion_id": "abc"},
+        headers={"Authorization": "Bearer mask-token-0123456789abcdef"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["owner"] == "argus-mask"
+    assert stored["owner"] == "argus-mask"

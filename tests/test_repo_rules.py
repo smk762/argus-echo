@@ -501,7 +501,7 @@ _CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones/")
 
 def _clone_routes(source: str) -> dict[str, bool]:
     """Every ``@app.<method>(path, ...)`` route on a clone path that isn't a GET of ``/clones`` itself, and whether
-    its decorator depends on ``_require_clone_token``."""
+    its decorator depends on ``_clone_consumer``."""
     found: dict[str, bool] = {}
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -513,7 +513,7 @@ def _clone_routes(source: str) -> dict[str, bool]:
             if not (isinstance(path, ast.Constant) and isinstance(path.value, str) and _CLONE_ROUTE.match(path.value)):
                 continue
             guarded = any(
-                isinstance(n, ast.Name) and n.id == "_require_clone_token"
+                isinstance(n, ast.Name) and n.id == "_clone_consumer"
                 for kw in deco.keywords
                 if kw.arg == "dependencies"
                 for n in ast.walk(kw.value)
@@ -531,7 +531,7 @@ def test_every_clone_route_takes_the_clone_token() -> None:
 
 
 def test_the_clone_route_scan_bites() -> None:
-    guarded = '@app.delete("/clones/{x}", dependencies=[Depends(_require_clone_token)])\nasync def d(x):\n    pass\n'
+    guarded = '@app.delete("/clones/{x}", dependencies=[Depends(_clone_consumer)])\nasync def d(x):\n    pass\n'
     assert _clone_routes(guarded) == {"/clones/{x}": True}
     assert _clone_routes('@app.delete("/clones/{x}")\nasync def d(x):\n    pass\n') == {"/clones/{x}": False}
     admin = '@app.post("/clone-voice", dependencies=[Depends(_require_admin)])\nasync def c():\n    pass\n'
@@ -602,3 +602,37 @@ def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
     latest = [line.strip() for line in text.splitlines() if re.search(r"\blatest\b", line) and "value=" in line]
     assert latest == ["type=raw,value=latest,enable=${{ needs.release-tag.outputs.final == 'true' }}"], latest
     assert re.search(r"^\s*flavor: latest=false\s*$", text, re.M), "metadata-action must not add `latest` itself"
+
+
+GPU_SERVERS = ("miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py", "whisper/stt_server.py")
+
+
+def _block(source: str, start: str, end: str) -> str:
+    """The text from the line that starts with *start* to the line that starts with *end*, both included."""
+    lines = source.splitlines(keepends=True)
+    first = next(i for i, line in enumerate(lines) if line.startswith(start))
+    last = next(i for i, line in enumerate(lines) if i > first and line.startswith(end))
+    return "".join(lines[first : last + 1])
+
+
+def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
+    # Engines don't share code, so the named-consumer guard is copied: a fix to one copy must reach them all.
+    blocks = {
+        path: _block((ENGINES / path).read_text(), "# ── Clone routes: named consumer tokens", "# ── end of the clone")
+        for path in CLONE_GUARDED
+    }
+    assert len(set(blocks.values())) == 1, sorted(blocks)
+    assert "_clone_consumer" in next(iter(blocks.values()))
+
+
+def test_every_gpu_engine_carries_the_same_plain_http_broker_guard() -> None:
+    blocks = {
+        path: _block(
+            (ENGINES / path).read_text(), "# ── GPU broker: no token over plain http", "# ── end of the GPU broker"
+        )
+        for path in GPU_SERVERS
+    }
+    assert len(set(blocks.values())) == 1, sorted(blocks)
+    for path in GPU_SERVERS:
+        source = (ENGINES / path).read_text()
+        assert "aregistered(_gpu_coordinator())" in source and "aregistered(coordinator_from_env())" not in source, path

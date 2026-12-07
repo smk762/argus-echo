@@ -9,8 +9,8 @@
 #
 # Every port is published as ${ECHO_BIND}:<port>. ECHO_BIND defaults to loopback; set it to
 # 0.0.0.0 or a LAN address to serve other machines. /admin/* is closed until
-# ARGUS_ADMIN_TOKEN is set; the clone routes close once ECHO_CLONE_TOKEN is set; synthesis
-# and GET /clones stay open (docs/api.md#security). Settings: .env.example; reference: docs/.
+# ARGUS_ADMIN_TOKEN is set; the clone routes are closed until ECHO_CLONE_TOKENS names a
+# consumer; synthesis and GET /clones stay open (docs/api.md#security). Settings: .env.example; reference: docs/.
 #
 # Each engine container is labelled argus.peer, the name callers ask for (ARGUS_<PEER>_URL in argus_cortex.peers):
 # miso, xtts, tts (Qwen), whisper and grok. argus-iris's agents read the labels to list the suite's services.
@@ -90,7 +90,8 @@ services:
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:
       ARGUS_ADMIN_INSECURE:
-      ECHO_CLONE_TOKEN:  # bearer for clone create/download/delete/import (docs/api.md#security); unset: open
+      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -145,7 +146,8 @@ services:
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:
       ARGUS_ADMIN_INSECURE:
-      ECHO_CLONE_TOKEN:  # bearer for clone create/download/delete/import (docs/api.md#security); unset: open
+      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -197,7 +199,8 @@ services:
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:
       ARGUS_ADMIN_INSECURE:
-      ECHO_CLONE_TOKEN:  # bearer for clone create/download/delete/import (docs/api.md#security); unset: open
+      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -283,7 +286,8 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${GROK_PORT:-8145}:8031"
     environment:
       XAI_API_KEY: ${XAI_API_KEY:-}
-      ECHO_CLONE_TOKEN:  # bearer for clone create/delete (docs/api.md#security); unset: open
+      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_INSECURE:
       GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
       GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
       GROK_MAX_CHARS: ${GROK_MAX_CHARS:-5000}

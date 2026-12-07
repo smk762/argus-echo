@@ -366,17 +366,27 @@ compare checkpoints fairly clone the reference under each.
   the routes answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them for local development only.
 - **Grok spends money.** Every utterance on the grok engine is billed to the operator's xAI team, so an open
   port lets anyone spend that credit. `GROK_MAX_CHARS` limits each request; only the network limits how many.
-- **The clone routes take `ECHO_CLONE_TOKEN`.** Once it is set (environment or suite file), `POST /clone-voice`,
-  `POST /clones/import`, `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok,
-  `/clone-voice` and `DELETE /clones/{voice_id}`) need `Authorization: Bearer <ECHO_CLONE_TOKEN>` and answer `401`
-  without it. It is a token of its own: the admin token does not open them. **Unset, they are open**, as they were
-  before the token existed, so set it whenever a port is reachable from beyond this machine, and give it to the
-  apps that manage voices.
+- **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
+  `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and
+  `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ECHO_CLONE_TOKENS`
+  (environment or suite file): comma- or space-separated `consumer:token` pairs such as
+  `argus-mask:<hex>,agent-composer:<hex>`. A consumer name is lower case (`a-z`, `0-9`, `.`, `_`, `-`), a token at
+  least 16 characters; a malformed entry, or a token already given to another consumer, is skipped with a warning
+  naming its position. The engine logs the consumer's name on every call (`clone_route_call`; never the token) and
+  stores it as the clone's `owner` in `meta.json` on create and import (an imported archive's own `owner` is
+  ignored). A missing or unknown token is `401`. **With no token configured the routes are closed (`503`)**, unless
+  `ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them; their clones then have
+  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Ownership is recorded only: any configured consumer can
+  still download or delete any clone (Grok keeps no metadata, so it only logs the consumer).
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
-- **No other route is authenticated**: synthesis, `GET /clones` (a clone's id, name and metadata, which the Wyoming
-  bridge reads) and `/analyze-clips`. One token covers every clone, and the engines have no idea who is calling, so
-  any holder of it can use or delete any clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or
-  put a gateway in front that authenticates callers and owns the `companion_id` namespace.
+- **No other route is authenticated**: synthesis, `GET /clones` (a clone's id, name, owner and metadata, which the
+  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach those can synthesise with any clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or
+  put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
+  another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
+  network in cleartext.
+- **A GPU engine never hands a token to a plain-http broker.** With `ARGUS_GPU_BROKER_URL` plain `http://` to a host
+  that is not loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`, and a broker or admin token configured, it
+  registers nothing, logs `gpu_broker_plain_http_refused` and uses `ARGUS_GPU_BROKER_FALLBACK` (default `lease`).
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
 

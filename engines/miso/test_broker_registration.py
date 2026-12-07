@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import httpx
+import structlog
 
 import miso_server as SERVER
 
@@ -48,7 +49,7 @@ def _lifespan_requests(monkeypatch, **env):
 
 def test_the_lifespan_registers_the_manifest_with_the_broker_and_signs_off(monkeypatch):
     seen = _lifespan_requests(
-        monkeypatch, ARGUS_GPU_BROKER_URL="http://iris.test:8120", ARGUS_GPU_BROKER_TOKEN="bt", ARGUS_ADMIN_TOKEN="at"
+        monkeypatch, ARGUS_GPU_BROKER_URL="https://iris.test:8120", ARGUS_GPU_BROKER_TOKEN="bt", ARGUS_ADMIN_TOKEN="at"
     )
     assert [(method, path) for method, path, *_ in seen] == [("POST", "/tenants"), ("DELETE", "/tenants/argus-echo")]
     _, _, headers, content = seen[0]
@@ -61,3 +62,34 @@ def test_the_lifespan_registers_the_manifest_with_the_broker_and_signs_off(monke
 
 def test_the_lifespan_registers_nothing_without_a_broker_url(monkeypatch):
     assert _lifespan_requests(monkeypatch, ARGUS_ADMIN_TOKEN="at") == []
+
+
+def test_a_token_is_never_handed_to_a_plain_http_broker(monkeypatch):
+    # argus-cortex 0.19 would send ARGUS_GPU_BROKER_TOKEN and the admin token over plain http; the engine refuses.
+    with structlog.testing.capture_logs() as logs:
+        seen = _lifespan_requests(
+            monkeypatch, ARGUS_GPU_BROKER_URL="http://iris.test:8120", ARGUS_GPU_BROKER_TOKEN="bt", ARGUS_ADMIN_TOKEN="at"
+        )
+    assert seen == []
+    refused = [e for e in logs if e["event"] == "gpu_broker_plain_http_refused"]
+    assert [e["broker"] for e in refused] == ["iris.test:8120"]
+    assert not {"bt", "at"} & {str(value) for event in logs for value in event.values()}
+
+
+def test_plain_http_is_fine_without_a_token_and_for_an_allow_listed_or_loopback_host(monkeypatch):
+    # Nothing secret crosses the network without a token, so the broker is used as configured.
+    for key in ("ARGUS_GPU_BROKER_TOKEN", "ARGUS_ADMIN_TOKEN", "ARGUS_PLAIN_HTTP_KEY_HOSTS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ARGUS_GPU_BROKER_URL", "http://iris.test:8120")
+    assert SERVER._plaintext_broker_host() is None
+    monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "at")
+    assert SERVER._plaintext_broker_host() == "iris.test:8120"
+    for listed in ("iris.test", "iris.test:8120", "other.test, iris.test:8120"):
+        monkeypatch.setenv("ARGUS_PLAIN_HTTP_KEY_HOSTS", listed)
+        assert SERVER._plaintext_broker_host() is None, listed
+    monkeypatch.setenv("ARGUS_PLAIN_HTTP_KEY_HOSTS", "iris.test:9999")
+    assert SERVER._plaintext_broker_host() == "iris.test:8120"
+    monkeypatch.delenv("ARGUS_PLAIN_HTTP_KEY_HOSTS")
+    for url in ("https://iris.test", "http://127.0.0.1:8120", "http://localhost:8120", "http://[::1]:8120"):
+        monkeypatch.setenv("ARGUS_GPU_BROKER_URL", url)
+        assert SERVER._plaintext_broker_host() is None, url

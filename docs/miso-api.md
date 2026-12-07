@@ -377,8 +377,9 @@ These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
 `401` without it. While `ARGUS_ADMIN_TOKEN` is empty they answer `503`, unless
 `ARGUS_ADMIN_INSECURE=1` opens them for local development. The clone routes
 (`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
-`DELETE /clones/{companion_id}`) need `Authorization: Bearer <ECHO_CLONE_TOKEN>`
-once that is set; no other route has authentication: see [Security](api.md#security).
+`DELETE /clones/{companion_id}`) need a named consumer's token from
+`ECHO_CLONE_TOKENS` and are closed (503) while none is configured; no other
+route has authentication: see [Security](api.md#security).
 
 | Route | Effect | Response |
 | --- | --- | --- |

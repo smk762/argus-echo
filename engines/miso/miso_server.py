@@ -117,6 +117,7 @@ import io
 import itertools
 import json
 import math
+import ipaddress
 import os
 import random
 import re
@@ -132,8 +133,8 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 import structlog
-from argus_cortex.auth import bearer
-from argus_cortex.gpu import aregistered, coordinator_from_env
+from argus_cortex.auth import bearer, check_bearer
+from argus_cortex.gpu import aregistered, build_coordinator, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
 from argus_cortex.peers import peer_url
 from argus_cortex.service import DependencyCheck, install_health
@@ -1746,11 +1747,63 @@ async def _stuck_watchdog() -> None:
             os._exit(70)  # EX_SOFTWARE; skips shutdown, which would wait on the lock
 
 
+# ── GPU broker: no token over plain http ─────────────────────────────────────
+# argus-cortex 0.19's coordinator sends ARGUS_GPU_BROKER_TOKEN and the admin token to the broker however its URL is
+# written. Over plain http to a host that is neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (comma-
+# separated host or host:port, as argus-cortex reads it), the engine registers nothing and falls back to the local
+# coordinator, with an error in the log. Drop this once echo pins an argus-cortex that refuses it itself (0237caa).
+# The same block is in every argus-echo GPU engine (tests/test_repo_rules.py checks they match).
+def _plaintext_broker_host() -> str | None:
+    """``host:port`` of ARGUS_GPU_BROKER_URL when a token would cross the network to it in cleartext, else None."""
+    url = suite_settings.get("ARGUS_GPU_BROKER_URL") or ""
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "http":
+        return None
+    token_env = os.environ.get("ARGUS_GPU_ADMIN_TOKEN_ENV", "ARGUS_ADMIN_TOKEN").strip()
+    if not suite_settings.get("ARGUS_GPU_BROKER_TOKEN") and not (token_env and suite_settings.get(token_env)):
+        return None
+    host = (parts.hostname or "").lower().rstrip(".")
+    try:
+        port = parts.port or 80
+    except ValueError:
+        return host or "?"
+    try:
+        if host == "localhost" or ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    for entry in (suite_settings.get("ARGUS_PLAIN_HTTP_KEY_HOSTS") or "").split(","):
+        entry = entry.strip().lower()
+        allowed_host, _, allowed_port = entry.rpartition(":") if entry.count(":") == 1 else (entry, "", "")
+        if allowed_host == host and (not allowed_port or allowed_port == str(port)):
+            return None
+    return f"{host}:{port}"
+
+
+def _gpu_coordinator():
+    """``coordinator_from_env()``, unless that would hand a token to a plain-http broker."""
+    refused = _plaintext_broker_host()
+    if refused is None:
+        return coordinator_from_env()
+    fallback = suite_settings.get("ARGUS_GPU_BROKER_FALLBACK", "lease")
+    logger.error(
+        "gpu_broker_plain_http_refused",
+        broker=refused,
+        fallback=fallback,
+        hint="use an https:// ARGUS_GPU_BROKER_URL, or list the host in ARGUS_PLAIN_HTTP_KEY_HOSTS",
+    )
+    device = suite_settings.get("ARGUS_GPU_DEVICE")
+    return build_coordinator(fallback, lock_path=suite_settings.get("ARGUS_GPU_LEASE_PATH"), device=int(device or 0))
+
+
+# ── end of the GPU broker guard ──────────────────────────────────────────────
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Registers gpu-tenant.yaml with argus-iris when ARGUS_GPU_BROKER_URL is set (a no-op otherwise), renews it, and
     # signs off on the way out. It never blocks startup or fails on the broker's account.
-    async with aregistered(coordinator_from_env()):
+    async with aregistered(_gpu_coordinator()):
         if PRELOAD:
             try:
                 await _mgr.ensure_ready()
@@ -2356,28 +2409,86 @@ async def analyze_clips(request: Request):
 # ── POST /clone-voice ─────────────────────────────────────────────────────────
 
 
-# ── Clone routes: ECHO_CLONE_TOKEN ────────────────────────────────────────────
-# The routes that create, export, replace or delete a stored voice (POST /clone-voice, /clones/import,
-# GET /clones/{id}/download, DELETE /clones/{id}) need `Authorization: Bearer <ECHO_CLONE_TOKEN>` once the
-# token is set (environment or suite file); read per request, so rotating it needs no restart. Unset, they stay
-# open as the contract has always had them: set it whenever a port is reachable from beyond this machine.
-# The same rule holds on every argus-echo TTS engine (docs/api.md#security).
-_clone_token_closed = bearer("ECHO_CLONE_TOKEN", open_when_unset=False)
+# ── Clone routes: named consumer tokens ──────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
+# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
+# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
+# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
+# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
+_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
+_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CLONE_TOKEN_MIN_LEN = 16
+_clone_tokens_warned: set[str] = set()
 
 
-async def _require_clone_token(conn: HTTPConnection) -> None:
-    if not suite_settings.get("ECHO_CLONE_TOKEN"):
-        return
-    await _clone_token_closed(conn)
+def _clone_insecure() -> bool:
+    # Value check, not presence: blank or anything but 1/true/yes stays closed.
+    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
 
 
-@app.post("/clone-voice", dependencies=[Depends(_require_clone_token)])
+def _clone_tokens() -> list[tuple[str, str]]:
+    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
+    listed earlier; each is warned about once, by its position, never its content."""
+    pairs: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    for number, entry in enumerate(entries, start=1):
+        name, sep, token = entry.partition(":")
+        problem = None
+        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
+            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
+        elif token in taken:
+            problem = "its token is already another entry's"
+        if problem:
+            if f"{number}:{problem}" not in _clone_tokens_warned:
+                _clone_tokens_warned.add(f"{number}:{problem}")
+                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+            continue
+        taken.add(token)
+        pairs.append((name, token))
+    return pairs
+
+
+async def _clone_consumer(conn: HTTPConnection) -> str | None:
+    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    route = f"{conn.scope.get('method', '')} {conn.url.path}"
+    tokens = _clone_tokens()
+    if not tokens:
+        if _clone_insecure():
+            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
+            return None
+        raise StarletteHTTPException(
+            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+        )
+    header = conn.headers.get("authorization")
+    consumer = None
+    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    if consumer is None:
+        logger.warning("clone_route_refused", route=route)
+        raise StarletteHTTPException(
+            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
+        )
+    logger.info("clone_route_call", consumer=consumer, route=route)
+    return consumer
+
+
+# ── end of the clone routes' guard ───────────────────────────────────────────
+
+
+@app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
     reference_text: str = Form(""),
     companion_id: str = Form(...),
     voice_name: str = Form(""),
     language: str = Form("en"),
+    consumer: str | None = Depends(_clone_consumer),
 ):
     """Create a one-shot Miso clone from one or more reference clips.
 
@@ -2518,6 +2629,7 @@ async def clone_voice(
         # Why the caller's reference_text was replaced by STT's.
         **({"reference_text_discarded": ref_text_discarded} if ref_text_discarded else {}),
         "engine": "miso",
+        "owner": consumer,
         "created_at": time.time(),
         **_sampling_meta_fields(previous_meta),
     }
@@ -2631,7 +2743,7 @@ def _delete_clone(companion_id: str) -> bool:
     return removed > 0
 
 
-@app.delete("/clones/{companion_id}", dependencies=[Depends(_require_clone_token)])
+@app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(companion_id: str):
     try:
         removed = await asyncio.to_thread(_delete_clone, companion_id)
@@ -2760,7 +2872,7 @@ def _build_clone_zip(companion_id: str) -> bytes:
     return zip_buf.getvalue()
 
 
-@app.get("/clones/{companion_id}/download", dependencies=[Depends(_require_clone_token)])
+@app.get("/clones/{companion_id}/download", dependencies=[Depends(_clone_consumer)])
 async def download_clone(companion_id: str):
     try:
         data = await asyncio.to_thread(_build_clone_zip, companion_id)
@@ -2785,7 +2897,9 @@ class CloneExistsError(Exception):
     """The import's target companion_id already has a clone (and replace was not set)."""
 
 
-def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False) -> dict:
+def _import_clone(
+    zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False, owner: str | None = None
+) -> dict:
     """Validate and store a clone archive (prompt.safetensors [+ meta.json]).
 
     The target id comes from the override, else the archive's own metadata, so
@@ -2873,6 +2987,7 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
         "total_seconds": round(prompt["ref_audio"].shape[-1] / sample_rate, 2),
         "imported": True,
         "engine": "miso",
+        "owner": owner,
         "created_at": time.time(),
         **_sampling_meta_fields(src_meta),
     }
@@ -2885,12 +3000,13 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
     return {**meta, "duration": meta["total_seconds"]}
 
 
-@app.post("/clones/import", dependencies=[Depends(_require_clone_token)])
+@app.post("/clones/import", dependencies=[Depends(_clone_consumer)])
 async def import_clone(
     archive: UploadFile = File(...),
     voice_name: str = Form(""),
     companion_id: str = Form(""),
     replace: bool = Form(False),
+    consumer: str | None = Depends(_clone_consumer),
 ):
     """Import a downloaded voice archive. 409 when the target id already has a
     clone, unless ``replace`` is true."""
@@ -2899,7 +3015,7 @@ async def import_clone(
     except (TooLarge, BadInput) as exc:
         return _upload_refused(exc)
     try:
-        meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace)
+        meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
     except ValueError as exc:
@@ -3067,7 +3183,7 @@ async def serve_media(key: str):
     if not isinstance(_storage, LocalStorage):
         return JSONResponse(status_code=404, content={"error": "media route only serves the local backend"})
     # Only generated audio (the audio_url /synthesise returns). voice_clones/* holds a person's reference audio
-    # and conditioning, which only the clone routes may hand out (they take ECHO_CLONE_TOKEN). Every segment is
+    # and conditioning, which only the clone routes may hand out (they take a consumer's ECHO_CLONE_TOKENS bearer). Every segment is
     # checked, so "generated/../voice_clones/..." can't step out of the prefix.
     parts = key.split("/")
     if parts[0] != _MEDIA_PREFIX or len(parts) < 2 or any(p in ("", ".", "..") or "\\" in p for p in parts):

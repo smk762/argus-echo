@@ -416,6 +416,17 @@ class ImportTests(_Base):
         # It is usable for synthesis straight away.
         self.assertIs(tts_server._get_clone_prompt(body["voice_clone_id"]), tts_server._clone_cache[body["voice_clone_id"]])
 
+    def test_the_importing_consumer_is_the_owner_whatever_the_archive_says(self):
+        data = archive(packed([xvec_item()]), {"companion_id": "dave", "owner": "someone-else"})
+        with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": "agent-composer:composer-token-0123456789abcdef"}):
+            r = self.client.post(
+                "/clones/import", files={"archive": ("a.zip", data, "application/zip")},
+                headers={"Authorization": "Bearer composer-token-0123456789abcdef"},
+            )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["owner"], "agent-composer")
+        self.assertEqual(json.loads(self.s3.objects["voice_clones/dave/meta.json"])["owner"], "agent-composer")
+
     def test_target_id_comes_from_override_then_meta_then_name(self):
         prompt = packed([xvec_item()])
         r = self._import(archive(prompt, {"companion_id": "From Meta"}))
@@ -554,6 +565,17 @@ class CloneVoiceMetaTests(_Base):
         meta = json.loads(self.s3.objects["voice_clones/carol/meta.json"])
         self.assertEqual((meta["name"], meta["has_transcript"], meta["engine"]), ("Carol", True, "qwen-tts"))
         self.assertEqual([c["name"] for c in self.client.get("/clones").json()["clones"]], ["Carol"])
+
+    def test_the_calling_consumer_is_the_clones_owner(self):
+        with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": "argus-mask:mask-token-0123456789abcdef"}):
+            r = self.client.post(
+                "/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={"companion_id": "carol", "reference_text": "the transcript"},
+                headers={"Authorization": "Bearer mask-token-0123456789abcdef"},
+            )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["owner"], "argus-mask")
+        self.assertEqual(json.loads(self.s3.objects["voice_clones/carol/meta.json"])["owner"], "argus-mask")
 
     def test_oversized_clip_is_413_before_the_model(self):
         with mock.patch.object(tts_server, "CLIP_MAX_BYTES", 1000):
