@@ -2101,8 +2101,10 @@ async def clone_voice(
                     continue
                 except Exception as exc:
                     logger.warning("clip_preprocess_failed", name=clip.filename, error=str(exc))
-                    reports.append({"name": clip.filename, "warnings": [f"preprocess_failed:{exc}"], "applied": []})
-                    # fall through to use the raw clip
+                    # Fall through to use the raw clip, as with XTTS_PREPROCESS=0, and say so: it was neither
+                    # standardised nor checked for speech.
+                    warnings = [f"preprocess_failed:{exc}", "used_unprocessed"]
+                    reports.append({"name": clip.filename, "warnings": warnings, "applied": []})
 
             latent_paths.append(raw_path)
             dur = await asyncio.to_thread(_audio_duration, raw_path)
