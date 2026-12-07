@@ -533,7 +533,7 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
     def test_malicious_pickle_is_never_unpickled(self):
-        evil = pickle.dumps({"ref_audio": _Boom()})
+        evil = pickle.dumps({"ref_audio": _Boom()})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         for archive in (
             _legacy_archive(evil),  # where an old archive kept its prompt
             _zip({"prompt.safetensors": evil}),  # or disguised as the new format
@@ -551,7 +551,7 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
 
         members = {
             "prompt.safetensors": save({"ref_audio": torch.ones(SR)}),
-            "prompt.pt": pickle.dumps({"ref_audio": _Boom()}),
+            "prompt.pt": pickle.dumps({"ref_audio": _Boom()}),  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         }
         stack, spies = _no_unpickling()
         with stack:

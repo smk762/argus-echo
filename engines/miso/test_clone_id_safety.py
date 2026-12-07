@@ -81,7 +81,7 @@ class CloneIdSafetyTest(unittest.TestCase):
             self.assertEqual(resp.status_code, 422, bad)
 
     def test_load_clone_uses_weights_only(self):
-        self.storage.put("voice_clones/evil/prompt.pt", pickle.dumps({"ref_audio": _Boom()}))
+        self.storage.put("voice_clones/evil/prompt.pt", pickle.dumps({"ref_audio": _Boom()}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         with mock.patch("os.system") as system:
             with self.assertRaises(ValueError):
                 srv._load_clone("evil")
