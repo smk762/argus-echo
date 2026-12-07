@@ -473,8 +473,12 @@ class S3Storage(Storage):
         try:
             self.client.head_object(Bucket=self.bucket, Key=key)
             return True
-        except ClientError:
-            return False
+        except ClientError as exc:
+            # Only "not there" is False. Access denied, a missing bucket, throttling or a 5xx is raised: answered as
+            # "not found", delete() would report a clone gone that is still stored (XTTS and Qwen do the same).
+            if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
 
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
