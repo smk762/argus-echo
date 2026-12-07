@@ -54,26 +54,13 @@ class AdminAuthTest(unittest.TestCase):
         srv._mgr.ensure_ready.assert_awaited_once()
 
 
-def _module_level_fail_open(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` outside a function."""
-    hits: list[int] = []
-
-    def walk(node: ast.AST, depth: int) -> None:
-        opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
-        if _binds_admin_open(node) or opened:
-            hits.append(node.lineno)
-        for field, value in ast.iter_fields(node):
-            # Only a function's body runs later: its decorators, defaults and annotations run at import.
-            inner = depth + 1 if field == "body" and isinstance(node, _FUNCTIONS) else depth
-            for child in value if isinstance(value, list) else [value]:
-                if isinstance(child, ast.AST):
-                    walk(child, inner)
-
-    walk(ast.parse(source), 0)
-    return hits
-
-
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+def _fail_open_admin_lines(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if _binds_admin_open(node) or (isinstance(node, ast.Call) and _is_fail_open_bearer(node))
+    )
 
 
 def _binds_admin_open(node: ast.AST) -> bool:
@@ -101,14 +88,17 @@ def _is_fail_open_bearer(node: ast.Call) -> bool:
     )
 
 
-def test_no_module_level_fail_open_admin_bearer() -> None:
+def test_no_fail_open_admin_bearer() -> None:
     # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
-    hits = _module_level_fail_open(Path(srv.__file__).read_text())
+    hits = _fail_open_admin_lines(Path(srv.__file__).read_text())
     assert hits == [], hits
 
 
-#: Sources the guard must flag: import-time code around a function, and every way to bind `_admin_open`.
+#: Sources the guard must flag: a fail-open bearer anywhere (a call made per request opens /admin just the same),
+#: and every way to bind `_admin_open`.
 _FAIL_OPEN = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
     "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
     "async def x():\n    pass\n",
     "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
@@ -122,19 +112,19 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
 }
 
-#: Sources it must pass: the call is made when a request arrives, not at import.
+#: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
 _CLOSED = {
-    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
-    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
     "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+    "default closed bearer": "_admin_closed = bearer('K')\n",
+    "closed call in a function body": "async def _require_admin(conn):\n    await bearer('K')(conn)\n",
 }
 
 
-def test_the_fail_open_guard_sees_import_time_code_and_every_binding() -> None:
+def test_the_fail_open_guard_sees_every_call_and_binding() -> None:
     for case, source in _FAIL_OPEN.items():
-        assert _module_level_fail_open(source), case
+        assert _fail_open_admin_lines(source), case
     for case, source in _CLOSED.items():
-        assert _module_level_fail_open(source) == [], case
+        assert _fail_open_admin_lines(source) == [], case
 
 
 class UploadCapTest(unittest.TestCase):
