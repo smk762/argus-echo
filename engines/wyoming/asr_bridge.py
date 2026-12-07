@@ -213,6 +213,8 @@ class AsrEventHandler(AsyncEventHandler):
                 text, heard = await transcribe(pcm, language)
             except SttError as exc:
                 _LOGGER.error("transcription failed: %s", exc)
+            except Exception:  # anything else still ends the round with a Transcript; cancellation propagates
+                _LOGGER.exception("transcription failed unexpectedly")
         else:
             _LOGGER.warning("AudioStop with no audio: empty transcript")
         _LOGGER.debug("transcript (%s): %r", heard or "detect", text)

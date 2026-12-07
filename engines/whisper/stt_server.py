@@ -68,6 +68,7 @@ import contextlib
 import functools
 import gc
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -107,7 +108,20 @@ suite_settings.apply()
 
 
 def _env_float(name: str, default: float) -> float:
-    return float(os.getenv(name, str(default)))
+    """The setting *name* as a finite float, read as ``suite_settings.get_int`` reads an int: *default* when it is
+    unset or blank (``STT_KEEP_ALIVE_GPU=`` in an env file), and *default* with a warning naming the variable (never the
+    value) when it is not a finite number, instead of crashing the import."""
+    raw = suite_settings.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning("setting_not_a_number", setting=name, default=default)
+        return default
+    return value
 
 
 # The weights: the CTranslate2 conversion of openai/whisper-large-v3-turbo that faster-whisper's own

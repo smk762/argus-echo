@@ -134,6 +134,14 @@ class AnalyzeClipsTest(unittest.TestCase):
         self.assertTrue(out["clips"][0]["recommended"])
         self.assertNotIn("very_short", out["clips"][0]["flags"])
 
+    def test_mismatched_clips_and_names_are_refused_not_truncated(self):
+        good = {"flags": [], "raw_seconds": 8.0, "peak": 0.5, "clip_ratio": 0.0, "speech_seconds": 8.0, "snr_db": 30.0}
+        with mock.patch.object(srv, "_quick_clip_metrics", side_effect=lambda path: dict(good, flags=[])):
+            with self.assertRaises(ValueError):
+                srv._analyze_clips(["a", "b", "c"], ["a", "b"])
+            with self.assertRaises(ValueError):
+                srv._analyze_clips(["a"], ["a", "b"])
+
 
 class FitContextTest(unittest.TestCase):
     def test_overlong_reference_is_refused_without_request_context(self):

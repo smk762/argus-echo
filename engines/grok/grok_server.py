@@ -80,7 +80,20 @@ suite_settings.apply()
 
 
 def _env_float(name: str, default: float) -> float:
-    return float(os.getenv(name, str(default)))
+    """The setting *name* as a finite float, read as ``suite_settings.get_int`` reads an int: *default* when it is
+    unset or blank (``GROK_TIMEOUT_S=`` in an env file), and *default* with a warning naming the variable (never the
+    value) when it is not a finite number, instead of crashing the import."""
+    raw = suite_settings.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning("setting_not_a_number", setting=name, default=default)
+        return default
+    return value
 
 
 API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")

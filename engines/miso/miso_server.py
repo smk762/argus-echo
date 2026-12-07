@@ -2255,8 +2255,11 @@ def _quick_clip_metrics(path: str) -> dict:
 
 
 def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
+    if len(raw_paths) != len(names):
+        # zip() would drop the extra clips silently and the scores would no longer line up with the caller's clips.
+        raise ValueError(f"{len(raw_paths)} clips but {len(names)} names")
     items: list[dict] = []
-    for path, name in zip(raw_paths, names):
+    for path, name in zip(raw_paths, names, strict=True):
         item: dict = {"name": name, "flags": [], "consistency": None}
         try:
             item.update(_quick_clip_metrics(path))

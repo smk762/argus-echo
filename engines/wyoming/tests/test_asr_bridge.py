@@ -4,6 +4,7 @@ The whisper engine is an httpx.MockTransport; nothing listens.
 Run from engines/wyoming/: python -m pytest tests -q
 """
 
+import asyncio
 import io
 import json
 import os
@@ -167,6 +168,21 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(words), self.assertLogs("wyoming_asr", "ERROR") as logs:
                 self.assertEqual(await self._transcript_for(engine), "")
             self.assertIn(words, logs.output[0])
+
+    async def test_an_unexpected_failure_still_gives_an_empty_transcript(self):
+        def broken(request):
+            raise RuntimeError("something nobody planned for")
+
+        with self.assertLogs("wyoming_asr", "ERROR") as logs:
+            self.assertEqual(await self._transcript_for(broken), "")
+        self.assertIn("unexpectedly", logs.output[0])
+
+    async def test_a_cancelled_transcription_is_not_swallowed(self):
+        handler = _handler()
+        cancelled = mock.AsyncMock(side_effect=asyncio.CancelledError)
+        with mock.patch.object(asr_bridge, "transcribe", cancelled), self.assertRaises(asyncio.CancelledError):
+            await _utterance(handler, b"\x00\x00" * 1600, language="en")
+        self.assertEqual(_written(handler), [])
 
     async def test_a_body_without_text_gives_an_empty_transcript(self):
         for body in (b"not json", json.dumps({"segments": []}).encode(), b"[]"):

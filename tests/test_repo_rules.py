@@ -98,9 +98,20 @@ def test_the_install_scan_joins_continuation_lines() -> None:
 _SPACY_INSTALL = re.compile(r"(?<![\w-])spacy(?![\w-])")
 
 
+def _passes_text_splitting(source: str) -> bool:
+    """*source* passes ``enable_text_splitting=True`` as a call's keyword (comments and strings don't count)."""
+    return any(
+        isinstance(node, ast.keyword)
+        and node.arg == "enable_text_splitting"
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is True
+        for node in ast.walk(ast.parse(source))
+    )
+
+
 def _splits_text(engine: str) -> bool:
     """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
-    return any(re.search(r"enable_text_splitting\s*=\s*True", p.read_text()) for p in (ENGINES / engine).glob("*.py"))
+    return any(_passes_text_splitting(p.read_text()) for p in (ENGINES / engine).glob("*.py"))
 
 
 def test_an_engine_that_splits_text_installs_spacy() -> None:
@@ -114,6 +125,18 @@ def test_an_engine_that_splits_text_installs_spacy() -> None:
         assert any(_SPACY_INSTALL.search(i) for i in installs), f"{engine}: no `spacy` install"
         pins = (ENGINES / engine / constraints).read_text().splitlines()
         assert any(line.startswith("spacy==") for line in pins), f"{engine}: {constraints} doesn't pin spacy"
+
+
+def test_the_text_splitting_scan_reads_code_not_comments() -> None:
+    assert _passes_text_splitting("model.inference(text, enable_text_splitting=True)")
+    assert _passes_text_splitting("m.inference_stream(\n    text,\n    enable_text_splitting=True,  # long text\n)")
+    for source in (
+        "# model.inference(text, enable_text_splitting=True)",
+        "model.inference(text, enable_text_splitting=False)  # was enable_text_splitting=True",
+        'NOTE = "enable_text_splitting=True requires Spacy"',
+        "model.inference(text)",
+    ):
+        assert not _passes_text_splitting(source), source
 
 
 def test_the_spacy_scan_bites() -> None:
@@ -238,12 +261,25 @@ def _users(instructions: list[str]) -> list[str]:
     return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
 
 
+def _stage_user(instructions: list[str]) -> str:
+    """The user the next instruction runs as: the last USER of the current build stage, else root (each FROM resets
+    it, whatever an earlier stage set)."""
+    user = "root"
+    for i in instructions:
+        keyword = i.split(None, 1)[0].upper()
+        if keyword == "FROM":
+            user = "root"
+        elif keyword == "USER":
+            user = i.split(None, 1)[1].strip()
+    return user
+
+
 def test_no_engine_image_runs_as_root() -> None:
     # A process that escapes the server as root owns the container; every image ends on an unprivileged user.
     for engine in ENGINE_IMAGES:
         instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
-        users = _users(instructions)
-        assert users and users[-1] == IMAGE_USER, f"{engine}: last USER is {users[-1:] or 'unset (root)'}"
+        user = _stage_user(instructions)
+        assert user == IMAGE_USER, f"{engine}: the final stage runs as {user}"
         assert any(i.startswith("RUN") and "useradd --uid 1000" in i for i in instructions), f"{engine}: no useradd"
         assert f"ENV HOME=/home/{IMAGE_USER}" in instructions, f"{engine}: HOME isn't the user's"
 
@@ -252,7 +288,8 @@ def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
     for engine, bake in HOME_BAKES.items():
         instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
         at = next(n for n, i in enumerate(instructions) if i.startswith("RUN") and bake in i)
-        assert _users(instructions[:at])[-1:] == [IMAGE_USER], f"{engine}: weights baked as root, served as echo"
+        user = _stage_user(instructions[:at])
+        assert user == IMAGE_USER, f"{engine}: weights baked as {user}, served as {IMAGE_USER}"
 
 
 def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
@@ -267,6 +304,11 @@ def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
 def test_the_user_scan_bites() -> None:
     assert _users(_instructions("FROM x\nUSER echo\nRUN a\nUSER root\nCMD y\n")) == ["echo", "root"]
     assert _users(_instructions("FROM x\n# USER echo\nCMD y\n")) == []
+    assert _stage_user(_instructions("FROM x\nUSER echo\nRUN a\n")) == "echo"
+    assert _stage_user(_instructions("FROM x\n# USER echo\nRUN a\n")) == "root"
+    # A new stage starts as root: a USER set in an earlier stage doesn't carry over.
+    assert _stage_user(_instructions("FROM x AS build\nUSER echo\nRUN a\nFROM y\nRUN bake\n")) == "root"
+    assert _stage_user(_instructions("FROM x AS build\nUSER echo\nFROM y\nUSER echo\nRUN bake\n")) == "echo"
 
 
 #: GPU engines whose `/admin/*` routes use one fail-closed bearer. Grok has no admin routes.
