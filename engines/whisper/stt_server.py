@@ -415,9 +415,16 @@ class ModelManager:
                 return False
             await self._await_transition()
             self._cancel_evict()
-            if self.backend is not None:
-                await asyncio.to_thread(self.backend.free)
-            self.backend = None
+            # Detach first: a free() that fails must not leave a half-freed backend marked GPU or CPU for the next
+            # lease. ERROR (backend None) makes the next _ensure_locked build a fresh one, as after a failed load.
+            backend, self.backend = self.backend, None
+            try:
+                if backend is not None:
+                    await asyncio.to_thread(backend.free)
+            except Exception as exc:
+                self.state, self.error = ModelState.ERROR, str(exc) or type(exc).__name__
+                logger.warning("stt_free_failed", error=self.error)
+                return True
             self.state = ModelState.UNLOADED
             logger.info("stt_unloaded")
             return True
@@ -456,6 +463,12 @@ class ModelManager:
             await self.unload()
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            # A failed move leaves the backend (maybe still on the GPU) in ERROR: free it rather than let this task
+            # die with its exception unretrieved and nothing left to release the memory.
+            logger.error("stt_eviction_failed", error=str(exc) or type(exc).__name__)
+            with contextlib.suppress(Exception):
+                await self.unload()
 
 
 mgr = ModelManager()
@@ -489,7 +502,20 @@ async def run_transcription(
         raise Busy() from None
     try:
         async with mgr.lease() as backend:
-            return await asyncio.to_thread(backend.transcribe, samples, rate, language, word_timestamps, vad_filter)
+            work = asyncio.ensure_future(
+                asyncio.to_thread(backend.transcribe, samples, rate, language, word_timestamps, vad_filter)
+            )
+            try:
+                return await asyncio.shield(work)
+            except asyncio.CancelledError:
+                # A thread can't be stopped: keep the slot and the lease until it really ends, or another request
+                # (or an unload) would run on the backend beside it.
+                while not work.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait({work})
+                if not work.cancelled():
+                    work.exception()  # retrieved: the caller was cancelled and has no use for it
+                raise
     finally:
         _slots.release()
 

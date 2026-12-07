@@ -9,6 +9,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -417,6 +418,85 @@ class LifecycleTest(EngineTest):
                 self.assertEqual(loops(), [])
 
         asyncio.run(go())
+
+    def test_a_cancelled_request_keeps_its_slot_and_lease_until_the_thread_ends(self):
+        started, finish = threading.Event(), threading.Event()
+
+        class Slow(FakeBackend):
+            def transcribe(self, *args, **kwargs):
+                started.set()
+                finish.wait(5)
+                return super().transcribe(*args, **kwargs)
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            request = asyncio.create_task(stt_server.run_transcription(np.zeros(1600, np.float32), 16000, None, False))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                await asyncio.sleep(0.05)
+                # The thread still runs on the backend: its slot and lease are still held, so nothing can unload it.
+                self.assertEqual(m.active, 1)
+                self.assertTrue(stt_server._slots.locked())
+                self.assertFalse(await m.unload())
+                self.assertFalse(request.done())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertEqual(m.active, 0)
+            self.assertFalse(stt_server._slots.locked())
+            self.assertEqual(len(self.backend.calls), 1)
+
+        with mock.patch.object(stt_server, "backend_factory", Slow):
+            asyncio.run(go())
+
+    def test_a_failing_free_still_detaches_the_backend_and_the_next_lease_builds_a_fresh_one(self):
+        class BadFree(FakeBackend):
+            def free(self):
+                super().free()
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            await m.ensure_loaded()
+            broken = self.backend
+            await m.unload()
+            self.assertIsNone(m.backend)
+            self.assertNotIn(m.state, (stt_server.ModelState.GPU, stt_server.ModelState.CPU))
+            async with m.lease() as backend:
+                self.assertIsNot(backend, broken)
+            self.assertEqual(len(FakeBackend.instances), 2)
+
+        with mock.patch.object(stt_server, "backend_factory", BadFree):
+            asyncio.run(go())
+
+    def test_a_failed_move_to_ram_frees_the_backend_and_the_eviction_loop_ends_cleanly(self):
+        class BadMove(FakeBackend):
+            def to_cpu(self):
+                raise RuntimeError("CUDA error: out of memory")
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu, m.keep_alive_cpu = 0.01, 60
+            with mock.patch.object(stt_server, "DEVICE", "cuda"):
+                async with m.lease():
+                    pass
+                for _ in range(100):
+                    if "free" in self.backend.events:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.backend.events, ["load", "free"])
+            self.assertIsNone(m.backend)
+            self.assertTrue(m._evict_task.done())
+            self.assertIsNone(m._evict_task.exception())
+
+        with mock.patch.object(stt_server, "backend_factory", BadMove):
+            asyncio.run(go())
 
 
 class AdminAuthTest(EngineTest):
