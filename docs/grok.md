@@ -105,6 +105,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_API_BASE` | `https://api.x.ai/v1` | |
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
+| `GROK_MAX_AUDIO_S` | `1800` | Most audio `/synthesise` holds in memory from one xAI reply; past it the request is a `502` |
 | `GROK_TIMEOUT_S` | `120` | One xAI call |
 | `GROK_KEEPALIVE_S` | `300` | How long an idle connection to xAI is kept for the next request. Requests share a pool of connections, so only the first one after an idle spell pays for DNS and TLS |
 | `GROK_CONCURRENCY` | `8` | xAI calls in flight |

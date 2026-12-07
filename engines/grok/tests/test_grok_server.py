@@ -163,6 +163,15 @@ def test_synthesise_stores_a_wav_and_serves_it(xai, client):
     assert "optimize_streaming_latency" not in xai.bodies("/v1/tts")[0]
 
 
+def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, client, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "MAX_PCM_BYTES", 8, raising=False)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:6], PCM[6:]])  # 12 bytes
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 502 and "more than" in r.json()["error"]
+    assert list(tmp_path.glob("*.wav")) == []
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
     (tmp_path / "secret.txt").write_text("x")
     for name in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):
