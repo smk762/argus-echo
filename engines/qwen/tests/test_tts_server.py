@@ -26,6 +26,18 @@ from argus_cortex import ModelState  # noqa: E402
 from tts_server import TTSModelManager  # noqa: E402
 
 
+def _wav(seconds: float = 4.0, sr: int = 24000) -> bytes:
+    """A real WAV clip: /clone-voice decodes the upload before it takes the per-id lock."""
+    import io
+
+    import numpy as np
+    import soundfile as sf
+
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(int(seconds * sr), dtype="float32"), sr, format="WAV")
+    return buf.getvalue()
+
+
 class FakeInner:
     def __init__(self):
         self.device = "cuda:0"
@@ -349,7 +361,7 @@ class CloneVoiceTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         self.client = TestClient(tts_server.app)
-        self.files = {"audio": ("a.wav", b"RIFF0000", "audio/wav")}
+        self.files = {"audio": ("a.wav", _wav(), "audio/wav")}
 
     def _post(self, **data):
         return self.client.post("/clone-voice", files=self.files, data=data)
@@ -401,7 +413,7 @@ class CloneVoiceTests(unittest.TestCase):
             return {"voice_clone_id": s3_key}
 
         async def run():
-            files = {"audio": ("a.wav", b"RIFF0000", "audio/wav")}
+            files = {"audio": ("a.wav", _wav(), "audio/wav")}
             import httpx
 
             transport = httpx.ASGITransport(app=tts_server.app)
