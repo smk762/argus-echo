@@ -58,21 +58,37 @@ def _module_level_fail_open(source: str) -> list[int]:
     hits: list[int] = []
 
     def walk(node: ast.AST, depth: int) -> None:
-        named = isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "_admin_open" for target in node.targets
-        )
-        annotated = (
-            isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_admin_open"
-        )
         opened = depth == 0 and isinstance(node, ast.Call) and _is_fail_open_bearer(node)
-        if named or annotated or opened:
+        if _binds_admin_open(node) or opened:
             hits.append(node.lineno)
-        nested = depth + 1 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else depth
-        for child in ast.iter_child_nodes(node):
-            walk(child, nested)
+        for field, value in ast.iter_fields(node):
+            # Only a function's body runs later: its decorators, defaults and annotations run at import.
+            inner = depth + 1 if field == "body" and isinstance(node, _FUNCTIONS) else depth
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    walk(child, inner)
 
     walk(ast.parse(source), 0)
     return hits
+
+
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _binds_admin_open(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(_names_admin_open(target) for target in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return _names_admin_open(node.target)
+    return False
+
+
+def _names_admin_open(target: ast.AST) -> bool:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_names_admin_open(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _names_admin_open(target.value)
+    return isinstance(target, ast.Name) and target.id == "_admin_open"
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
@@ -88,6 +104,36 @@ def test_no_module_level_fail_open_admin_bearer() -> None:
     # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
     hits = _module_level_fail_open(Path(tts_server.__file__).read_text())
     assert hits == [], hits
+
+
+#: Sources the guard must flag: import-time code around a function, and every way to bind `_admin_open`.
+_FAIL_OPEN = {
+    "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
+    "async def x():\n    pass\n",
+    "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "kw-only default": "async def x(*, _=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "return annotation": "def x() -> bearer('K', open_when_unset=True):\n    pass\n",
+    "lambda default": "f = lambda _=bearer('K', open_when_unset=True): None\n",
+    "tuple": "_admin_open, other = bearer('K'), None\n",
+    "list": "[other, _admin_open] = None, bearer('K')\n",
+    "starred": "*_admin_open, other = bearer('K'), None\n",
+    "augmented": "_admin_open |= True\n",
+    "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+}
+
+#: Sources it must pass: the call is made when a request arrives, not at import.
+_CLOSED = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
+    "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+}
+
+
+def test_the_fail_open_guard_sees_import_time_code_and_every_binding() -> None:
+    for case, source in _FAIL_OPEN.items():
+        assert _module_level_fail_open(source), case
+    for case, source in _CLOSED.items():
+        assert _module_level_fail_open(source) == [], case
 
 
 if __name__ == "__main__":
