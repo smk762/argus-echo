@@ -527,6 +527,131 @@ def test_a_stream_whose_client_left_while_it_waited_generates_nothing(speaking, 
     assert mgr.active == 0 and not xs._rng_gate._exclusive
 
 
+# ── how a stream ends ────────────────────────────────────────────────────────
+
+
+async def _until_released(mgr):
+    for _ in range(200):  # the producer thread hands the lease back through the loop
+        if mgr.active == 0 and not xs._rng_gate._exclusive and not xs._rng_gate._shared:
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+def _asgi(body: bytes = b'{"text": "hi"}'):
+    msgs = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if msgs:
+            return msgs.pop(0)
+        await asyncio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    return {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "method": "POST"}, receive
+
+
+def test_a_stream_that_fails_after_its_200_is_aborted_not_ended_cleanly(speaking, mgr, torch_calls):
+    """Truncated audio must not look complete: the body is never finished (no more_body=False), so the server
+    drops the connection and the client sees an incomplete chunked body."""
+
+    def failing(*args, **kwargs):
+        yield np.zeros(4, dtype=np.float32)
+        raise RuntimeError("generation broke")
+
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        mgr._model.inference_stream = failing
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A", seed=2))
+        scope, receive = _asgi()
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        with pytest.raises(xs.StreamAborted, match="generation broke"):
+            await response(scope, receive, send)
+        bodies = [m for m in sent if m["type"] == "http.response.body"]
+        assert b"".join(m.get("body", b"") for m in bodies) == bytes(16)  # the one chunk it made went out
+        assert not any(m.get("more_body") is False for m in bodies)  # but the body was never finished
+        assert await _until_released(mgr)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_stream_whose_client_stalled_is_aborted(speaking, mgr, torch_calls, monkeypatch):
+    monkeypatch.setattr(xs, "_STREAM_QUEUE_MAX", 2)
+    monkeypatch.setattr(xs, "_STREAM_PUT_POLL_S", 0.01)
+    monkeypatch.setattr(xs, "_STREAM_STALL_TIMEOUT_S", 0.2)
+
+    def endless(*args, **kwargs):
+        while True:
+            yield np.zeros(4, dtype=np.float32)
+
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        mgr._model.inference_stream = endless
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A"))
+        assert await _until_released(mgr)  # the producer gave up on the client that took nothing
+        got = []
+        with pytest.raises(xs.StreamAborted):
+            async for chunk in response.body_iterator:
+                got.append(chunk)
+        assert len(got) == 2  # what was queued, then the abort, not a clean end
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_complete_stream_still_ends_cleanly(speaking, mgr, torch_calls):
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A"))
+        scope, receive = _asgi()
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await response(scope, receive, send)
+        assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+        assert await _until_released(mgr)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_client_gone_before_the_body_is_iterated_frees_the_lease_and_sampler(speaking, mgr, torch_calls):
+    """The body generator never starts when sending the headers fails, so its finally can't stop the producer;
+    the response must, or the lease and a seeded stream's sampler are held for the stall timeout."""
+    produced = []
+
+    def endless(*args, **kwargs):
+        while True:
+            produced.append(1)
+            yield np.zeros(4, dtype=np.float32)
+
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        mgr._model.inference_stream = endless
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A", seed=5))
+        assert response.status_code == 200 and mgr.active == 1 and xs._rng_gate._exclusive
+        scope, receive = _asgi()
+
+        async def send(message):
+            raise OSError("connection reset by peer")  # gone as the 200 went out
+
+        with pytest.raises(Exception):
+            await response(scope, receive, send)
+        assert await _until_released(mgr)  # within 2 s, not XTTS_RNG_WAIT_S (60 s)
+        n = len(produced)
+        await asyncio.sleep(0.1)
+        assert len(produced) == n  # and it stopped generating
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
 # ── weights fingerprint ──────────────────────────────────────────────────────
 
 # The worked example in docs/api.md ("Weights fingerprint"): keep the two in step.
