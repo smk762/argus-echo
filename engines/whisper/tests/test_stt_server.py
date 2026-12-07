@@ -453,6 +453,40 @@ class LifecycleTest(EngineTest):
         with mock.patch.object(stt_server, "backend_factory", Slow):
             asyncio.run(go())
 
+    def test_a_cancelled_upload_keeps_its_decode_slot_until_the_decode_thread_ends(self):
+        # Otherwise clients that hang up mid-decode run more than STT_MAX_DECODES decodes (and ffmpegs) at once.
+        from starlette.datastructures import UploadFile
+
+        started, finish = threading.Event(), threading.Event()
+        real_decode = stt_server.decode_audio_bytes
+
+        def slow_decode(data):
+            started.set()
+            finish.wait(5)
+            return real_decode(data)
+
+        async def go():
+            upload = UploadFile(io.BytesIO(wav()), filename="clip.wav")
+            request = asyncio.create_task(stt_server.transcribe(upload, None, False, None))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                await asyncio.sleep(0.05)
+                self.assertTrue(stt_server._intake.locked())  # the decode still runs: its slot is still taken
+                self.assertFalse(request.done())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertFalse(stt_server._intake.locked())
+
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)),
+            mock.patch.object(stt_server, "decode_audio_bytes", slow_decode),
+        ):
+            asyncio.run(go())
+
     def test_a_failing_free_still_detaches_the_backend_and_the_next_lease_builds_a_fresh_one(self):
         class BadFree(FakeBackend):
             def free(self):

@@ -506,6 +506,24 @@ class Busy(Exception):
     pass
 
 
+async def to_thread_to_the_end(fn: Callable[..., Any], *args: Any) -> Any:
+    """``asyncio.to_thread``, except that a cancelled caller still waits for the thread to end before it re-raises.
+
+    A thread can't be stopped, so a caller holding a permit for the work (an _intake or _slots permit, a lease) must
+    not give it back while the thread still runs: repeated cancellations would run more threads than the permit
+    bounds, or put another request (or an unload) on the backend beside it."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled():
+            work.exception()  # retrieved: the caller was cancelled and has no use for it
+        raise
+
+
 async def run_transcription(
     samples: np.ndarray, rate: int, language: str | None, word_timestamps: bool, *, vad_filter: bool = False
 ) -> dict:
@@ -516,20 +534,8 @@ async def run_transcription(
         raise Busy() from None
     try:
         async with mgr.lease() as backend:
-            work = asyncio.ensure_future(
-                asyncio.to_thread(backend.transcribe, samples, rate, language, word_timestamps, vad_filter)
-            )
-            try:
-                return await asyncio.shield(work)
-            except asyncio.CancelledError:
-                # A thread can't be stopped: keep the slot and the lease until it really ends, or another request
-                # (or an unload) would run on the backend beside it.
-                while not work.done():
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.wait({work})
-                if not work.cancelled():
-                    work.exception()  # retrieved: the caller was cancelled and has no use for it
-                raise
+            # The slot and the lease are kept until the thread really ends, even when this request is cancelled.
+            return await to_thread_to_the_end(backend.transcribe, samples, rate, language, word_timestamps, vad_filter)
     finally:
         _slots.release()
 
@@ -592,7 +598,7 @@ async def transcribe(
         # WAV/FLAC through open_audio; anything else (a browser's webm/opus recording, mp3, ...) through ffmpeg,
         # reading only the audio (a pipe, or a private temp file for MP4) and only with a demuxer in
         # STT_INPUT_FORMATS, as /transcriptions does.
-        samples, rate = await asyncio.to_thread(decode_audio_bytes, data)
+        samples, rate = await to_thread_to_the_end(decode_audio_bytes, data)
     except TooLarge as exc:
         return _error(413, str(exc))
     except BadInput as exc:
@@ -794,9 +800,11 @@ async def transcriptions(request: Request):
         if req.audio_url:
             data = await fetch_audio_url(req.audio_url)
         else:
-            data = await asyncio.to_thread(decode_base64, req.audio_base64, MAX_UPLOAD_BYTES, what="audio_base64")
+            data = await to_thread_to_the_end(
+                functools.partial(decode_base64, req.audio_base64, MAX_UPLOAD_BYTES, what="audio_base64")
+            )
         req = None  # drop the base64 text before decoding
-        samples, rate = await asyncio.to_thread(decode_audio_bytes, data)
+        samples, rate = await to_thread_to_the_end(decode_audio_bytes, data)
     except AudioURLError as exc:
         return _error(exc.status, exc.message)
     except TooLarge as exc:
