@@ -93,7 +93,10 @@
   the suite-wide `ARGUS_WHISPER_URL` (environment or suite file). An empty `MISO_STT_URL` used to mean "no
   transcription"; it now falls through to `ARGUS_WHISPER_URL`, so a host that sets that name gets `/clone-voice`
   transcripts from it (and a `502`/`503`/`504` when it fails) without setting anything for Miso. `MISO_STT_URL=off`
-  keeps transcription off. A value that is not an absolute `http(s)` URL now stops Miso at startup, naming the
+  keeps transcription off. **Migration:** this changes where voice audio goes. On a host that sets
+  `ARGUS_WHISPER_URL` (environment or suite file) and left `MISO_STT_URL` empty, upgrading starts sending the
+  reference clips of every `/clone-voice` with an empty `reference_text` to that engine; set `MISO_STT_URL=off` to
+  keep them on the Miso host. A value that is not an absolute `http(s)` URL now stops Miso at startup, naming the
   variable, instead of failing on the first clone.
 - compose: a Wyoming bridge whose `WYOMING_*_ENGINE_URL` is unset uses the engine's suite-wide URL when the shell
   or `.env` sets it (`ARGUS_XTTS_URL`, `ARGUS_MISO_URL`, `ARGUS_TTS_URL` for Qwen, `ARGUS_WHISPER_URL`), then the
