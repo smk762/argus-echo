@@ -2032,6 +2032,10 @@ async def synthesise(req: SynthesiseRequest):
 # ── POST /synthesise/stream ───────────────────────────────────────────────────
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest):
     """Stream raw 24 kHz mono float32 PCM (pcm_f32le) with low first-byte latency.
@@ -2049,6 +2053,12 @@ async def synthesise_stream(req: SynthesiseRequest):
 
     ``context`` (optional) is a list of previous utterances: their text plus
     the base64 of the bytes this endpoint returned for them.
+
+    A stream that fails after the 200 headers (a generation error, the
+    generation deadline, or no chunk within MISO_STREAM_CHUNK_TIMEOUT_S) is
+    aborted: the connection closes without the chunked body's terminator, so a
+    client sees an incomplete response, never a clean EOF on truncated audio
+    (which it might otherwise send back as ``context``).
     """
     import threading
 
@@ -2125,7 +2135,7 @@ async def synthesise_stream(req: SynthesiseRequest):
                                 "miso_generation_timeout", request_id=request_id,
                                 endpoint="stream", limit_s=round(limit_s, 1),
                             )
-                            _offer(SENTINEL)
+                            _offer(StreamAborted(f"generation exceeded its {limit_s:.1f}s deadline"))
                             return
                         if not _offer(chunk.astype("<f4", copy=False).tobytes()):
                             return
@@ -2145,12 +2155,15 @@ async def synthesise_stream(req: SynthesiseRequest):
                         "miso_generation_timeout", request_id=request_id, endpoint="stream",
                         reason="no_chunk", waited_s=STREAM_CHUNK_TIMEOUT_S,
                     )
-                    break
+                    raise StreamAborted(f"no chunk within {STREAM_CHUNK_TIMEOUT_S}s") from None
                 if item is SENTINEL:
                     break
                 if isinstance(item, Exception):
-                    logger.error("miso_stream_failed", request_id=request_id, error=str(item), exc_info=item)
-                    break
+                    if not isinstance(item, StreamAborted):
+                        logger.error("miso_stream_failed", request_id=request_id, error=str(item), exc_info=item)
+                    # Raising after the headers aborts the response: the client sees an
+                    # incomplete chunked body, not a clean end of truncated audio.
+                    raise StreamAborted(str(item)) from item
                 yield item
         finally:
             # No awaits here: under a disconnect they would be cancelled again.
