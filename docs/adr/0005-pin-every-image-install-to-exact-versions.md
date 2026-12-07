@@ -46,12 +46,23 @@ fixed stack, so it raised this in its review of #30 (#32).
   (#32, #43).
 - Bad: upgrading torch, argus-cortex or coqui-tts is now an explicit edit to these files (#45), including the torch 2.10
   that fixes GHSA-63cw-57p8-fm3p (#45, #6).
+- Accepted risk: the pins hold torch below 2.10, which GHSA-63cw-57p8-fm3p affects (code execution through
+  `torch.load(weights_only=True)` on an untrusted checkpoint): 2.6.0 on XTTS and Qwen, whose cu124 index stops there,
+  and 2.9.1 in Miso's `uv.lock` (ADR 0004, #42). Moving them means a newer CUDA index and coqui-tts, qwen-tts and Miso
+  (moshi, torchtune) re-verified on a GPU against #30's measurement, so it isn't a constraints-file edit alone. The
+  exposed surface is what the engines still pass to `torch.load`: the stored `prompt.pt` clones they wrote to their own
+  S3 bucket, and model checkpoints from their weights source. Uploaded bytes never reach an unpickler (ADR 0004), so
+  using the advisory takes write access to an engine's bucket or weights.
 - Gap: the rule covers the XTTS, Qwen and Miso images only. Whisper pins its main libraries directly (#32), and the
   Grok, Whisper and Wyoming images aren't under the test.
 
 ## When to revisit
 
-Not recorded.
+- When a torch 2.10 or later build is available on a CUDA index the deployments' drivers support: pin it here and in
+  `uv.lock`, after re-verifying each engine on a GPU (above).
+- Before any route passes bytes the engine didn't write itself to `torch.load`, or before an engine's bucket or weights
+  source is writable by anything but that engine and its operators.
+- When a torch advisory reaches the surface above without that write access.
 
 ## Sources
 

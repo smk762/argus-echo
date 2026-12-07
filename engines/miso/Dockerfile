@@ -16,9 +16,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get install -y --no-install-recommends \
         ffmpeg libsndfile1 git build-essential curl
 
-# uv for the lockfile-driven env (pins torch==2.9.1 + the Miso deps).
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
-ENV PATH="/root/.local/bin:${PATH}"
+# uv for the lockfile-driven env (pins torch==2.9.1 + the Miso deps). Copied from astral's image at an exact
+# version and digest, never a live install script piped into sh: the build runs only the uv it names.
+COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:6b6fa841d71a48fbc9e2c55651c5ad570e01104d7a7d701f57b2b22c0f58e9b1 \
+    /uv /uvx /usr/local/bin/
 
 # Resolve the environment from the repo's pyproject/uv.lock first (better layer
 # caching), then add the server runtime deps.
