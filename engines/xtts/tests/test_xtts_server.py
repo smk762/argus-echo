@@ -30,7 +30,7 @@ class _Evil:
 
 def _saved(obj) -> bytes:
     buf = io.BytesIO()
-    torch.save(obj, buf)
+    torch.save(obj, buf)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- writes the test's inputs, the attack payload among them; the tests prove the weights_only loader refuses it
     return buf.getvalue()
 
 
