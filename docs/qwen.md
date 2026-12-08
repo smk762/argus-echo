@@ -14,7 +14,9 @@ Differences from the other engines:
 - `/synthesise/stream` streams one sentence at a time: the text is split at `.`, `!`, `?`, `…`, CJK full stops
   and blank lines (fragments under 24 characters join a neighbour), and each sentence's PCM is sent as soon as it
   is rendered. The first byte comes after the first sentence, not within it as on Miso and XTTS. The first
-  sentence is rendered before the `200`, so its errors are JSON errors; a later failure ends the stream early.
+  sentence is rendered before the `200`, so its errors are JSON errors. A later failure aborts the response: the
+  connection closes without the chunked body's terminator, so the client sees a transport error, never a clean
+  end of truncated audio (see [api.md](api.md#text-to-speech)).
   One model lease covers the whole stream. When the client disconnects no further sentence starts; the one in
   progress finishes (generation can't be interrupted) and then releases the lease. A cancelled `/synthesise`, or
   a stream cancelled before its first sentence is out, likewise keeps its lease until the render finishes. Sentences are rendered

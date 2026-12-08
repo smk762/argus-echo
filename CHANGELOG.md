@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- **Qwen and Grok abort a `/synthesise/stream` that fails after its `200`**, as Miso and XTTS do: the connection
+  closes without the chunked body's terminator, so a client sees a transport error instead of a clean end of
+  truncated audio. On every engine a stream that ends cleanly is now the whole utterance. **Migration:** a client
+  that played whatever a Qwen or Grok stream delivered now gets an incomplete-read error on a failed render; treat
+  it as a failed request.
+- Grok keeps its xAI client per event loop by the loop itself, not its `id()` (a new loop could be given a closed
+  loop's client), and releases a stream's slot and xAI response when the request is cancelled mid-close.
+- Whisper `/transcribe` takes its decode slot before it reads the upload into memory, so at most
+  `STT_MAX_DECODES` uploads are held at once; with every slot taken it answers `503` before reading.
+- XTTS `/health` still answers `503` `gpu_error` with the fault when reading its other fields fails on the broken
+  device (it was a `500` with no body).
+- The Wyoming ASR bridge answers a `Transcribe` whose `language` is not a string with a transcript (language
+  detected) instead of dropping the round, and clears the round's audio before anything can fail.
 - A pushed pre-release tag (`v0.2.0-rc1`, `v0.2.0rc1`, `v0.2.0b1`) no longer moves the images' `latest`: only a final
   `vX.Y.Z` does, on a push as on a cortex dispatch.
 

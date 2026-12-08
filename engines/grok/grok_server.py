@@ -220,6 +220,10 @@ class ApiError(Exception):
         self.status, self.message, self.retry_after = status, message, retry_after
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
 def _api_key() -> str:
     key = os.environ.get("XAI_API_KEY", "").strip()
     if not key:
@@ -233,16 +237,19 @@ def _auth() -> dict[str, str]:
 
 
 _http: httpx.AsyncClient | None = None
-_http_key: tuple | None = None
+_http_loop: asyncio.AbstractEventLoop | None = None
+_http_transport: Any = None
 
 
 def _client() -> httpx.AsyncClient:
     """The engine's one xAI client. Its pool keeps connections open for GROK_KEEPALIVE_S, so a request reuses one
     instead of paying for a DNS lookup and a TLS handshake. Rebuilt if the event loop or the transport changes (tests).
     The key is not on the client: each request sends it (``_auth``), so the pool never outlives a key change."""
-    global _http, _http_key
-    key = (id(asyncio.get_running_loop()), id(transport))
-    if _http is None or _http.is_closed or _http_key != key:
+    global _http, _http_loop, _http_transport
+    # The loop and transport themselves, not their id(): a collected loop's id can be given to the next one, and a
+    # client pooled on a closed loop would pass for this loop's. Holding them also keeps the ids from being reused.
+    loop = asyncio.get_running_loop()
+    if _http is None or _http.is_closed or _http_loop is not loop or _http_transport is not transport:
         _http = httpx.AsyncClient(
             base_url=API_BASE,
             timeout=httpx.Timeout(TIMEOUT_S, connect=10),
@@ -252,15 +259,15 @@ def _client() -> httpx.AsyncClient:
                 max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY, keepalive_expiry=KEEPALIVE_S
             ),
         )
-        _http_key = key
+        _http_loop, _http_transport = loop, transport
     return _http
 
 
 async def _close_client() -> None:
-    global _http
+    global _http, _http_loop, _http_transport
     if _http is not None and not _http.is_closed:
         await _http.aclose()
-    _http = None
+    _http = _http_loop = _http_transport = None
 
 
 def _upstream_message(body: bytes) -> str:
@@ -385,6 +392,8 @@ class _RelayResponse(StreamingResponse):
 
     A body generator's ``finally`` never runs if the generator is never started (the client goes before the headers
     are sent), so what the stream holds (a slot, an open xAI response) is released here, around the whole response.
+    ``on_close`` runs shielded: a cancelled request (a disconnect, a shutdown) would otherwise stop it at its first
+    await, and leave the slot or the response held.
     """
 
     def __init__(self, content, *, on_close, **kwargs):
@@ -395,7 +404,8 @@ class _RelayResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._on_close()
+            with anyio.CancelScope(shield=True):
+                await self._on_close()
 
 
 @asynccontextmanager
@@ -446,8 +456,11 @@ async def synthesise_stream(req: SynthesiseRequest):
                     n_bytes += cut
                     yield s16le_to_f32le(data[:cut])
         except httpx.HTTPError as exc:
-            # The 200 is sent: a failure can only end the stream early.
+            # The 200 is sent, so the status can't change. Raising aborts the response: the connection closes without
+            # the chunked body's terminator, and the client sees an incomplete response, not a clean end of truncated
+            # audio (as on Miso and XTTS). Only the error's type: its text can carry the request.
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
+            raise StreamAborted(f"xAI's stream failed: {type(exc).__name__}") from None
         finally:
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 

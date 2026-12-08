@@ -585,16 +585,14 @@ async def transcribe(
         return _error(422, str(exc))
     if mgr.state == ModelState.LOADING:
         return _error(503, "model loading", retry_after=10)
-    try:
-        data = await read_upload(audio, MAX_UPLOAD_BYTES, what="audio")
-    except TooLarge as exc:
-        return _error(413, str(exc))
-    except BadInput as exc:
-        return _error(400, str(exc))
-    # At most MAX_DECODES decodes at once, across both routes (see _intake).
+    # At most MAX_DECODES requests hold their audio in memory and decode at once, across both routes (see _intake).
+    # Taken before the upload is read: read_upload copies up to MAX_UPLOAD_BYTES into memory, and any number of
+    # requests could do that at once if only the decode were bounded. (The multipart parser has already spooled the
+    # body to disk, so a slow sender holds no permit.)
     if not await take_intake():
         return _error(503, DECODE_BUSY, retry_after=5)
     try:
+        data = await read_upload(audio, MAX_UPLOAD_BYTES, what="audio")
         # WAV/FLAC through open_audio; anything else (a browser's webm/opus recording, mp3, ...) through ffmpeg,
         # reading only the audio (a pipe, or a private temp file for MP4) and only with a demuxer in
         # STT_INPUT_FORMATS, as /transcriptions does.

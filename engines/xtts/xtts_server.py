@@ -2613,7 +2613,20 @@ async def _health_unready() -> Optional[dict]:
     bodies XTTS has always sent, not ServiceHealth. A fault is never cleared, so it wins over a later load: a worker
     whose GPU died must read as "needs a restart", not as one to wait for."""
     if _gpu_fault is not None:
-        return {"status": "gpu_error", "capabilities": ["tts"], **await _health_fields(), "error": _gpu_fault}
+        try:
+            fields = await _health_fields()
+        except Exception as exc:
+            # The fields read the device the fault broke. A failure there must not turn this 503 into a bodiless
+            # 500: argus-proof reads "gpu_error" and the fault. What needs no device is still sent.
+            logger.warning("xtts_health_fields_failed", error=str(exc))
+            fields = {
+                "engine": "xtts-v2",
+                "languages": sorted(set(ISO_TO_XTTS.values())),
+                "honoured_fields": list(HONOURED_FIELDS),
+                "model": XTTS_MODEL,
+                "device": DEVICE,
+            }
+        return {"status": "gpu_error", "capabilities": ["tts"], **fields, "error": _gpu_fault}
     if _mgr.state == ModelState.LOADING:
         return {"status": "loading"}
     return None

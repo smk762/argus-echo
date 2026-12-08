@@ -1638,6 +1638,10 @@ def _split_sentences(text: str) -> list[str]:
     return sentences or [text]
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
 class _SentenceStream:
     """The body of one ``/synthesise/stream`` response: the first sentence's PCM
     (already rendered), then each following sentence as soon as it is rendered.
@@ -1697,21 +1701,23 @@ class _SentenceStream:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    # The 200 is already out: all we can do is end the stream early.
+                    # The 200 is already out, so the status can't change. Raising aborts the response: the
+                    # connection closes without the chunked body's terminator, and the client sees an incomplete
+                    # response, not a clean end of truncated audio (as on Miso and XTTS).
                     logger.error(
                         "tts_stream_failed", request_id=self._request_id, sentence=i, error=str(exc), exc_info=True
                     )
-                    return
+                    raise StreamAborted(f"sentence {i} failed: {exc}") from exc
                 self._inflight = None
                 pcm = _to_pcm(audio_arrays, sample_rate, self._request_id, text)
                 if isinstance(pcm, JSONResponse):
-                    return
+                    raise StreamAborted(f"sentence {i} gave no audio")  # _to_pcm logged why
                 audio, rate = pcm
                 if rate != self.sample_rate:
                     logger.error(
                         "tts_stream_rate_changed", request_id=self._request_id, rate=rate, expected=self.sample_rate
                     )
-                    return
+                    raise StreamAborted(f"sentence {i} came at {rate} Hz, the stream is {self.sample_rate} Hz")
                 yield audio.tobytes()
         finally:
             self.close()
@@ -1761,7 +1767,9 @@ async def synthesise_stream(req: SynthesiseRequest):
     The text is split into sentences, and each sentence's PCM is sent as soon as
     it is rendered. The first sentence is rendered before the ``200``, so every
     error up to and including it (validation, loading, out of memory) is a JSON
-    error; a later failure can only end the stream early. Argus-mask ``POST
+    error. A later failure aborts the response, as Miso's and XTTS's do: the
+    connection closes without the chunked body's terminator, so a client sees an
+    incomplete response, never a clean end of truncated audio. Argus-mask ``POST
     /speak`` reads ``X-Sample-Rate``, ``X-Audio-Format`` and ``X-Channels`` and
     then the body. One model lease covers the whole stream.
     """
