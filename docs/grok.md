@@ -61,7 +61,8 @@ accepted and ignored.
 ### Errors
 
 Errors from xAI become contract answers before any audio is sent. Once the `200` has gone out, a failure can only
-end the stream early.
+end the stream early: the engine aborts the response (the connection closes without the chunked body's terminator),
+so the client sees a transport error, never a clean end of truncated audio.
 
 | Cause | Answer |
 | --- | --- |

@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import anyio  # noqa: E402
 import grok_server as gs  # noqa: E402
 import httpx  # noqa: E402
 import numpy as np  # noqa: E402
@@ -173,6 +174,9 @@ def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, 
 
 
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
+    assert gs.DATA_DIR == tmp_path  # the 404s below are the name check's, not a media root that is somewhere else
+    (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
+    assert client.get("/media/" + "a" * 32 + ".wav").content == b"RIFF"
     (tmp_path / "secret.txt").write_text("x")
     for name in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):
         assert client.get(f"/media/{name}").status_code == 404
@@ -440,3 +444,92 @@ def test_requests_share_one_client_and_a_new_key_needs_no_restart(xai, monkeypat
     assert len(built) == 1 and built[0].keepalive_expiry == gs.KEEPALIVE_S
     assert [r.headers["authorization"] for r in xai.seen] == [f"Bearer {KEY}", f"Bearer {KEY}", "Bearer rotated-key"]
     assert shared.is_closed and gs._http is None  # the lifespan closes the pool on shutdown
+
+
+def test_a_new_event_loop_gets_a_new_client_even_when_its_id_is_reused(xai, monkeypatch):
+    # CPython can give a collected loop's id() to the next loop. Keyed on the id, the cache would hand the new loop
+    # a client whose pooled connections belong to the closed one; every id is made equal here to force that case.
+    monkeypatch.setattr(gs, "id", lambda _obj: 1, raising=False)
+
+    async def get():
+        return gs._client()
+
+    first = asyncio.run(get())
+    second = asyncio.run(get())
+    assert second is not first
+
+
+def test_on_close_runs_to_the_end_when_the_request_is_cancelled(xai):
+    # A cancelled request (a disconnect, a shutdown) is still cancelled inside the finally: an on_close that awaits
+    # must be shielded, or it stops at its first checkpoint and the slot or xAI's response stays held.
+    done = []
+
+    async def on_close():
+        await anyio.sleep(0)  # a checkpoint, as a real aclose() has
+        done.append(True)
+
+    async def body():
+        yield b"x"
+
+    async def receive():
+        await anyio.sleep_forever()
+
+    async def send(message):
+        pass
+
+    async def run():
+        response = gs._RelayResponse(body(), on_close=on_close)
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await response({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, send)
+
+    asyncio.run(run())
+    assert done == [True]
+
+
+def test_a_stream_xai_cuts_after_the_200_is_aborted_not_ended_cleanly(xai):
+    # The 200 is out, so the only signal left is the transport: the app raises, the server closes the connection
+    # without the chunked body's terminator, and the client can't take truncated audio for a complete stream.
+    tracked = _TrackedStream(parts=(PCM,), fail=httpx.ReadError("connection dropped"))
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(200, stream=tracked)
+    body = json.dumps({"text": "a"}).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/synthesise/stream",
+        "raw_path": b"/synthesise/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    inbox = [{"type": "http.request", "body": body, "more_body": False}]
+    sent: list[dict] = []
+    raised: list[BaseException] = []
+
+    async def receive():
+        if inbox:
+            return inbox.pop(0)
+        await anyio.sleep_forever()
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        try:
+            await gs.app(scope, receive, send)
+        except Exception as exc:
+            raised.append(exc)
+        await gs._close_client()
+
+    asyncio.run(run())
+    assert sent[0]["status"] == 200
+    bodies = [m for m in sent if m["type"] == "http.response.body"]
+    assert b"".join(m["body"] for m in bodies) and all(m.get("more_body") for m in bodies)  # audio, then no end
+    assert len(raised) == 1 and "StreamAborted" in repr(raised[0])
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+    assert tracked.closed

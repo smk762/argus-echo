@@ -232,14 +232,18 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(c.kwargs["voice_clone_prompt"] is prompt for c in base.generate_voice_clone.call_args_list))
         self.assertEqual(len(out.chunks), 3)
 
-    async def test_a_later_failure_ends_the_stream_early(self):
+    async def test_a_later_failure_aborts_the_stream_not_ends_it_cleanly(self):
+        # The 200 is out, so the only signal left is the transport: the app raises, the server closes the connection
+        # without the chunked body's terminator, and the client can't take truncated audio for a complete stream.
         custom = FakeCustom(fail_on={2: RuntimeError("boom")})
         mgr = self._use(custom)
         out = Collector()
         with mock.patch.object(tts_server, "logger") as log:
-            await _post({"text": TEXT, "speaker": "ryan"}, out, asyncio.Event())
+            with self.assertRaises(tts_server.StreamAborted):
+                await _post({"text": TEXT, "speaker": "ryan"}, out, asyncio.Event())
         self.assertEqual(out.status, 200)
         self.assertEqual(len(out.chunks), 1)
+        self.assertFalse(out.ended)  # no final empty body message: the stream was not ended
         self.assertEqual(custom.texts, [S1, S2])  # sentence 3 never started
         self.assertIn("tts_stream_failed", [c.args[0] for c in log.error.call_args_list])
         self.assertEqual(mgr._in_use, 0)

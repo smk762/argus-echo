@@ -63,6 +63,21 @@ def test_a_gpu_fault_is_still_503_gpu_error_with_every_field(client, monkeypatch
     assert FIELDS_BEFORE_SERVICE_HEALTH <= set(body)
 
 
+def test_a_gpu_fault_is_still_503_gpu_error_when_the_health_fields_cannot_be_read(client, monkeypatch):
+    # The fields read the device the fault broke; if that read fails too, argus-proof still gets its body, not a 500.
+    monkeypatch.setattr(xs, "_gpu_fault", "CUDA error: device-side assert triggered")
+
+    def broken():
+        raise RuntimeError("CUDA error: unspecified launch failure")
+
+    monkeypatch.setattr(xs, "_resident_gpu", broken)
+    r = client.get("/health")
+    assert r.status_code == 503
+    body = r.json()
+    assert (body["status"], body["error"]) == ("gpu_error", "CUDA error: device-side assert triggered")
+    assert (body["capabilities"], body["engine"]) == (["tts"], "xtts-v2")
+
+
 def test_a_gpu_fault_is_reported_while_the_model_reloads(client, monkeypatch):
     # The fault outlives the model: after an unload the next request reloads it, and /health must still say gpu_error.
     monkeypatch.setattr(xs, "_gpu_fault", "CUDA error: device-side assert triggered")
