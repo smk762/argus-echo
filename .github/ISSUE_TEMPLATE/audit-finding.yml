@@ -21,7 +21,7 @@ body:
     attributes:
       label: Finding class
       description: "The class of mistake (ai-code-auditor config/finding_classes.yaml)"
-      options: ["workaround", "test_quality", "untrusted_instructions", "ssrf", "path_traversal", "secret_exposure", "fail_open", "info_leak", "injection", "unbounded_resource", "missing_timeout", "blocking_io_async", "race_condition", "resource_leak", "data_integrity", "silent_failure", "stale_state", "unhandled_error", "missing_validation", "licence_violation", "logic_error", "other / unsure"]
+      options: ["workaround", "test_quality", "untrusted_instructions", "debug_print", "ssrf", "path_traversal", "secret_exposure", "fail_open", "info_leak", "injection", "unbounded_resource", "missing_timeout", "blocking_io_async", "race_condition", "resource_leak", "data_integrity", "silent_failure", "stale_state", "undecodable_input", "unhandled_error", "missing_validation", "licence_violation", "logic_error", "other / unsure"]
   - type: input
     id: evidence
     attributes:

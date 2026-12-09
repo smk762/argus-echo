@@ -8,10 +8,10 @@ alwaysApply: true
 
 Do not wait for a pasted brief — fetch the audit packs for `argus-echo` yourself.
 
-The audit API base URL is `$AI_AUDIT_PUBLIC_BASE_URL`, from your environment (set for Claude Code in
-the `env` block of `~/.claude/settings.json`, beside the token) or else the Argus suite file
-`~/.config/argus/suite.env` (`python -m argus_cortex.settings` says which file is in use and what it
-sets, never a value). It is not kept in this repo's `.env`. In neither place? Ask the user; don't guess.
+The audit API base URL is `$AI_AUDIT_PUBLIC_BASE_URL`, from your environment (Claude Code sets it,
+beside your agent token) or else the Argus suite file `~/.config/argus/suite.env` or `/etc/argus/suite.env` (`python -m argus_cortex.settings`
+says which file is in use and what it sets, never a value). It is not kept in this repo's `.env`. In
+neither place? Ask the user; don't guess, and don't open settings or env files to find it.
 
 1. **Bundle (one call):** `GET $AI_AUDIT_PUBLIC_BASE_URL/audit/packs/bundle?repo=argus-echo`
    (world model + ranked specialist packs + token-capped `briefs_markdown`;
@@ -19,8 +19,16 @@ sets, never a value). It is not kept in this repo's `.env`. In neither place? As
    CLI equivalent: `ai-audit packs --bundle --repo argus-echo`.
 2. **Claim** the specialist pack you pick:
    `POST $AI_AUDIT_PUBLIC_BASE_URL/audit/packs/<id>/status` `{"status":"claimed"}`
-   (send `X-API-Token: $AI_AUDIT_API_TOKEN`; the token is in your environment, set for Claude Code
-   in `~/.claude/settings.json`. If it is empty or you get a 401, ask the user; don't search env files).
+   (send `X-API-Token: $AI_AUDIT_AGENT_TOKEN`, your own agent token, from your environment; the shared
+   people-and-CLI token is not for agents. It must be the token of the model you are running as: the answer's
+   `attribution.agent` names who is credited. If it is empty or credits another model, read only your model's
+   line from the Argus suite file (your own first, then `/etc/argus/suite.env`):
+   `export AI_AUDIT_AGENT_TOKEN="$(sed -n 's/^AUDIT_WORK_OPUS=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/argus/suite.env" /etc/argus/suite.env 2>/dev/null | head -n 1 | tr -d "\"'")"; [ -n "$AI_AUDIT_AGENT_TOKEN" ] || { echo 'no AUDIT_WORK_OPUS in the Argus suite file' >&2; false; }`
+   (`AUDIT_WORK_SONNET`, `AUDIT_WORK_HAIKU` or `AUDIT_WORK_FABLE` on those models);
+   never print it or source the whole file. If that fails or you get a 401, stop and say so,
+   never work under another model's token, and ask the user for an agent token (`ai-audit agent-token add --agent <tool>:<model> --scope work`);
+   don't open settings or env files to find it.
+   Send it only to an `https://` base or to localhost, never over plain `http://` to another host).
 3. **Fix:** `ai-audit repair --pack-id <id>` (agent-composer repair loop; fetches the pack for you;
    HTTP: `POST http://127.0.0.1:9150/api/repair/run` `{"pack_id":"<id>","mode":"review"}`),
    or read `GET $AI_AUDIT_PUBLIC_BASE_URL/audit/packs/<id>` / `.../brief` and implement it yourself.
@@ -37,10 +45,10 @@ sets, never a value). It is not kept in this repo's `.env`. In neither place? As
    `Agent: <tool>:<model>` unless your `Co-Authored-By:` line already names you (Claude Code, Cursor).
    `GET $AI_AUDIT_PUBLIC_BASE_URL/audit/pr-summary?packs=<id>,<id>&evidence=<kind>&agent=<tool>:<model>` returns the exact trailer block and
    the table for the PR's "Audit packs" section. A revert then maps to exactly those packs.
-6. **PR:** Push the branch and open a PR into dev without asking (never main), with the pr-summary markdown in its "Audit packs" section. Open it as a draft when the change touches auth, secrets, migrations or data deletion. Then take it to a result by the house rules at GET /audit/house-rules on the audit API: watch CI, fix red or label it needs-human with the reason and the way past it, resolve conflicts without asking, and merge only where GET /audit/autonomy/decide says auto_merge.
+6. **PR:** Push the branch and open a PR into dev without asking (never main), with the pr-summary markdown in its "Audit packs" section. Open it ready for review; open it as a draft only when the change touches auth, secrets, migrations, data deletion or another sensitive area, or when it waits on something (a test that can't run yet, evidence still unverified), and say in its body what it waits for. Then take it to a result by the house rules at GET /audit/house-rules on the audit API: watch CI, fix red or label it needs-human with the reason and the way past it, resolve conflicts without asking, and merge only where GET /audit/autonomy/decide says auto_merge.
 
 **Stuck?** If the pack is wrong, can't be reproduced, or you're blocked, say so before moving on:
-`POST $AI_AUDIT_PUBLIC_BASE_URL/audit/packs/<id>/feedback` `{"category":"false_positive|cant_reproduce|blocked_by_env|too_big|unclear|other","message":"<what you saw and tried>","agent":"<tool>:<model>"}`.
+`POST $AI_AUDIT_PUBLIC_BASE_URL/audit/packs/<id>/feedback` `{"category":"false_positive|cant_reproduce|blocked_by_env|blocked_on_repo|too_big|unclear|other","message":"<what you saw and tried>","agent":"<tool>:<model>"}`.
 It never changes the pack's status (release your claim separately); the next agent sees it in the brief.
 
 **Guard tasks:** a `pack-class-<class>` pack eliminates a whole class of finding with one guard
