@@ -67,12 +67,15 @@ import httpx
 import numpy as np
 import structlog
 from argus_cortex import settings as suite_settings
+from argus_cortex.auth import check_bearer
 from argus_cortex.fs import PathRefused, safe_join, safe_name
 from argus_cortex.limits import TooLarge, read_upload
 from argus_cortex.service import DependencyCheck, install_health
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import HTTPConnection
 
 logger = structlog.get_logger()
 
@@ -686,7 +689,79 @@ CLONE_FORBIDDEN = (
 )
 
 
-@app.post("/clone-voice")
+# ── Clone routes: named consumer tokens ──────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
+# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
+# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
+# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
+# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
+_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
+_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CLONE_TOKEN_MIN_LEN = 16
+_clone_tokens_warned: set[str] = set()
+
+
+def _clone_insecure() -> bool:
+    # Value check, not presence: blank or anything but 1/true/yes stays closed.
+    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _clone_tokens() -> list[tuple[str, str]]:
+    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
+    listed earlier; each is warned about once, by its position, never its content."""
+    pairs: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    for number, entry in enumerate(entries, start=1):
+        name, sep, token = entry.partition(":")
+        problem = None
+        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
+            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
+        elif token in taken:
+            problem = "its token is already another entry's"
+        if problem:
+            if f"{number}:{problem}" not in _clone_tokens_warned:
+                _clone_tokens_warned.add(f"{number}:{problem}")
+                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+            continue
+        taken.add(token)
+        pairs.append((name, token))
+    return pairs
+
+
+async def _clone_consumer(conn: HTTPConnection) -> str | None:
+    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    route = f"{conn.scope.get('method', '')} {conn.url.path}"
+    tokens = _clone_tokens()
+    if not tokens:
+        if _clone_insecure():
+            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
+            return None
+        raise StarletteHTTPException(
+            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+        )
+    header = conn.headers.get("authorization")
+    consumer = None
+    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    if consumer is None:
+        logger.warning("clone_route_refused", route=route)
+        raise StarletteHTTPException(
+            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
+        )
+    logger.info("clone_route_call", consumer=consumer, route=route)
+    return consumer
+
+
+# ── end of the clone routes' guard ───────────────────────────────────────────
+
+
+@app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
     companion_id: str = Form(...),
@@ -737,7 +812,7 @@ async def clone_voice(
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
 
-@app.delete("/clones/{voice_id}")
+@app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(voice_id: str):
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")

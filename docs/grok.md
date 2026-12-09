@@ -22,8 +22,8 @@ you set `ECHO_BIND` to a LAN address or `0.0.0.0`. Synthesis is unauthenticated 
 network you trust. Whoever can reach the port can spend up to `GROK_DAILY_CHARS` characters a day
 ([The key and login](#the-key-and-login)).
 
-The peer name is `grok` (`ARGUS_GROK_URL`). Point a client's TTS URL at `http://<host>:8145/synthesise/stream`.
-For argus-mask, set `ARGUS_GROK_URL=http://<host>:8145` in `~/.config/argus/mask-editor.env` (or the suite file).
+The peer name is `grok` (`ARGUS_GROK_URL`). Point a client's TTS URL at the engine's https front, e.g. `https://<service>.smk.dog/synthesise/stream`
+(`http://<host>:8145` only on loopback or a network you trust). For argus-mask, set `ARGUS_GROK_URL` to that base in `~/.config/argus/mask-editor.env` (or the suite file).
 The editor then offers Grok's voices from `GET /speakers` beside the default engine; it never makes Grok the
 default, because every character is billed. Leave `ARGUS_MASK_TTS_URL` on a local cloning engine (XTTS): that is
 the Voices page's make-a-voice target, and a hosted engine is refused there.
@@ -97,8 +97,9 @@ Cloning a real person's voice needs their consent, as on every engine ([api.md#s
 
 The engine authenticates as the operator's xAI team with `XAI_API_KEY` (`Authorization: Bearer`). The key is read
 for each request (a new key applies on the next request, without a restart), sent only to `GROK_API_BASE`
-(redirects aren't followed), and never logged or returned in an answer. Like every echo route, synthesis is
-unauthenticated, so **anyone who can reach port 8145 spends your xAI credit**. Two things bound that:
+(redirects aren't followed), and never logged or returned in an answer. Like every echo synthesis route,
+synthesis is unauthenticated (only `/clone-voice` and `DELETE /clones/{voice_id}` take a consumer's
+`ECHO_CLONE_TOKENS` bearer), so **anyone who can reach port 8145 spends your xAI credit**. Two things bound that:
 
 - **The bind.** Compose publishes the port on `ECHO_BIND`, `127.0.0.1` by default. Keep it on loopback or a trusted
   network, or put an authenticating gateway in front of it.

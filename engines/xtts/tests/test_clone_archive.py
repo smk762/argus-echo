@@ -113,6 +113,20 @@ def test_round_trip_through_download(env):
     assert np.array_equal(stored["gpt_cond_latent"], GPT) and np.array_equal(stored["speaker_embedding"], SPK)
 
 
+def test_the_importing_consumer_is_the_owner_whatever_the_archive_says(env, monkeypatch):
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "agent-composer:composer-token-0123456789abcdef")
+    data = _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"name": "Eve", "owner": "someone-else"})})
+    r = env.client.post(
+        "/clones/import",
+        files={"archive": ("a.zip", data, "application/zip")},
+        data={"companion_id": "eve"},
+        headers={"Authorization": "Bearer composer-token-0123456789abcdef"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["owner"] == "agent-composer"
+    assert json.loads(env.s3.objects["voice_clones/eve/meta.json"])["owner"] == "agent-composer"
+
+
 def test_a_legacy_prompt_pt_is_refused_unread(env):
     """GHSA-63cw-57p8-fm3p: torch.load(weights_only=True) on an upload can run code on torch < 2.10."""
     marker = "/tmp/xtts_archive_pwned_marker"

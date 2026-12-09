@@ -364,17 +364,22 @@ The body also carries `capabilities`, `image` and argus-cortex's `ServiceHealth`
 
 ## GET /media/{key}
 
-Serves files from the local storage backend by storage key, for example the
-keys `generated/voice/<uuid>.wav` or `voice_clones/<id>/meta.json`.
-`404` if the file is missing, or always when `MISO_STORAGE_BACKEND=s3` (URLs
-then point at S3 directly).
+Serves generated audio from the local storage backend by storage key, for
+example `generated/voice/<uuid>.wav` (the `audio_url` of `POST /synthesise`).
+Only keys under `generated/` are served: a clone's files (`voice_clones/<id>/...`)
+are `404` here and leave the engine only through the clone routes. `404` if the
+file is missing, or always when `MISO_STORAGE_BACKEND=s3` (URLs then point at S3
+directly).
 
 ## Admin
 
 These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
 `401` without it. While `ARGUS_ADMIN_TOKEN` is empty they answer `503`, unless
-`ARGUS_ADMIN_INSECURE=1` opens them for local development. No other route has
-authentication: see [Security](api.md#security).
+`ARGUS_ADMIN_INSECURE=1` opens them for local development. The clone routes
+(`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
+`DELETE /clones/{companion_id}`) need a named consumer's token from
+`ECHO_CLONE_TOKENS` and are closed (503) while none is configured; no other
+route has authentication: see [Security](api.md#security).
 
 | Route | Effect | Response |
 | --- | --- | --- |
