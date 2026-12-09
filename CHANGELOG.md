@@ -14,6 +14,10 @@
   at nothing the engine stored. A set `S3_PUBLIC_URL` that is not an http(s) URL is refused at startup.
   **Migration:** a deployment that relied on the `localhost:9000/voice` default with another endpoint or bucket sets
   `S3_PUBLIC_URL` explicitly.
+- XTTS and Qwen default `S3_PUBLIC_URL` the same way (`<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` when unset or empty,
+  refused at startup when set to something that is not an http(s) URL). Under compose with no
+  `XTTS_S3_PUBLIC_URL` / `QWEN_S3_PUBLIC_URL` their `audio_url`s were `/<key>`, with no host. **Migration:** as for
+  Miso.
 - Grok keeps its xAI client per event loop by the loop itself, not its `id()` (a new loop could be given a closed
   loop's client), and releases a stream's slot and xAI response when the request is cancelled mid-close.
 - Whisper `/transcribe` takes its decode slot before it reads the upload into memory, so at most
