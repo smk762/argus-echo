@@ -19,6 +19,7 @@ import asr_bridge  # noqa: E402
 import httpx  # noqa: E402
 from wyoming.asr import Transcribe, Transcript  # noqa: E402
 from wyoming.audio import AudioChunk, AudioStart, AudioStop  # noqa: E402
+from wyoming.event import Event  # noqa: E402
 from wyoming.info import Describe, Info  # noqa: E402
 
 _RealAsyncClient = httpx.AsyncClient
@@ -217,6 +218,38 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
         timeout = captured["timeout"]
         self.assertEqual(timeout.connect, asr_bridge.CONNECT_TIMEOUT)
         self.assertEqual(timeout.read, asr_bridge.REQUEST_TIMEOUT)
+
+
+class ClientLanguageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_language_that_is_not_a_string_still_ends_the_round_and_leaves_nothing_behind(self):
+        # `language` is whatever the client put in its Transcribe event. Whatever it is, AudioStop answers with a
+        # Transcript, and the round's audio and language are gone before the next one.
+        seen, handler = [], _handler()
+        with _engine(_ok(), seen):
+            await handler.handle_event(Event(type="transcribe", data={"language": 5}))
+            await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+            await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=b"\x00\x00" * 1600).event())
+            await handler.handle_event(AudioStop().event())
+            self.assertEqual(len(_written(handler)), 1)
+            self.assertEqual(Transcript.from_event(_written(handler)[0]).text, "hello there")
+            self.assertNotIn("language", _form(seen[0])[0])  # not a tag: the engine detects
+            self.assertEqual((bytes(handler._audio), handler._language), (b"", None))
+            await handler.handle_event(AudioStop().event())  # a second stop has no audio left over to send
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(_written(handler)), 2)
+
+    async def test_a_language_that_fails_to_normalise_still_gets_a_transcript_and_a_clean_round(self):
+        handler = _handler()
+        with (
+            _engine(_ok(), []),
+            mock.patch.object(asr_bridge, "normalise_language", side_effect=ValueError("bad tag")),
+            self.assertLogs(asr_bridge._LOGGER, level="ERROR"),
+        ):
+            await _utterance(handler, b"\x00\x00" * 1600, language="en")
+        events = _written(handler)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(Transcript.from_event(events[0]).text, "")
+        self.assertEqual((bytes(handler._audio), handler._language), (b"", None))
 
 
 class DescribeTests(unittest.IsolatedAsyncioTestCase):

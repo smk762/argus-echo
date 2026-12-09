@@ -14,7 +14,9 @@ Differences from the other engines:
 - `/synthesise/stream` streams one sentence at a time: the text is split at `.`, `!`, `?`, `…`, CJK full stops
   and blank lines (fragments under 24 characters join a neighbour), and each sentence's PCM is sent as soon as it
   is rendered. The first byte comes after the first sentence, not within it as on Miso and XTTS. The first
-  sentence is rendered before the `200`, so its errors are JSON errors; a later failure ends the stream early.
+  sentence is rendered before the `200`, so its errors are JSON errors. A later failure aborts the response: the
+  connection closes without the chunked body's terminator, so the client sees a transport error, never a clean
+  end of truncated audio (see [api.md](api.md#text-to-speech)).
   One model lease covers the whole stream. When the client disconnects no further sentence starts; the one in
   progress finishes (generation can't be interrupted) and then releases the lease. A cancelled `/synthesise`, or
   a stream cancelled before its first sentence is out, likewise keeps its lease until the render finishes. Sentences are rendered
@@ -99,9 +101,11 @@ use the first index in `order`). The response has the XTTS shape (`clips`, `orde
 
 Storage is S3 only: `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET_NAME` (compose:
 `QWEN_S3_BUCKET`, default `voice-qwen`) and `S3_PUBLIC_URL` (compose: `QWEN_S3_PUBLIC_URL`). The bucket must exist.
+`S3_PUBLIC_URL` is the base of the URLs the engine returns (`<S3_PUBLIC_URL>/<key>`); unset or empty, it is
+`<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>`. Set it when clients reach the store by another address than the engine does.
 `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` have no default: the server refuses to start without both, and
 likewise when `S3_ENDPOINT_URL` is not an http(s) URL (an empty one used to fail each `/synthesise` after
-rendering) or `S3_BUCKET_NAME` is empty.
+rendering), `S3_BUCKET_NAME` is empty, or a set `S3_PUBLIC_URL` is not an http(s) URL.
 
 ## Fine-tuned checkpoints
 

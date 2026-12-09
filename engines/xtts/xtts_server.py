@@ -167,7 +167,8 @@ S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
 S3_ACCESS_KEY_ID = os.getenv("S3_ACCESS_KEY_ID", "").strip()
 S3_SECRET_ACCESS_KEY = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
 S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "voice")
-S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "http://localhost:9000/voice")
+# Empty (unset, or compose passing an empty one) means the endpoint and bucket: see _s3_public_url().
+S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "").strip()
 
 SAMPLE_RATE = 24000  # XTTS-v2 output sample rate
 
@@ -1010,6 +1011,17 @@ def _require_s3_credentials() -> None:
         raise RuntimeError(f"S3_ENDPOINT_URL must be an http(s) URL, got {S3_ENDPOINT_URL!r}")
     if not S3_BUCKET_NAME.strip():
         raise RuntimeError("S3_BUCKET_NAME must be set")
+    public = urlsplit(_s3_public_url())
+    if public.scheme not in ("http", "https") or not public.netloc:
+        raise RuntimeError(f"S3_PUBLIC_URL must be an http(s) URL, got {S3_PUBLIC_URL!r}")
+
+
+def _s3_public_url() -> str:
+    """The public base of returned URLs: S3_PUBLIC_URL, or the endpoint and bucket the objects went to (path-style)
+    when it is unset or empty. It used to default to http://localhost:9000/voice whatever those two were, and to
+    nothing under compose, so the URLs resolved to no stored object."""
+    explicit = S3_PUBLIC_URL.strip().rstrip("/")
+    return explicit or f"{S3_ENDPOINT_URL.strip().rstrip('/')}/{S3_BUCKET_NAME.strip()}"
 
 
 def _get_s3_client():
@@ -1030,7 +1042,7 @@ def _get_s3_client():
 def _upload_to_s3(data: bytes, key: str, content_type: str = "audio/wav") -> str:
     client = _get_s3_client()
     client.put_object(Bucket=S3_BUCKET_NAME, Key=key, Body=data, ContentType=content_type)
-    return f"{S3_PUBLIC_URL}/{key}"
+    return f"{_s3_public_url()}/{key}"
 
 
 def _s3_object_exists(key: str) -> bool:
@@ -2745,7 +2757,20 @@ async def _health_unready() -> Optional[dict]:
     bodies XTTS has always sent, not ServiceHealth. A fault is never cleared, so it wins over a later load: a worker
     whose GPU died must read as "needs a restart", not as one to wait for."""
     if _gpu_fault is not None:
-        return {"status": "gpu_error", "capabilities": ["tts"], **await _health_fields(), "error": _gpu_fault}
+        try:
+            fields = await _health_fields()
+        except Exception as exc:
+            # The fields read the device the fault broke. A failure there must not turn this 503 into a bodiless
+            # 500: argus-proof reads "gpu_error" and the fault. What needs no device is still sent.
+            logger.warning("xtts_health_fields_failed", error=str(exc))
+            fields = {
+                "engine": "xtts-v2",
+                "languages": sorted(set(ISO_TO_XTTS.values())),
+                "honoured_fields": list(HONOURED_FIELDS),
+                "model": XTTS_MODEL,
+                "device": DEVICE,
+            }
+        return {"status": "gpu_error", "capabilities": ["tts"], **fields, "error": _gpu_fault}
     if _mgr.state == ModelState.LOADING:
         return {"status": "loading"}
     return None

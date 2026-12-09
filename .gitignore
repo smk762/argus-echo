@@ -14,4 +14,6 @@ src/argus_echo/_version.py
 cache/
 data/
 checkpoints/
+# Tool output written beside the code (argus-ci's suite-rules cache, the guard hook's history): never commit it
+reports/
 .env.bak*

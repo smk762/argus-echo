@@ -90,10 +90,11 @@ another client can load other weights between your `/health` read and your reque
 
 Read the format from the headers rather than assuming it. Errors found before audio starts (validation, model
 loading, out of memory, busy) are normal JSON errors; once the `200` is sent, a failure can only end the stream
-early. Miso and XTTS then abort the response: the connection closes without the chunked body's terminator, so the
-client sees an incomplete response (a transport error), never a clean end of truncated audio. XTTS does so when
-generation fails and when its client took nothing for the stall timeout. Qwen and Grok still end such a stream
-cleanly, so a client of theirs can't yet tell truncated audio from a complete stream. How soon audio starts
+early. Every engine then aborts the response: the connection closes without the chunked body's terminator, so the
+client sees an incomplete response (a transport error), never a clean end of truncated audio. **A stream that ends
+cleanly is the whole utterance; treat a transport error as a failed render and discard its audio.** XTTS aborts when
+generation fails and when its client took nothing for the stall timeout, Qwen when a sentence after the first
+fails, and Grok when xAI's stream breaks. How soon audio starts
 differs: Miso and XTTS stream within a sentence, while Qwen splits the text into sentences and sends each one as
 soon as it is rendered (the first byte comes after the first sentence). Qwen
 renders that first sentence before answering `200`, so an error in it is still a JSON error. When the client

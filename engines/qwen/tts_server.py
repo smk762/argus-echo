@@ -125,7 +125,8 @@ S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
 S3_ACCESS_KEY_ID = os.getenv("S3_ACCESS_KEY_ID", "").strip()
 S3_SECRET_ACCESS_KEY = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
 S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "voice")
-S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "http://localhost:9000/voice")
+# Empty (unset, or compose passing an empty one) means the endpoint and bucket: see _s3_public_url().
+S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "").strip()
 
 # Cap autoregressive codec-token generation. The talker default
 # (max_new_tokens=4096 ≈ 340s @12Hz) with do_sample=True can occasionally fail
@@ -1136,6 +1137,17 @@ def _require_s3_credentials() -> None:
         raise RuntimeError(f"S3_ENDPOINT_URL must be an http(s) URL, got {S3_ENDPOINT_URL!r}")
     if not S3_BUCKET_NAME.strip():
         raise RuntimeError("S3_BUCKET_NAME must be set")
+    public = urlsplit(_s3_public_url())
+    if public.scheme not in ("http", "https") or not public.netloc:
+        raise RuntimeError(f"S3_PUBLIC_URL must be an http(s) URL, got {S3_PUBLIC_URL!r}")
+
+
+def _s3_public_url() -> str:
+    """The public base of returned URLs: S3_PUBLIC_URL, or the endpoint and bucket the objects went to (path-style)
+    when it is unset or empty. It used to default to http://localhost:9000/voice whatever those two were, and to
+    nothing under compose, so the URLs resolved to no stored object."""
+    explicit = S3_PUBLIC_URL.strip().rstrip("/")
+    return explicit or f"{S3_ENDPOINT_URL.strip().rstrip('/')}/{S3_BUCKET_NAME.strip()}"
 
 
 def _get_s3_client():
@@ -1156,7 +1168,7 @@ def _get_s3_client():
 def _upload_to_s3(data: bytes, key: str, content_type: str = "audio/wav") -> str:
     client = _get_s3_client()
     client.put_object(Bucket=S3_BUCKET_NAME, Key=key, Body=data, ContentType=content_type)
-    return f"{S3_PUBLIC_URL}/{key}"
+    return f"{_s3_public_url()}/{key}"
 
 
 def _prompt_item_cls():
@@ -1692,6 +1704,10 @@ def _split_sentences(text: str) -> list[str]:
     return sentences or [text]
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
 class _SentenceStream:
     """The body of one ``/synthesise/stream`` response: the first sentence's PCM
     (already rendered), then each following sentence as soon as it is rendered.
@@ -1751,21 +1767,23 @@ class _SentenceStream:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    # The 200 is already out: all we can do is end the stream early.
+                    # The 200 is already out, so the status can't change. Raising aborts the response: the
+                    # connection closes without the chunked body's terminator, and the client sees an incomplete
+                    # response, not a clean end of truncated audio (as on Miso and XTTS).
                     logger.error(
                         "tts_stream_failed", request_id=self._request_id, sentence=i, error=str(exc), exc_info=True
                     )
-                    return
+                    raise StreamAborted(f"sentence {i} failed: {exc}") from exc
                 self._inflight = None
                 pcm = _to_pcm(audio_arrays, sample_rate, self._request_id, text)
                 if isinstance(pcm, JSONResponse):
-                    return
+                    raise StreamAborted(f"sentence {i} gave no audio")  # _to_pcm logged why
                 audio, rate = pcm
                 if rate != self.sample_rate:
                     logger.error(
                         "tts_stream_rate_changed", request_id=self._request_id, rate=rate, expected=self.sample_rate
                     )
-                    return
+                    raise StreamAborted(f"sentence {i} came at {rate} Hz, the stream is {self.sample_rate} Hz")
                 yield audio.tobytes()
         finally:
             self.close()
@@ -1815,7 +1833,9 @@ async def synthesise_stream(req: SynthesiseRequest):
     The text is split into sentences, and each sentence's PCM is sent as soon as
     it is rendered. The first sentence is rendered before the ``200``, so every
     error up to and including it (validation, loading, out of memory) is a JSON
-    error; a later failure can only end the stream early. Argus-mask ``POST
+    error. A later failure aborts the response, as Miso's and XTTS's do: the
+    connection closes without the chunked body's terminator, so a client sees an
+    incomplete response, never a clean end of truncated audio. Argus-mask ``POST
     /speak`` reads ``X-Sample-Rate``, ``X-Audio-Format`` and ``X-Channels`` and
     then the body. One model lease covers the whole stream.
     """

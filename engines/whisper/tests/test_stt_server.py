@@ -215,9 +215,25 @@ class TranscribeTest(EngineTest):
         dec.assert_not_called()
         self.assertEqual(FakeBackend.instances, [])
 
+    def test_a_full_decode_intake_is_503_before_the_upload_is_read_into_memory(self):
+        # read_upload holds up to STT_MAX_UPLOAD_BYTES per request: it is bounded by the same permits as the decode.
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
+            mock.patch.object(stt_server, "read_upload") as read,
+        ):
+            r = self.post()
+        self.assertEqual(r.status_code, 503)
+        self.assertIn("decode", r.json()["error"])
+        read.assert_not_called()
+
     def test_the_decode_slot_is_given_back(self):
-        with mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)):
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)),
+            mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 40_000),
+        ):
             self.assertEqual(self.post(b"not audio at all").status_code, 400)
+            self.assertEqual(self.post(wav(seconds=2.0)).status_code, 413)  # refused by read_upload, slot returned
             self.assertEqual(self.post().status_code, 200)
 
     def test_model_load_failure_is_503(self):

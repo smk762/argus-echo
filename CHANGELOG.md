@@ -4,6 +4,28 @@
 
 ### Fixed
 
+- **Qwen and Grok abort a `/synthesise/stream` that fails after its `200`**, as Miso and XTTS do: the connection
+  closes without the chunked body's terminator, so a client sees a transport error instead of a clean end of
+  truncated audio. On every engine a stream that ends cleanly is now the whole utterance. **Migration:** a client
+  that played whatever a Qwen or Grok stream delivered now gets an incomplete-read error on a failed render; treat
+  it as a failed request.
+- Miso's S3 backend defaults `S3_PUBLIC_URL` to `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` when it is unset or empty,
+  instead of `http://localhost:9000/voice` (or, through compose, an empty base): the `audio_url`s it returned pointed
+  at nothing the engine stored. A set `S3_PUBLIC_URL` that is not an http(s) URL is refused at startup.
+  **Migration:** a deployment that relied on the `localhost:9000/voice` default with another endpoint or bucket sets
+  `S3_PUBLIC_URL` explicitly.
+- XTTS and Qwen default `S3_PUBLIC_URL` the same way (`<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` when unset or empty,
+  refused at startup when set to something that is not an http(s) URL). Under compose with no
+  `XTTS_S3_PUBLIC_URL` / `QWEN_S3_PUBLIC_URL` their `audio_url`s were `/<key>`, with no host. **Migration:** as for
+  Miso.
+- Grok keeps its xAI client per event loop by the loop itself, not its `id()` (a new loop could be given a closed
+  loop's client), and releases a stream's slot and xAI response when the request is cancelled mid-close.
+- Whisper `/transcribe` takes its decode slot before it reads the upload into memory, so at most
+  `STT_MAX_DECODES` uploads are held at once; with every slot taken it answers `503` before reading.
+- XTTS `/health` still answers `503` `gpu_error` with the fault when reading its other fields fails on the broken
+  device (it was a `500` with no body).
+- The Wyoming ASR bridge answers a `Transcribe` whose `language` is not a string with a transcript (language
+  detected) instead of dropping the round, and clears the round's audio before anything can fail.
 - A pushed pre-release tag (`v0.2.0-rc1`, `v0.2.0rc1`, `v0.2.0b1`) no longer moves the images' `latest`: only a final
   `vX.Y.Z` does, on a push as on a cortex dispatch.
 

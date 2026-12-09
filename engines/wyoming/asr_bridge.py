@@ -115,7 +115,11 @@ def normalise_language(raw: str | None) -> str | None:
 
     The engine would refuse an unknown code with a 422; detecting is the better answer to a voice
     pipeline configured for a language Whisper lacks."""
-    if raw is None or not raw.strip():
+    if not isinstance(raw, str):  # a client's Transcribe can carry anything in `language`
+        if raw is not None:
+            _LOGGER.warning("language of type %s is not a language tag: detecting instead", type(raw).__name__)
+        return None
+    if not raw.strip():
         return None
     code = raw.strip().lower().replace("_", "-")
     if code not in LANGUAGES:
@@ -203,20 +207,21 @@ class AsrEventHandler(AsyncEventHandler):
         return True
 
     async def _finish(self) -> None:
-        pcm = bytes(self._audio)
-        language = normalise_language(self._language or DEFAULT_LANGUAGE)
+        pcm, raw_language = bytes(self._audio), self._language
+        # The round's state goes first, so nothing below can leave this utterance's audio or language for the next.
         self._reset()
         self._language = None  # a Transcribe applies to the one utterance that follows it
-        text, heard = "", language
-        if pcm:
-            try:
-                text, heard = await transcribe(pcm, language)
-            except SttError as exc:
-                _LOGGER.error("transcription failed: %s", exc)
-            except Exception:  # anything else still ends the round with a Transcript; cancellation propagates
-                _LOGGER.exception("transcription failed unexpectedly")
-        else:
-            _LOGGER.warning("AudioStop with no audio: empty transcript")
+        text, heard = "", None
+        try:
+            heard = normalise_language(raw_language or DEFAULT_LANGUAGE)
+            if pcm:
+                text, heard = await transcribe(pcm, heard)
+            else:
+                _LOGGER.warning("AudioStop with no audio: empty transcript")
+        except SttError as exc:
+            _LOGGER.error("transcription failed: %s", exc)
+        except Exception:  # anything else still ends the round with a Transcript; cancellation propagates
+            _LOGGER.exception("transcription failed unexpectedly")
         _LOGGER.debug("transcript (%s): %r", heard or "detect", text)
         await self.write_event(Transcript(text=text, language=heard).event())
 

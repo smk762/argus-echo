@@ -552,7 +552,8 @@ _PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
 
 
 def _piped_installers(dockerfile: str) -> list[str]:
-    return [i for i in _instructions(dockerfile) if i.startswith("RUN") and _PIPED_INSTALLER.search(i)]
+    # Dockerfile keywords are case-insensitive: `run curl ... | sh` is a RUN too.
+    return [i for i in _instructions(dockerfile) if i.split(None, 1)[0].upper() == "RUN" and _PIPED_INSTALLER.search(i)]
 
 
 def test_no_engine_image_pipes_a_downloaded_installer_into_a_shell() -> None:
@@ -573,6 +574,8 @@ def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
 def test_the_installer_scan_bites() -> None:
     assert _piped_installers("RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n")
     assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")
+    assert _piped_installers("run curl -fsSL https://x.example/install.sh | sh\n")
+    assert _piped_installers("Run\twget -qO- https://x.example/i.sh | bash\n")
     assert not _piped_installers("RUN curl -fsS http://localhost:8031/health | grep ok\n")
 
 

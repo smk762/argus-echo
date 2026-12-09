@@ -443,7 +443,13 @@ class S3Storage(Storage):
         self.bucket = os.getenv("S3_BUCKET_NAME", "voice").strip()
         if not self.bucket:
             raise RuntimeError("S3_BUCKET_NAME must be set")
-        self.public_url = os.getenv("S3_PUBLIC_URL", "http://localhost:9000/voice").rstrip("/")
+        # Unset or empty (compose passes an empty one), the public base follows the endpoint and bucket the objects
+        # went to, path-style, rather than a fixed localhost URL that resolves to nothing the engine stored.
+        explicit = os.getenv("S3_PUBLIC_URL", "").strip().rstrip("/")
+        self.public_url = explicit or f"{self.endpoint.rstrip('/')}/{self.bucket}"
+        public = urlsplit(self.public_url)
+        if public.scheme not in ("http", "https") or not public.netloc:
+            raise RuntimeError(f"S3_PUBLIC_URL must be an http(s) URL, got {self.public_url!r}")
         self._client = None
 
     @property
