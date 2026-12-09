@@ -29,6 +29,8 @@ Env vars:
   GROK_API_BASE           — default https://api.x.ai/v1
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
+  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day; past it synthesis is 429 until midnight UTC
+                            (default 1000000, about $15 a day; 0 means no limit). Counted in memory: a restart clears it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -98,6 +100,7 @@ def _env_float(name: str, default: float) -> float:
 API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
 DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
 MAX_CHARS = suite_settings.get_int("GROK_MAX_CHARS", 5000)
+DAILY_CHARS = max(0, suite_settings.get_int("GROK_DAILY_CHARS", 1_000_000))  # 0: no limit
 TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
 KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
 CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
@@ -370,8 +373,59 @@ def _error(exc: ApiError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content={"error": exc.message}, headers=headers)
 
 
+# ── Daily budget ──────────────────────────────────────────────────────────────
+
+# Synthesis is unauthenticated and every character is billed, so the engine bounds what a day can cost itself:
+# GROK_MAX_CHARS limits one request, this limits their sum. One process, one event loop: no await between the check
+# and the add, so concurrent requests can't both take the last of it.
+_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts
+_spent_chars = 0
+
+
+def _spent_today() -> int:
+    global _spent_day, _spent_chars
+    today = int(time.time() // 86400)
+    if today != _spent_day:
+        _spent_day, _spent_chars = today, 0
+    return _spent_chars
+
+
+def _charge(chars: int) -> None:
+    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends."""
+    global _spent_chars
+    spent = _spent_today()
+    if DAILY_CHARS and spent + chars > DAILY_CHARS:
+        logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
+        raise ApiError(
+            429,
+            f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
+            f"({spent} used, {chars} asked); it resets at midnight UTC",
+            retry_after=int(86400 - time.time() % 86400) + 1,
+        )
+    _spent_chars = spent + chars
+
+
+def _refund(chars: int, day: int) -> None:
+    """Give back a charge xAI never rendered (it refused the request, or could not be reached)."""
+    global _spent_chars
+    if day == _spent_day:
+        _spent_chars = max(0, _spent_chars - chars)
+
+
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
-    """Send POST /tts and return the open streaming response, or raise ApiError before any audio."""
+    """Send POST /tts and return the open streaming response, or raise ApiError before any audio. The text is
+    charged to the day's budget first, and given back if xAI sends no audio."""
+    chars = len(body["text"])
+    _charge(chars)
+    day = _spent_day
+    try:
+        return await _send_tts(client, body)
+    except BaseException:
+        _refund(chars, day)
+        raise
+
+
+async def _send_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     try:
         r = await client.send(client.build_request("POST", "/tts", json=body, headers=_auth()), stream=True)
     except httpx.HTTPError as exc:
@@ -730,6 +784,7 @@ def _health_fields() -> dict:
         "api_base": API_BASE,
         "default_voice": DEFAULT_VOICE,
         "model_state": "cpu" if ready else "error",
+        "daily_chars": {"limit": DAILY_CHARS or None, "used": _spent_today()},
         "busy": _active > 0,
         "idle_s": round(time.time() - _last_used, 1) if _last_used and not _active else None,
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},

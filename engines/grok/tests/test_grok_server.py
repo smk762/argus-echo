@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import subprocess
 import sys
 import wave
 from pathlib import Path
@@ -53,6 +54,7 @@ def xai(monkeypatch, tmp_path):
     monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
     monkeypatch.setattr(gs, "_voices_cache", (0.0, []))
+    monkeypatch.setattr(gs, "_spent_day", -1, raising=False)  # each test starts a new day's budget
     monkeypatch.setenv("XAI_API_KEY", KEY)
     return fake
 
@@ -225,6 +227,79 @@ def test_bad_requests_are_refused_before_xai(xai, client, monkeypatch):
 )
 def test_languages_map_onto_xais_codes(raw, code):
     assert gs.normalise_language(raw) == code
+
+
+def test_the_daily_character_budget_stops_synthesis_before_xai(xai, client, monkeypatch):
+    # Synthesis is unauthenticated and billed per character: past GROK_DAILY_CHARS nothing more is sent that day.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10, raising=False)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise/stream", json={"text": "abcdef"}).status_code == 200
+    assert client.post("/synthesise", json={"text": "abcd"}).status_code == 200  # exactly the budget
+    assert client.get("/health").json()["daily_chars"] == {"limit": 10, "used": 10}
+    sent = len(xai.seen)
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "a"})
+        assert r.status_code == 429 and "GROK_DAILY_CHARS" in r.json()["error"]
+        assert 0 < int(r.headers["retry-after"]) <= 86401
+    assert len(xai.seen) == sent, "a refused request reached xAI"
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    for path in ("/synthesise", "/synthesise/stream"):
+        assert client.post(path, json={"text": "abcdefgh"}).status_code == 503
+    monkeypatch.delenv("XAI_API_KEY")
+    assert client.post("/synthesise", json={"text": "abcdefgh"}).status_code == 503
+    monkeypatch.setenv("XAI_API_KEY", KEY)
+    assert gs._spent_today() == 0  # nothing rendered, nothing counted
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abcdefgh"}).status_code == 200
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 429
+    now = gs.time.time()
+    monkeypatch.setattr(gs.time, "time", lambda: now + 86400)
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    assert gs._spent_today() == 3
+
+
+_BUDGET_SCRIPT = """
+import httpx, grok_server as gs
+from fastapi.testclient import TestClient
+
+calls = []
+def xai(request):
+    calls.append(request)
+    return httpx.Response(200, content=b"\\x00\\x00\\x01\\x00", headers={"content-type": "audio/pcm"})
+
+gs.transport = httpx.MockTransport(xai)
+client = TestClient(gs.app)
+statuses = [client.post("/synthesise/stream", json={"text": t}).status_code for t in ("abcde", "f", "g")]
+print(*statuses, len(calls))
+"""
+
+
+def test_the_budget_is_read_from_the_environment_and_refuses_with_429(tmp_path):
+    # In a process of its own, through the setting and the routes only: an engine started with GROK_DAILY_CHARS=5
+    # relays five characters, then answers 429 without calling xAI.
+    env = dict(os.environ, ARGUS_ENV_FILE="off", GROK_DATA_DIR=str(tmp_path), XAI_API_KEY=KEY, GROK_DAILY_CHARS="5")
+    out = subprocess.run(
+        [sys.executable, "-c", _BUDGET_SCRIPT],
+        cwd=os.path.join(os.path.dirname(__file__), ".."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.splitlines()[-1].split() == ["200", "429", "429", "1"]
+
+
+def test_a_zero_budget_is_no_limit(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 0)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "a" * gs.MAX_CHARS}).status_code == 200
+    assert client.get("/health").json()["daily_chars"] == {"limit": None, "used": gs.MAX_CHARS}
 
 
 @pytest.mark.parametrize(

@@ -546,3 +546,17 @@ def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
     latest = [line.strip() for line in text.splitlines() if re.search(r"\blatest\b", line) and "value=" in line]
     assert latest == ["type=raw,value=latest,enable=${{ needs.release-tag.outputs.final == 'true' }}"], latest
     assert re.search(r"^\s*flavor: latest=false\s*$", text, re.M), "metadata-action must not add `latest` itself"
+
+
+def test_every_published_port_binds_to_loopback_by_default() -> None:
+    # Every route but /admin/* is unauthenticated, and Grok's synthesis is billed: a port published as a bare
+    # "8145:8031" would be on every interface of the host. ECHO_BIND is the one opt-in.
+    compose = (ROOT / "compose.yaml").read_text()
+    ports = re.findall(r"^ +ports:\n +- \"([^\"\n]+)\"", compose, re.M)
+    assert len(ports) >= 10, ports  # five engines and five bridges
+    for port in ports:
+        assert port.startswith("${ECHO_BIND:-127.0.0.1}:"), f"compose.yaml publishes {port} off ECHO_BIND"
+    assert compose.count("ports:") == len(ports), "a ports: block this scan does not read"
+    # The hosted engine's doc says so where it says how to start it, not only further down.
+    run_it = re.search(r"^## Run it\n(?P<body>.*?)^## ", (ROOT / "docs" / "grok.md").read_text(), re.M | re.S)
+    assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]
