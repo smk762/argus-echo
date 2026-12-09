@@ -89,7 +89,7 @@ def test_no_cuda_context_means_nothing_to_release(monkeypatch):
 
 def _s3(monkeypatch, **overrides):
     values = {"S3_ACCESS_KEY_ID": "k", "S3_SECRET_ACCESS_KEY": "s", "S3_ENDPOINT_URL": "https://s3.example",
-              "S3_BUCKET_NAME": "voice-xtts", **overrides}
+              "S3_BUCKET_NAME": "voice-xtts", "S3_PUBLIC_URL": "", **overrides}
     for name, value in values.items():
         monkeypatch.setattr(xs, name, value)
     xs._require_s3_credentials()
@@ -110,6 +110,26 @@ def test_an_empty_or_unusable_endpoint_is_refused_at_startup(monkeypatch, endpoi
 def test_an_empty_bucket_is_refused(monkeypatch):
     with pytest.raises(RuntimeError, match="S3_BUCKET_NAME"):
         _s3(monkeypatch, S3_BUCKET_NAME="")
+
+
+@pytest.mark.parametrize("public", ["", "  "])  # compose passes an empty S3_PUBLIC_URL when the deployment sets none
+def test_the_public_url_defaults_to_the_configured_endpoint_and_bucket(monkeypatch, public):
+    _s3(monkeypatch, S3_ENDPOINT_URL="https://s3.example:9000/", S3_BUCKET_NAME="clones", S3_PUBLIC_URL=public)
+    client = types.SimpleNamespace(put_object=lambda **kwargs: None)
+    monkeypatch.setattr(xs, "_get_s3_client", lambda: client)
+    assert xs._upload_to_s3(b"wav", "generated/a.wav") == "https://s3.example:9000/clones/generated/a.wav"
+
+
+def test_an_explicit_public_url_is_kept(monkeypatch):
+    _s3(monkeypatch, S3_PUBLIC_URL=" https://cdn.example/voice/ ")
+    monkeypatch.setattr(xs, "_get_s3_client", lambda: types.SimpleNamespace(put_object=lambda **kwargs: None))
+    assert xs._upload_to_s3(b"wav", "generated/a.wav") == "https://cdn.example/voice/generated/a.wav"
+
+
+@pytest.mark.parametrize("public", ["cdn.example/voice", "ftp://cdn.example/voice", "http://"])
+def test_an_unusable_public_url_is_refused_at_startup(monkeypatch, public):
+    with pytest.raises(RuntimeError, match="S3_PUBLIC_URL"):
+        _s3(monkeypatch, S3_PUBLIC_URL=public)
 
 
 def test_gpu_block_says_whether_a_context_is_held(monkeypatch):
