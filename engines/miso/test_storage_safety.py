@@ -116,6 +116,32 @@ class S3CredentialsTest(unittest.TestCase):
             store = srv.S3Storage()
         self.assertEqual((store.endpoint, store.bucket), ("https://s3.example:9000", "miso-voice"))
 
+    def test_the_public_url_defaults_to_the_configured_endpoint_and_bucket(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        target = {"S3_ENDPOINT_URL": "https://s3.example:9000/", "S3_BUCKET_NAME": "clones"}
+        for public in (None, "", "  "):  # compose passes an empty S3_PUBLIC_URL when the deployment sets none
+            with mock.patch.dict("os.environ", {**creds, **target}):
+                os.environ.pop("S3_PUBLIC_URL", None)
+                if public is not None:
+                    os.environ["S3_PUBLIC_URL"] = public
+                store = srv.S3Storage()
+            self.assertEqual(store.url_for("generated/a.wav"), "https://s3.example:9000/clones/generated/a.wav",
+                             msg=repr(public))
+
+    def test_an_explicit_public_url_is_kept(self):
+        env = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret",
+               "S3_ENDPOINT_URL": "http://minio:9000", "S3_PUBLIC_URL": " https://cdn.example/voice/ "}
+        with mock.patch.dict("os.environ", env):
+            store = srv.S3Storage()
+        self.assertEqual(store.url_for("generated/a.wav"), "https://cdn.example/voice/generated/a.wav")
+
+    def test_an_unusable_public_url_is_refused_at_startup(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        for public in ("cdn.example/voice", "ftp://cdn.example/voice", "http://"):
+            with mock.patch.dict("os.environ", {**creds, "S3_PUBLIC_URL": public}):
+                with self.assertRaisesRegex(RuntimeError, "S3_PUBLIC_URL", msg=public):
+                    srv.S3Storage()
+
     def _s3_with_head_error(self, code):
         from botocore.exceptions import ClientError
 

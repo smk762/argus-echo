@@ -9,6 +9,11 @@
   truncated audio. On every engine a stream that ends cleanly is now the whole utterance. **Migration:** a client
   that played whatever a Qwen or Grok stream delivered now gets an incomplete-read error on a failed render; treat
   it as a failed request.
+- Miso's S3 backend defaults `S3_PUBLIC_URL` to `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` when it is unset or empty,
+  instead of `http://localhost:9000/voice` (or, through compose, an empty base): the `audio_url`s it returned pointed
+  at nothing the engine stored. A set `S3_PUBLIC_URL` that is not an http(s) URL is refused at startup.
+  **Migration:** a deployment that relied on the `localhost:9000/voice` default with another endpoint or bucket sets
+  `S3_PUBLIC_URL` explicitly.
 - Grok keeps its xAI client per event loop by the loop itself, not its `id()` (a new loop could be given a closed
   loop's client), and releases a stream's slot and xAI response when the request is cancelled mid-close.
 - Whisper `/transcribe` takes its decode slot before it reads the upload into memory, so at most

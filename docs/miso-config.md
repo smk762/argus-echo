@@ -148,7 +148,7 @@ credentials have no default: the server refuses to start without both.
 | `S3_ACCESS_KEY_ID` | none, required | Access key. Use a key scoped to the bucket, not the store's root account |
 | `S3_SECRET_ACCESS_KEY` | none, required | Secret key |
 | `S3_BUCKET_NAME` | `voice` | Bucket (must exist) |
-| `S3_PUBLIC_URL` | `http://localhost:9000/voice` | Public base for returned URLs: `<S3_PUBLIC_URL>/<key>`. The objects must be readable there |
+| `S3_PUBLIC_URL` | `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` | Public base for returned URLs: `<S3_PUBLIC_URL>/<key>`. The objects must be readable there. Set it when clients reach the store by another address than the engine does. Must be an http(s) URL, or the engine refuses to start |
 
 Both backends use the same keys: `generated/voice/<uuid>.wav` for synthesis
 output and `voice_clones/<companion_id>/{prompt.pt,meta.json}` for clones.
