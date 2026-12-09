@@ -51,7 +51,10 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
 - Good: no import path runs a pickle from an upload on any engine.
 - Bad: archives exported before these changes no longer import; they must be downloaded again from a current engine
   (#20, #42).
-- Bad: stored clones are still pickles, loaded with `weights_only=True`; only the server writes them (#20).
+- Bad: stored clones are still pickles, loaded with `weights_only=True`; only the server writes them (#20). That
+  holds for clones imported before this change too: every released import (0.1.0 on) loaded the upload and stored
+  `torch.save` of the validated tensors, never the uploaded bytes. A hostile archive could run code at import time
+  then, but it left no pickle of its own in storage for a later load to run.
 
 ## When to revisit
 

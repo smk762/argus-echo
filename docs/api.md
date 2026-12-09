@@ -366,10 +366,13 @@ compare checkpoints fairly clone the reference under each.
 - `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `bearer`). With the token unset
   the routes answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them for local development only.
 - **Grok spends money.** Every utterance on the grok engine is billed to the operator's xAI team, so an open
-  port lets anyone spend that credit. `GROK_MAX_CHARS` limits each request; only the network limits how many.
+  port lets anyone spend that credit. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with
+  `429` once it has sent `GROK_DAILY_CHARS` characters (default 1,000,000) in a UTC day
+  ([grok.md](grok.md#the-key-and-login)).
 - **No other route is authenticated.** Anyone who can reach an engine can synthesise, and can create, replace,
   download and delete clones. The engines have no idea who is calling, so nothing stops one caller from using or
-  deleting another's clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or put a gateway in
+  deleting another's clone. `compose.yaml` publishes every port on `ECHO_BIND`, which defaults to `127.0.0.1`, so
+  by default only the host itself reaches these routes. Widen it only to a trusted network, or put a gateway in
   front that authenticates callers and owns the `companion_id` namespace.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
