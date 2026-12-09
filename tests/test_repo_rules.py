@@ -645,3 +645,17 @@ def test_every_gpu_engine_carries_the_same_plain_http_broker_guard() -> None:
     for path in GPU_SERVERS:
         source = (ENGINES / path).read_text()
         assert "aregistered(_gpu_coordinator())" in source and "aregistered(coordinator_from_env())" not in source, path
+
+
+def test_every_published_port_binds_to_loopback_by_default() -> None:
+    # Every route but /admin/* is unauthenticated, and Grok's synthesis is billed: a port published as a bare
+    # "8145:8031" would be on every interface of the host. ECHO_BIND is the one opt-in.
+    compose = (ROOT / "compose.yaml").read_text()
+    ports = re.findall(r"^ +ports:\n +- \"([^\"\n]+)\"", compose, re.M)
+    assert len(ports) >= 10, ports  # five engines and five bridges
+    for port in ports:
+        assert port.startswith("${ECHO_BIND:-127.0.0.1}:"), f"compose.yaml publishes {port} off ECHO_BIND"
+    assert compose.count("ports:") == len(ports), "a ports: block this scan does not read"
+    # The hosted engine's doc says so where it says how to start it, not only further down.
+    run_it = re.search(r"^## Run it\n(?P<body>.*?)^## ", (ROOT / "docs" / "grok.md").read_text(), re.M | re.S)
+    assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]

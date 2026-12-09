@@ -31,6 +31,13 @@
 
 ### Security
 
+- **Grok stops at a daily character budget.** The engine counts the characters it sends to xAI each UTC day and
+  answers `429` (with `Retry-After` until midnight UTC) once `GROK_DAILY_CHARS` would be passed, without calling
+  xAI. The default is 1,000,000 characters, about $15 a day; `0` removes the limit. Synthesis is unauthenticated, so
+  until now only the network bounded what a caller could bill. `/health` gains `daily_chars` (`limit`, `used`).
+  **Migration:** a deployment that speaks more than a million characters a day raises `GROK_DAILY_CHARS`.
+- docs/grok.md and docs/api.md state that compose publishes every port on `ECHO_BIND`, `127.0.0.1` by default; a repo
+  rule keeps it so.
 - Miso's image copies uv 0.11.9 from `ghcr.io/astral-sh/uv`, pinned by digest, instead of piping astral's live install
   script into `sh` at build time.
 - ADR 0005 records the torch pins below 2.10 (GHSA-63cw-57p8-fm3p) as an accepted risk, with the surface left exposed
