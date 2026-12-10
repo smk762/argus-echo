@@ -427,6 +427,16 @@ class ImportTests(_Base):
         self.assertEqual(r.json()["owner"], "agent-composer")
         self.assertEqual(json.loads(self.s3.objects["voice_clones/dave/meta.json"])["owner"], "agent-composer")
 
+    def test_non_finite_numbers_in_the_archive_meta_are_dropped(self):
+        meta = {"companion_id": "inf", "num_clips": float("nan"), "total_seconds": float("inf")}
+        r = self._import(archive(packed([xvec_item()]), meta))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["num_clips"], r.json()["total_seconds"], r.json()["duration"]), (1, 0, 0))
+        stored = json.loads(self.s3.objects["voice_clones/inf/meta.json"])
+        self.assertEqual((stored["num_clips"], stored["total_seconds"]), (1, 0))
+        listed = self.client.get("/clones")
+        self.assertEqual(listed.status_code, 200, listed.text)
+
     def test_target_id_comes_from_override_then_meta_then_name(self):
         prompt = packed([xvec_item()])
         r = self._import(archive(prompt, {"companion_id": "From Meta"}))

@@ -2526,7 +2526,9 @@ def _store_imported_clone(
     _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
 
     def _number(value, default):
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else default
+        # json.loads takes Infinity (and NaN), which a JSON response can't carry: keep only finite counts.
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+        return value if ok else default
 
     src_name = src_meta.get("name")
     name = (name_override or "").strip() or (src_name.strip()[:200] if isinstance(src_name, str) else "") or companion_id
