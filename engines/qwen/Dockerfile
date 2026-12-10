@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && \
     apt-get install -y --no-install-recommends sox libsox-dev
 
-# Every package's exact version (#32): all three installs below are constrained by it, so a revision implies its
+# Every package's exact version (#32): every install below are constrained by it, so a revision implies its
 # library stack. See the file's header for how it was made and how to change it.
 COPY constraints.txt /tmp/constraints.txt
 
@@ -28,7 +28,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # TTS-specific packages
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -c /tmp/constraints.txt qwen-tts soundfile boto3 safetensors
+    pip install -c /tmp/constraints.txt transformers accelerate librosa soundfile sox onnxruntime einops boto3 safetensors
+
+# qwen-tts without its dependencies (all but gradio are installed above): gradio, which only qwen-tts's demo CLI
+# imports, needs orjson, and every orjson release is vulnerable with no fix (CVE-2026-111182 and others).
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -c /tmp/constraints.txt --no-deps qwen-tts
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \
