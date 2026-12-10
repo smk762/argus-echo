@@ -31,6 +31,8 @@
 
 ### Security
 
+- The Qwen image replaces `orjson` (pulled in by `qwen-tts` through gradio; unpatched vulnerabilities in every release up
+  to 3.13.0) with Trail of Bits' patched fork, `meteorjson`.
 - **Grok stops at a daily character budget.** The engine counts the characters it sends to xAI each UTC day and
   answers `429` (with `Retry-After` until midnight UTC) once `GROK_DAILY_CHARS` would be passed, without calling
   xAI. The default is 1,000,000 characters, about $15 a day; `0` removes the limit. Synthesis is unauthenticated, so

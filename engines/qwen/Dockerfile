@@ -26,9 +26,14 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
         "argus-cortex[server,remote,yaml]>=0.19,<0.20"
 
-# TTS-specific packages
+# TTS-specific packages. qwen-tts pulls in orjson through gradio, and every orjson release up to 3.13.0 has unpatched
+# vulnerabilities (https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/), so swap in
+# Trail of Bits' patched fork: meteorjson-orjson redirects `import orjson` to it. Fails the build if it doesn't.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -c /tmp/constraints.txt qwen-tts soundfile boto3 safetensors
+    pip install -c /tmp/constraints.txt qwen-tts soundfile boto3 safetensors && \
+    pip uninstall -y orjson && \
+    pip install -c /tmp/constraints.txt --no-deps meteorjson meteorjson-orjson && \
+    python -c "import orjson, meteorjson; assert orjson is meteorjson"
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \
