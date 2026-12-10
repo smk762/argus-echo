@@ -45,7 +45,7 @@ neither place? Ask the user; don't guess, and don't open settings or env files t
    `Agent: <tool>:<model>` unless your `Co-Authored-By:` line already names you (Claude Code, Cursor).
    `GET $AI_AUDIT_PUBLIC_BASE_URL/audit/pr-summary?packs=<id>,<id>&evidence=<kind>&agent=<tool>:<model>` returns the exact trailer block and
    the table for the PR's "Audit packs" section. A revert then maps to exactly those packs.
-6. **PR:** Push the branch and open a PR into dev without asking (never main), with the pr-summary markdown in its "Audit packs" section. Open it ready for review; open it as a draft only when the change touches auth, secrets, migrations, data deletion or another sensitive area, or when it waits on something (a test that can't run yet, evidence still unverified), and say in its body what it waits for. Then take it to a result by the house rules at GET /audit/house-rules on the audit API: watch CI, fix red or label it needs-human with the reason and the way past it, resolve conflicts without asking, and merge only where GET /audit/autonomy/decide says auto_merge.
+6. **PR:** Push the branch and open a PR into dev without asking (never main), with the pr-summary markdown in its "Audit packs" section. Open it ready for review; open it as a draft only when the change touches auth, secrets, migrations, data deletion or another sensitive area, or when it waits on something (a test that can't run yet, evidence still unverified), and say in its body what it waits for. Then take it to a result by the house rules at GET /audit/house-rules on the audit API: watch CI, fix red or label it needs-human with the reason and the way past it, resolve conflicts without asking, and once it is green merge only by asking the server (MCP merge_pr) where GET /audit/autonomy/decide answers route.would_merge, never any other way.
 
 **Stuck?** If the pack is wrong, can't be reproduced, or you're blocked, say so before moving on:
 `POST $AI_AUDIT_PUBLIC_BASE_URL/audit/packs/<id>/feedback` `{"category":"false_positive|cant_reproduce|blocked_by_env|blocked_on_repo|too_big|unclear|other","message":"<what you saw and tried>","agent":"<tool>:<model>"}`.
@@ -59,7 +59,8 @@ one by one; its brief says how to record the guard.
 (wiki sections and packs with links; CLI `ai-audit search "<question>" --repo argus-echo`).
 
 **MCP:** if your client has the `ai-audit` MCP server (`$AI_AUDIT_PUBLIC_BASE_URL/mcp`), its tools (`packs_bundle`, `pack_set_status`,
-`validate_patch`, `pr_summary`, `search`, `pack_feedback`) do these same steps with the same rules.
+`validate_patch`, `pr_summary`, `search`, `pack_feedback`, `merge_decide`, `merge_pr`) do these same steps with the
+same rules.
 
 **Decisions (ADRs):** before changing anything a recorded decision covers, read `docs/adr/` (this repo's,
 and argus-cortex's for suite-wide ones). Never reverse an accepted ADR quietly: write a new ADR that supersedes it
