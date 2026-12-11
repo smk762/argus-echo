@@ -3,6 +3,7 @@
 # (engines.yml) and ai-code-auditor's validate_patch install this file for the tests.
 setuptools
 fastapi
+opentelemetry-api<1.46  # 1.46 changed _logs.get_logger's signature; fastapi's built-in telemetry still calls the old one
 uvicorn[standard]
 python-multipart
 structlog
