@@ -58,7 +58,7 @@ import time
 import uuid
 import wave
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -329,20 +329,19 @@ def _drop_transport(client: httpx.AsyncClient) -> None:
     pool = getattr(transport, "_pool", None)
     connections = list(getattr(pool, "_connections", None) or [])
     if pool is not None:
-        try:
+        # httpx's pool is private. Clearing it is best-effort: a stand-in transport may not have these
+        # attributes, and the sockets copied above are still closed one by one.
+        with suppress(Exception):
             pool._connections = []
             pool._closed = True
-        except Exception:
-            pass
     for connection in connections:
         _close_connection_now(connection)
     state = getattr(client, "_state", None)
     closed = getattr(type(state), "CLOSED", None)
     if closed is not None:
-        try:
+        # Mark the client closed so ``__del__`` does not warn. A client that rejects the assignment is left as-is.
+        with suppress(Exception):
             client._state = closed
-        except Exception:
-            pass
 
 
 def _close_connection_now(connection: Any) -> None:
@@ -357,24 +356,21 @@ def _close_connection_now(connection: Any) -> None:
             close = getattr(candidate, "close", None)
             if close is None or asyncio.iscoroutinefunction(close):
                 continue
-            try:
+            with suppress(Exception):  # the socket may already be closed; keep releasing the rest
                 close()
-            except Exception:
-                pass
         extra = getattr(inner, "extra", None)
         if not callable(extra):
             continue
-        try:
-            raw = inner.extra(anyio.abc.SocketAttribute.raw_socket)
-        except Exception:
+        raw = None
+        with suppress(Exception):  # anyio raises when this stream has no raw socket
+            raw = extra(anyio.abc.SocketAttribute.raw_socket)
+        if raw is None:
             continue
         closer = getattr(raw, "close", None)
         if closer is None:
             continue
-        try:
+        with suppress(Exception):  # the fd may already be closed
             closer()
-        except Exception:
-            pass
 
 
 async def _close_client() -> None:
