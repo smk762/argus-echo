@@ -31,6 +31,8 @@
 
 ### Security
 
+- The Qwen image no longer installs orjson (code execution and altered JSON, CVE-2026-111182 and others, no fix
+  upstream) or gradio, which brought it in. Only qwen-tts's demo CLI imports gradio; the engine never did.
 - **Grok stops at a daily character budget.** The engine counts the characters it sends to xAI each UTC day and
   answers `429` (with `Retry-After` until midnight UTC) once `GROK_DAILY_CHARS` would be passed, without calling
   xAI. The default is 1,000,000 characters, about $15 a day; `0` removes the limit. Synthesis is unauthenticated, so

@@ -87,6 +87,15 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
         assert pins and loose == [], f"{engine}: {constraints} has entries that aren't exact pins: {loose}"
 
 
+def test_no_image_pins_orjson_or_gradio() -> None:
+    # Every orjson release is vulnerable with no fix (CVE-2026-111182 and others); gradio pulls it in.
+    for path in sorted(ENGINES.rglob("*constraints.txt")):
+        names = {line.split("==")[0].strip().lower() for line in path.read_text().splitlines()}
+        assert not names & {"orjson", "gradio"}, path
+    installs = _install_commands((ENGINES / "qwen" / "Dockerfile").read_text(), "qwen-tts")
+    assert installs and all("--no-deps" in i for i in installs), installs
+
+
 def test_the_install_scan_joins_continuation_lines() -> None:
     dockerfile = "RUN --mount=type=cache \\\n    pip install -c /tmp/constraints.txt torch \\\n        torchaudio\n"
     assert _install_commands(dockerfile, "pip install") == [
