@@ -53,7 +53,7 @@ def xai(monkeypatch, tmp_path):
     fake = FakeXai()
     monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(gs, "_voices_cache", (0.0, []))
+    monkeypatch.setattr(gs, "_voices_cache", (None, []))
     monkeypatch.setattr(gs, "_spent_day", -1, raising=False)  # each test starts a new day's budget
     monkeypatch.setenv("XAI_API_KEY", KEY)
     return fake
@@ -348,6 +348,13 @@ def test_speakers_lists_xais_voices_without_loading_anything_and_caches_them(xai
     assert [s["name"] for s in first] == ["eve", "rex"] == [s["name"] for s in second]
     assert first[0]["display_name"] == "Eve" and first[0]["default"] is True
     assert len(xai.seen) == 1
+
+
+def test_speakers_caches_an_empty_voice_list_too(xai, client):
+    xai.routes[("GET", "/v1/tts/voices")] = httpx.Response(200, json={"voices": []})
+    assert client.get("/speakers").json()["speakers"] == []
+    assert client.get("/speakers").json()["speakers"] == []
+    assert len(xai.seen) == 1  # an empty but successful answer is cached for VOICES_TTL_S
 
 
 def test_clones_lists_custom_voices_across_pages(xai, client):
