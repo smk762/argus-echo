@@ -244,7 +244,9 @@ def test_every_engine_mounts_the_suite_directory() -> None:
 def test_the_wyoming_bridge_exclusion_scan_bites() -> None:
     # A digit or a second hyphen is still a bridge. The old ``wyoming-[a-z]+`` scan matched neither, so a bridge
     # named that way was never checked, and a compose with no match passed the loop without asserting anything.
-    compose = "services:\n  wyoming-whisper2:\n    image: x\n  wyoming-piper-hq:\n    image: x\n  whisper:\n    image: x\n"
+    compose = (
+        "services:\n  wyoming-whisper2:\n    image: x\n  wyoming-piper-hq:\n    image: x\n  whisper:\n    image: x\n"
+    )
     assert _wyoming_bridges(compose) == ["wyoming-whisper2", "wyoming-piper-hq"]
     assert re.findall(r"^  (wyoming-[a-z]+):", compose, re.M) == []
     skipped = False
