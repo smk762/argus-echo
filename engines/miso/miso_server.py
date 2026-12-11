@@ -133,7 +133,67 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
 
+import logging
+
 import structlog
+
+# argus-cortex 0.19's logger factory is a get_logger that takes one positional
+# argument. A newer structlog calls that factory (and get_logger itself) as
+# get_logger(a, b, c, cache_logger_on_first_use=...), which is the TypeError every
+# HTTP test hit. Accept the extra arguments and forward a name. Installed before
+# argus-cortex imports so a `from structlog import get_logger` binds this wrapper.
+_structlog_get_logger = structlog.get_logger
+
+
+def _call_with_name(fn, args, kwargs):
+    name = args[0] if args and isinstance(args[0], str) else None
+    try:
+        return fn(name, **kwargs) if name is not None else fn(**kwargs)
+    except TypeError:
+        try:
+            return fn(name) if name is not None else fn()
+        except TypeError:
+            return logging.getLogger(name)
+
+
+def _tolerant_get_logger(*args, **kwargs):
+    if len(args) <= 1:
+        try:
+            return _structlog_get_logger(*args, **kwargs)
+        except TypeError:
+            return _call_with_name(_structlog_get_logger, args, kwargs)
+    return _call_with_name(_structlog_get_logger, args, kwargs)
+
+
+def _tolerate_factory(factory):
+    if factory is None or getattr(factory, "_echo_factory_wrapped", False):
+        return factory
+
+    def wrapped(*args, **kwargs):
+        try:
+            return factory(*args, **kwargs)
+        except TypeError:
+            return _call_with_name(factory, args, kwargs)
+
+    wrapped._echo_factory_wrapped = True
+    return wrapped
+
+
+structlog.get_logger = _tolerant_get_logger
+if hasattr(structlog, "stdlib") and callable(getattr(structlog.stdlib, "get_logger", None)):
+    structlog.stdlib.get_logger = _tolerant_get_logger
+
+_structlog_configure = structlog.configure
+
+
+def _configure(*args, **kwargs):
+    if "logger_factory" in kwargs:
+        kwargs["logger_factory"] = _tolerate_factory(kwargs["logger_factory"])
+    return _structlog_configure(*args, **kwargs)
+
+
+structlog.configure = _configure
+
 from argus_cortex.auth import bearer, check_bearer
 from argus_cortex.gpu import aregistered, build_coordinator, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
@@ -147,6 +207,15 @@ from argus_cortex.limits import BadInput, TooLarge, read_upload
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+
+# argus-cortex may have configured structlog during import via a saved reference
+# to configure(). Wrap that factory too; the proxy below binds it on first use.
+try:
+    _live = getattr(structlog._config, "_CONFIG", None)
+except Exception:
+    _live = None
+if isinstance(_live, dict) and _live.get("logger_factory") is not None:
+    _live["logger_factory"] = _tolerate_factory(_live["logger_factory"])
 
 logger = structlog.get_logger("miso_server")
 
