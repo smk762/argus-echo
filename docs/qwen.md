@@ -26,7 +26,8 @@ Differences from the other engines:
   the model is touched: anything else is a `400`, a longer clip a `413` (checked from the header, and decoding
   stops at the cap). With `reference_text` the clone uses in-context learning
   (the clip's codec tokens plus its transcript); without it, only the speaker embedding (x-vector). It refuses
-  to overwrite an existing clone unless `replace=true` (`409`), and writes a `meta.json` (`voice_name` sets its
+  to overwrite an existing clone unless `replace=true` (`409`), never overwrites another consumer's (`404`,
+  [owners](api.md#clone-owners)), and writes a `meta.json` (`voice_name` sets its
   `name`).
 - `voice_description`, `instruction` and `emotion` steer a built-in CustomVoice speaker; the other engines ignore
   them. A `voice_description` is not a new voice: it is the instruction given to a speaker (`speaker`, else
@@ -59,7 +60,7 @@ behave as on XTTS (see [miso-api.md](miso-api.md#get-clones) for the shapes), wi
   prompt has other tensors and fails). An archive with only a pickled `prompt.pt` (a download from before this
   version) is refused unread, since unpickling an upload can run code: re-export it from a current Qwen engine.
   The prompt is re-serialised from the validated fields. `409` if the id is taken and `replace` is not
-  `true`; `413` over 17 MiB.
+  `true`; `404` if another consumer owns it, whatever `replace` says; `413` over 17 MiB.
 
 ## POST /analyze-clips
 

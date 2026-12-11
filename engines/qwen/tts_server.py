@@ -1914,6 +1914,29 @@ def _clone_lock(companion_id: str) -> asyncio.Lock:
     return lock
 
 
+def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
+    """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
+    answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
+    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
+    one whose meta.json is missing or unreadable. Hold ``_clone_lock(companion_id)``, so the answer still holds when
+    the caller acts on it."""
+    from botocore.exceptions import ClientError
+
+    buf = io.BytesIO()
+    try:
+        _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise  # S3 failing is not "no owner": the route answers 500
+    try:
+        meta = json.loads(buf.getvalue().decode("utf-8"))
+    except ValueError:
+        return False
+    owner = meta.get("owner") if isinstance(meta, dict) else None
+    return owner is not None and owner != consumer
+
+
 # ── Clone routes: named consumer tokens ──────────────────────────────────────
 # The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
 # token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
@@ -1998,12 +2021,12 @@ async def clone_voice(
     """Extract voice clone prompt from reference audio and store in S3.
 
     ``companion_id`` must match ``^[A-Za-z0-9_-]{1,64}$`` (422 otherwise). An
-    existing clone is only overwritten when ``replace`` is true (409 otherwise).
+    existing clone is only overwritten when ``replace`` is true (409 otherwise), and never when another consumer
+    owns it (404, whatever ``replace`` says).
     The clip is read through argus-cortex's ``read_upload``: over
     ``TTS_CLIP_MAX_BYTES`` is a 413. It is decoded before the model is touched
     (``_decode_clip``): not WAV or FLAC, or unreadable, is a 400; longer than
     ``TTS_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.pt`` and a ``meta.json``.
-    This sidecar has no caller identity; ownership is enforced by the gateway.
     """
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
@@ -2021,6 +2044,8 @@ async def clone_voice(
 
     lock = _clone_lock(companion_id)
     async with lock:
+        if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+            return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
         if not replace and await asyncio.to_thread(_s3_object_exists, s3_key):
             return JSONResponse(
                 status_code=409,
@@ -2344,12 +2369,15 @@ def _build_clone_zip(companion_id: str) -> bytes:
 
 
 @app.get("/clones/{companion_id}/download", dependencies=[Depends(_clone_consumer)])
-async def download_clone(companion_id: str):
-    """Download a clone's prompt and metadata as ``<companion_id>.zip``."""
+async def download_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Download a clone's prompt and metadata as ``<companion_id>.zip``. Another consumer's clone is a 404."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     try:
-        data = await asyncio.to_thread(_build_clone_zip, companion_id)
+        async with _clone_lock(companion_id):
+            if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+                raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            data = await asyncio.to_thread(_build_clone_zip, companion_id)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2401,13 +2429,15 @@ def _delete_clone(companion_id: str) -> int:
 
 
 @app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
-async def delete_clone(companion_id: str):
-    """Permanently delete a stored voice clone (``prompt.pt`` + ``meta.json``).
+async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Permanently delete a stored voice clone (``prompt.pt`` + ``meta.json``). Another consumer's clone is a 404.
     A partial delete (some objects refused by S3) is a 500, never ``deleted``."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     try:
         async with _clone_lock(companion_id):
+            if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+                raise FileNotFoundError(f"Voice clone not found: {companion_id}")
             objects = await asyncio.to_thread(_delete_clone, companion_id)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
@@ -2512,11 +2542,13 @@ def _parse_clone_archive(zip_bytes: bytes, companion_override: str, name_overrid
 def _store_imported_clone(
     companion_id: str, items: list, src_meta: dict, name_override: str, replace: bool, owner: str | None = None
 ) -> dict:
-    """Store a validated import. ``CloneExistsError`` if the id is taken and not ``replace``.
-    The caller holds the id's clone lock."""
+    """Store a validated import. ``CloneExistsError`` if the id is taken and not ``replace``; ``FileNotFoundError``
+    if another consumer owns it, whatever ``replace`` says. The caller holds the id's clone lock."""
     import torch
 
     s3_key = _clone_key(companion_id)
+    if _owned_by_another(companion_id, owner):
+        raise FileNotFoundError(f"Voice clone not found: {companion_id}")
     if not replace and _s3_object_exists(s3_key):
         raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
 
@@ -2567,7 +2599,7 @@ async def import_clone(
 
     422 for a bad zip or anything but a valid Qwen ``prompt.safetensors`` (another
     engine's clone, or a legacy pickled ``prompt.pt``, included); 409 when the target id already has a clone,
-    unless ``replace`` is true; 413 for an archive over ``_MAX_ARCHIVE_BYTES``."""
+    unless ``replace`` is true; 404 when another consumer owns it, whatever ``replace`` says; 413 for an archive over ``_MAX_ARCHIVE_BYTES``."""
     try:
         data = await read_upload(archive, _MAX_ARCHIVE_BYTES, what="clone archive")
     except (TooLarge, BadInput) as exc:
@@ -2580,6 +2612,8 @@ async def import_clone(
             )
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
+    except FileNotFoundError as exc:  # another consumer's clone
+        return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:

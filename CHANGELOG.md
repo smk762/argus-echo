@@ -31,6 +31,14 @@
 
 ### Security
 
+- **An owned clone is its owner's** (#141, option 1). On Miso, XTTS and Qwen, a clone whose `meta.json` records an
+  `owner` answers `404` to every other caller on `GET /clones/{id}/download`, `DELETE /clones/{id}`, `/clone-voice`
+  under its id and `/clones/import` onto it (`replace=true` included): another consumer could overwrite a clone and
+  take it over. The check runs under the clone's write lock (Miso gains one). A clone with no recorded owner (made
+  before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller; an anonymous
+  `ECHO_CLONE_INSECURE` caller is nobody's owner. `GET /clones`, synthesis and Grok are unchanged.
+  **Migration:** a consumer that downloaded, replaced or deleted another consumer's clones now gets `404`; the
+  owner has to do it.
 - **Grok stops at a daily character budget.** The engine counts the characters it sends to xAI each UTC day and
   answers `429` (with `Retry-After` until midnight UTC) once `GROK_DAILY_CHARS` would be passed, without calling
   xAI. The default is 1,000,000 characters, about $15 a day; `0` removes the limit. Synthesis is unauthenticated, so

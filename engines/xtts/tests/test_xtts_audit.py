@@ -34,6 +34,8 @@ def client(monkeypatch):
     monkeypatch.setattr(xs, "_mgr", _Mgr())
     monkeypatch.setattr(xs, "_gpu_fault", None, raising=False)
     monkeypatch.setattr(xs, "_gpu_memory_info", lambda: None)
+    # No S3 here: these clones belong to nobody (tests/test_clone_owner.py checks the owner rule).
+    monkeypatch.setattr(xs, "_owned_by_another", lambda companion_id, consumer: False)
     return TestClient(xs.app, raise_server_exceptions=False)
 
 

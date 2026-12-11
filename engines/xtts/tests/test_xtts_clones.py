@@ -201,6 +201,11 @@ class _S3:
         self.errors = set(errors)
         self.deleted = []
 
+    def download_fileobj(self, Bucket, Key, buf):  # the owner check reads meta.json: these clones record none
+        from botocore.exceptions import ClientError
+
+        raise ClientError({"Error": {"Code": "404"}}, "GetObject")
+
     def get_paginator(self, name):
         s3 = self
 
