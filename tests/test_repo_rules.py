@@ -647,15 +647,67 @@ def test_every_gpu_engine_carries_the_same_plain_http_broker_guard() -> None:
         assert "aregistered(_gpu_coordinator())" in source and "aregistered(coordinator_from_env())" not in source, path
 
 
+_LOOPBACK_PORT = re.compile(r'- "\$\{ECHO_BIND:-127\.0\.0\.1\}:[^"\n]+"')
+
+
+def _published_ports(compose: str) -> list[list[str]]:
+    """Every line of every ``ports:`` block, one list per block, comments and blank lines left out. A block ends at
+    the first line indented no deeper than its ``ports:`` key that isn't a list item. An inline value
+    (``ports: ["8145:8031"]``) is kept as the block's one line, so it fails the loopback check."""
+    lines = compose.splitlines()
+    blocks: list[list[str]] = []
+    for number, line in enumerate(lines):
+        key = re.match(r"^( *)ports:(.*)$", line)
+        if not key:
+            continue
+        indent, inline = len(key[1]), key[2].split("#", 1)[0].strip()
+        block = [inline] if inline else []
+        for nxt in lines[number + 1 :]:
+            text = nxt.strip()
+            if not text or text.startswith("#"):
+                continue
+            if len(nxt) - len(nxt.lstrip()) <= indent and not text.startswith("-"):
+                break
+            block.append(text)
+        blocks.append(block)
+    return blocks
+
+
+def test_the_port_scan_reads_every_entry_of_a_block() -> None:
+    compose = (
+        "services:\n"
+        "  a:\n"
+        "    ports:\n"
+        '      - "${ECHO_BIND:-127.0.0.1}:8140:8031"\n'
+        "      # a comment\n"
+        '      - "8146:8032"\n'
+        "      - target: 9000\n"
+        "        host_ip: 0.0.0.0\n"
+        "    environment:\n"
+        "      X: 1\n"
+        "  b:\n"
+        '    ports: ["9001:9001"]\n'
+    )
+    blocks = _published_ports(compose)
+    assert blocks == [
+        ['- "${ECHO_BIND:-127.0.0.1}:8140:8031"', '- "8146:8032"', "- target: 9000", "host_ip: 0.0.0.0"],
+        ['["9001:9001"]'],
+    ]
+    assert [bool(_LOOPBACK_PORT.fullmatch(line)) for line in blocks[0]] == [True, False, False, False]
+    assert not _LOOPBACK_PORT.fullmatch(blocks[1][0])
+
+
 def test_every_published_port_binds_to_loopback_by_default() -> None:
     # Every route but /admin/* is unauthenticated, and Grok's synthesis is billed: a port published as a bare
-    # "8145:8031" would be on every interface of the host. ECHO_BIND is the one opt-in.
+    # "8145:8031" would be on every interface of the host. ECHO_BIND is the one opt-in. Every line of every ports:
+    # block is checked, so a second entry, an unquoted one or the long syntax (target:, host_ip:) fails too.
     compose = (ROOT / "compose.yaml").read_text()
-    ports = re.findall(r"^ +ports:\n +- \"([^\"\n]+)\"", compose, re.M)
-    assert len(ports) >= 10, ports  # five engines and five bridges
-    for port in ports:
-        assert port.startswith("${ECHO_BIND:-127.0.0.1}:"), f"compose.yaml publishes {port} off ECHO_BIND"
-    assert compose.count("ports:") == len(ports), "a ports: block this scan does not read"
+    blocks = _published_ports(compose)
+    assert len(blocks) >= 10, blocks  # five engines and five bridges
+    for block in blocks:
+        assert block, "an empty ports: block"
+        for line in block:
+            assert _LOOPBACK_PORT.fullmatch(line), f"compose.yaml publishes {line!r} off ECHO_BIND"
     # The hosted engine's doc says so where it says how to start it, not only further down.
     run_it = re.search(r"^## Run it\n(?P<body>.*?)^## ", (ROOT / "docs" / "grok.md").read_text(), re.M | re.S)
     assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]

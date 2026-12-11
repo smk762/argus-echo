@@ -3,7 +3,6 @@ stored prompt.pt blobs are never unpickled with code execution."""
 
 import asyncio
 import io
-import os
 import pickle
 import tempfile
 import unittest
@@ -14,9 +13,19 @@ import torch
 import miso_server as srv
 
 
+_PAYLOAD_RAN: list[str] = []
+
+
+def _payload(marker: str) -> str:
+    # A module-level callable this test controls. Pickle records os.system as posix.system, so patching os.system
+    # could never see the payload run; this hook is what the unpickler would call, and it records that it ran.
+    _PAYLOAD_RAN.append(marker)
+    return marker
+
+
 class _Boom:
     def __reduce__(self):
-        return (os.system, ("echo pwned",))
+        return (_payload, ("pwned",))
 
 
 def _prompt_bytes(**extra) -> bytes:
@@ -82,10 +91,14 @@ class CloneIdSafetyTest(unittest.TestCase):
 
     def test_load_clone_uses_weights_only(self):
         self.storage.put("voice_clones/evil/prompt.pt", pickle.dumps({"ref_audio": _Boom()}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
-        with mock.patch("os.system") as system:
+        _PAYLOAD_RAN.clear()
+        with mock.patch.object(torch, "load", wraps=torch.load) as load:
             with self.assertRaises(ValueError):
                 srv._load_clone("evil")
-            system.assert_not_called()
+        self.assertEqual(_PAYLOAD_RAN, [], "the stored pickle's payload ran")
+        self.assertTrue(load.called)
+        for call in load.call_args_list:
+            self.assertIs(call.kwargs.get("weights_only"), True)
         self.assertNotIn("voice_clones/evil/prompt.pt", srv._clone_cache)
 
     def test_load_clone_validates_structure(self):
