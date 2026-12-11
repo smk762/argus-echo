@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import json
 import re
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,33 +24,6 @@ def _verifier():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def test_discover_xtts_weight_digests() -> None:
-    """Temporary: print the commit and content SHA-256s so the pin can be recorded. Always fails."""
-
-    def get(url: str) -> bytes:
-        request = urllib.request.Request(url, headers={"User-Agent": "argus-echo-pin"})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read()
-
-    meta = json.loads(get("https://huggingface.co/api/models/coqui/XTTS-v2"))
-    revision = meta["sha"]
-    entries = json.loads(get(f"https://huggingface.co/api/models/coqui/XTTS-v2/tree/{revision}?recursive=1"))
-    by_name = {entry["path"]: entry for entry in entries if entry.get("type") == "file"}
-    lines = [f"revision={revision}", f"gated={meta.get('gated')!r}"]
-    for name in WEIGHTS:
-        entry = by_name.get(name)
-        if entry is None:
-            lines.append(f"MISSING {name} paths={sorted(by_name)}")
-            continue
-        oid = str((entry.get("lfs") or {}).get("oid") or "")
-        if oid.startswith("sha256:"):
-            lines.append(f"{oid.split(':', 1)[1]}  {name}")
-        else:
-            blob = get(f"https://huggingface.co/coqui/XTTS-v2/resolve/{revision}/{name}")
-            lines.append(f"{hashlib.sha256(blob).hexdigest()}  {name}")
-    raise AssertionError("\n".join(lines))
 
 
 def test_xtts_image_pins_baked_weights_by_sha256() -> None:

@@ -592,7 +592,7 @@ class XTTSModelManager:
     def _stock_paths(self) -> tuple[str, Optional[str], str]:
         """``(checkpoint_dir, checkpoint_path, config_path)`` of the stock model, downloaded if it isn't cached."""
         # The image sets this to the directory it checked against xtts_v2.sha256. Loading those files
-        # skips ModelManager, which fetches whatever the registry currently serves under XTTS_MODEL.
+        # skips the registry download, which fetches whatever is currently served under XTTS_MODEL.
         baked = os.getenv("XTTS_WEIGHTS_DIR", "").strip()
         if baked:
             checkpoint_dir = os.fspath(baked)

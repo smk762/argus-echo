@@ -65,7 +65,7 @@ USER echo
 # The Coqui registry name is mutable. Fetch one Hugging Face commit and refuse the layer
 # unless every weight file matches the SHA-256s recorded in xtts_v2.sha256.
 ARG XTTS_HF_REPO=coqui/XTTS-v2
-ARG XTTS_HF_REVISION=0000000000000000000000000000000000000000
+ARG XTTS_HF_REVISION=6c2b0d75eae4b7047358e3b6bd9325f857d43f77
 ENV XTTS_WEIGHTS_DIR=/home/echo/.local/share/xtts-v2 \
     XTTS_HF_REPO=${XTTS_HF_REPO} \
     XTTS_HF_REVISION=${XTTS_HF_REVISION}
