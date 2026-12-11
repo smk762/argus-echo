@@ -51,7 +51,8 @@ Env vars:
                           A request `temperature`, then a clone meta.json
                           `temperature`, override this. Clamped to 0.1–1.5.
   MISO_TOPK             — default top-k (default 50). Same override order
-                          (`topk` on the request, then meta.json). Clamped to 1–200.
+                          (`topk` on the request, then meta.json). A request
+                          below 1 is rejected; other overrides are clamped to 1–200.
   MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
   MISO_STREAM_CHUNK_MS  — PCM chunk granularity for /synthesise/stream (default 240)
   MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
@@ -1931,7 +1932,8 @@ class SynthesiseRequest(BaseModel):
     device: Optional[str] = None             # XTTS-only ("cpu"); unused by Miso, accepted for compat
     # None → clone meta.json (when present) → MISO_TEMPERATURE / MISO_TOPK.
     temperature: Optional[float] = Field(default=None, allow_inf_nan=False)
-    topk: Optional[int] = None
+    # 0 and negative crash or disable top-k. Larger than the codebook is clamped in sample_topk.
+    topk: Optional[int] = Field(default=None, ge=1)
     # Previous utterance(s), oldest first, placed after the clone's reference.
     # Omitted → behaviour is unchanged.
     context: Optional[list[ContextSegment]] = None
