@@ -2,7 +2,10 @@
 # (pyproject.toml / uv.lock). The Dockerfile installs the server packages itself; CI
 # (engines.yml) and ai-code-auditor's validate_patch install this file for the tests.
 setuptools
-fastapi
+# Pinned to the versions server-constraints.txt ships: unpinned, fastapi resolves to a release whose
+# telemetry calls opentelemetry's get_logger with a signature the resolved opentelemetry-api lacks.
+fastapi==0.165.0
+opentelemetry-api==1.45.2
 uvicorn[standard]
 python-multipart
 structlog
