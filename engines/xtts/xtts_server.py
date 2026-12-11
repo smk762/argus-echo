@@ -36,6 +36,8 @@ under the same `voice_clones/{companion_id}/prompt.pt` key the Qwen path used.
 
 Env vars:
   XTTS_MODEL           — Coqui model id (default tts_models/multilingual/multi-dataset/xtts_v2)
+  XTTS_WEIGHTS_DIR     — pinned stock weights (config.json, model.pth, …). The image sets this to the
+                         files checked at build against xtts_v2.sha256. Empty, download XTTS_MODEL
   XTTS_DEVICE          — "cuda:0" (default) or "cpu"
   XTTS_PRELOAD         — "1" to load to GPU at startup, "0" (default) lazy
   XTTS_USE_DEEPSPEED   — "1" to enable DeepSpeed inference (default "0")
@@ -589,6 +591,17 @@ class XTTSModelManager:
 
     def _stock_paths(self) -> tuple[str, Optional[str], str]:
         """``(checkpoint_dir, checkpoint_path, config_path)`` of the stock model, downloaded if it isn't cached."""
+        # The image sets this to the directory it checked against xtts_v2.sha256. Loading those files
+        # skips ModelManager, which fetches whatever the registry currently serves under XTTS_MODEL.
+        baked = os.getenv("XTTS_WEIGHTS_DIR", "").strip()
+        if baked:
+            checkpoint_dir = os.fspath(baked)
+            config_path = os.path.join(checkpoint_dir, "config.json")
+            model_file = os.path.join(checkpoint_dir, "model.pth")
+            if not (os.path.isfile(config_path) and os.path.isfile(model_file)):
+                raise RuntimeError(f"XTTS_WEIGHTS_DIR ({checkpoint_dir}) is missing config.json or model.pth")
+            return checkpoint_dir, model_file, config_path
+
         from TTS.utils.manage import ModelManager
 
         # Download (no-op if cached). coqui-tts may return the checkpoint

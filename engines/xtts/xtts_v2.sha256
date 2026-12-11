@@ -1,0 +1,8 @@
+# SHA-256 of the XTTS-v2 files the image bakes. engines/xtts/Dockerfile downloads
+# coqui/XTTS-v2 at XTTS_HF_REVISION and refuses the layer unless these match.
+# Update only when intentionally moving the pin.
+# placeholder — replaced with the digests of that revision before the pin is used
+0000000000000000000000000000000000000000000000000000000000000000  config.json
+0000000000000000000000000000000000000000000000000000000000000000  model.pth
+0000000000000000000000000000000000000000000000000000000000000000  vocab.json
+0000000000000000000000000000000000000000000000000000000000000000  speakers_xtts.pth
