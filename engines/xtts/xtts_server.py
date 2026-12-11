@@ -286,7 +286,8 @@ def _resolve_checkpoint(name: str) -> Path:
 
 
 # sha256 by (resolved path, size, mtime): a reload of unchanged files (after an idle unload) is not hashed again.
-_hash_cache: dict[tuple[str, int, int], str] = {}
+_HASH_CACHE_MAX = 256
+_hash_cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 _hash_cache_lock = threading.Lock()
 
 
@@ -295,6 +296,7 @@ def _sha256(path: Path) -> str:
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
     with _hash_cache_lock:
         if key in _hash_cache:
+            _hash_cache.move_to_end(key)
             return _hash_cache[key]
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -303,6 +305,9 @@ def _sha256(path: Path) -> str:
     value = digest.hexdigest()
     with _hash_cache_lock:
         _hash_cache[key] = value
+        _hash_cache.move_to_end(key)
+        while len(_hash_cache) > _HASH_CACHE_MAX:
+            _hash_cache.popitem(last=False)
     return value
 
 
