@@ -8,6 +8,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "engines"
 
@@ -120,7 +122,17 @@ def _passes_text_splitting(source: str) -> bool:
 
 def _splits_text(engine: str) -> bool:
     """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
-    return any(_passes_text_splitting(p.read_text()) for p in (ENGINES / engine).glob("*.py"))
+    directory = ENGINES / engine
+    if not directory.is_dir():
+        # A misspelled or renamed engine would glob nothing and read as "doesn't split": fail instead.
+        raise FileNotFoundError(f"no engine directory {directory}")
+    return any(_passes_text_splitting(p.read_text()) for p in directory.glob("*.py"))
+
+
+def test_a_missing_engine_directory_fails_loudly() -> None:
+    # A misspelled or renamed engine must not read as "doesn't split text": the spaCy check would skip it silently.
+    with pytest.raises(FileNotFoundError, match="no_such_engine"):
+        _splits_text("no_such_engine")
 
 
 def test_an_engine_that_splits_text_installs_spacy() -> None:
