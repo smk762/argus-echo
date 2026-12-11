@@ -245,17 +245,23 @@ def _auth() -> dict[str, str]:
 _http: httpx.AsyncClient | None = None
 _http_loop: asyncio.AbstractEventLoop | None = None
 _http_transport: Any = None
+# aclose() tasks for a client replaced while its loop is still running. Held so they are not collected before they
+# run: before 3.12 a bare create_task() is only weakly referenced.
+_closing: set[asyncio.Task[None]] = set()
 
 
 def _client() -> httpx.AsyncClient:
     """The engine's one xAI client. Its pool keeps connections open for GROK_KEEPALIVE_S, so a request reuses one
     instead of paying for a DNS lookup and a TLS handshake. Rebuilt if the event loop or the transport changes (tests).
-    The key is not on the client: each request sends it (``_auth``), so the pool never outlives a key change."""
+    The client that was just replaced is closed, or its transport dropped if that loop is already gone, so the pool
+    is not left to GC. The key is not on the client: each request sends it (``_auth``), so the pool never outlives
+    a key change."""
     global _http, _http_loop, _http_transport
     # The loop and transport themselves, not their id(): a collected loop's id can be given to the next one, and a
     # client pooled on a closed loop would pass for this loop's. Holding them also keeps the ids from being reused.
     loop = asyncio.get_running_loop()
     if _http is None or _http.is_closed or _http_loop is not loop or _http_transport is not transport:
+        old, old_loop = _http, _http_loop
         _http = httpx.AsyncClient(
             base_url=API_BASE,
             timeout=httpx.Timeout(TIMEOUT_S, connect=10),
@@ -266,14 +272,129 @@ def _client() -> httpx.AsyncClient:
             ),
         )
         _http_loop, _http_transport = loop, transport
+        _release_replaced_client(old, old_loop)
     return _http
 
 
+def _release_replaced_client(old: httpx.AsyncClient | None, old_loop: asyncio.AbstractEventLoop | None) -> None:
+    """Close a live client ``_client`` is about to forget. Sync: schedule ``aclose()`` on that client's loop when
+    the loop can still run it, otherwise drop the transport. An already-closed client has nothing left to release."""
+    if old is None or old.is_closed:
+        return
+    if not _schedule_aclose(old, old_loop):
+        _drop_transport(old)
+
+
+def _schedule_aclose(client: httpx.AsyncClient, loop: asyncio.AbstractEventLoop | None) -> bool:
+    """Schedule ``client.aclose()`` on ``loop``. False when that loop is gone or no longer running."""
+    if loop is None or loop.is_closed() or not loop.is_running():
+        return False
+
+    def _start() -> None:
+        try:
+            task = loop.create_task(client.aclose())
+        except RuntimeError:
+            _drop_transport(client)
+            return
+        _closing.add(task)
+        task.add_done_callback(_forget_close_task)
+
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    try:
+        if running is loop:
+            _start()
+        else:
+            loop.call_soon_threadsafe(_start)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _forget_close_task(task: asyncio.Task[None]) -> None:
+    _closing.discard(task)
+    if not task.cancelled():
+        task.exception()  # retrieved, so a failed aclose is not "never retrieved"
+
+
+def _drop_transport(client: httpx.AsyncClient) -> None:
+    """Release a client's pooled sockets without an event loop, and mark it closed.
+
+    A loop that has already stopped cannot run ``aclose()``, and the client's ``__del__`` only warns, so the
+    keep-alive sockets would stay open until process exit. The pool is cleared here and each stream closed.
+    """
+    transport = getattr(client, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    connections = list(getattr(pool, "_connections", None) or [])
+    if pool is not None:
+        try:
+            pool._connections = []
+            pool._closed = True
+        except Exception:
+            pass
+    for connection in connections:
+        _close_connection_now(connection)
+    state = getattr(client, "_state", None)
+    closed = getattr(type(state), "CLOSED", None)
+    if closed is not None:
+        try:
+            client._state = closed
+        except Exception:
+            pass
+
+
+def _close_connection_now(connection: Any) -> None:
+    for obj in (connection, getattr(connection, "_connection", None)):
+        if obj is None:
+            continue
+        stream = getattr(obj, "_network_stream", None)
+        if stream is None:
+            continue
+        inner = getattr(stream, "_stream", None)
+        for candidate in (stream, inner):
+            close = getattr(candidate, "close", None)
+            if close is None or asyncio.iscoroutinefunction(close):
+                continue
+            try:
+                close()
+            except Exception:
+                pass
+        extra = getattr(inner, "extra", None)
+        if not callable(extra):
+            continue
+        try:
+            raw = inner.extra(anyio.abc.SocketAttribute.raw_socket)
+        except Exception:
+            continue
+        closer = getattr(raw, "close", None)
+        if closer is None:
+            continue
+        try:
+            closer()
+        except Exception:
+            pass
+
+
 async def _close_client() -> None:
+    """Release the pooled client. Safe when its loop is already closed: test suites that build a loop per test call
+    this from the fixture so the pool is not left to GC."""
     global _http, _http_loop, _http_transport
-    if _http is not None and not _http.is_closed:
-        await _http.aclose()
+    client, loop = _http, _http_loop
     _http = _http_loop = _http_transport = None
+    if client is None or client.is_closed:
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    # Same loop (the lifespan, or a fixture running on the client's loop): wait for the pool to close.
+    if loop is None or loop is running:
+        await client.aclose()
+        return
+    if not _schedule_aclose(client, loop):
+        _drop_transport(client)
 
 
 def _upstream_message(body: bytes) -> str:
