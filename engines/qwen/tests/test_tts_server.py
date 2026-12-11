@@ -362,6 +362,10 @@ class CloneVoiceTests(unittest.TestCase):
 
         self.client = TestClient(tts_server.app)
         self.files = {"audio": ("a.wav", _wav(), "audio/wav")}
+        # No S3 here: these clones belong to nobody (tests/test_clones.py checks the owner rule).
+        patcher = mock.patch.object(tts_server, "_owned_by_another", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _post(self, **data):
         return self.client.post("/clone-voice", files=self.files, data=data)

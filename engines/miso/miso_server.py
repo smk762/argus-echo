@@ -123,6 +123,7 @@ import random
 import re
 import socket
 import tempfile
+import threading
 import time
 import traceback
 import uuid
@@ -905,6 +906,14 @@ class MisoModelManager:
 
 _mgr = MisoModelManager()
 _clone_cache: OrderedDict = OrderedDict()
+# Held across a stored clone's owner check and writes (prompt.pt, meta.json, cache entry), so a create, import or
+# delete of one id can't act on an owner another request has just changed. Striped by id: a fixed number of locks,
+# and unrelated ids rarely wait.
+_clone_write_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _clone_write_lock(companion_id: str) -> threading.Lock:
+    return _clone_write_locks[hash(companion_id) % len(_clone_write_locks)]
 
 
 def _gpu_memory_info() -> dict | None:
@@ -1081,6 +1090,23 @@ def _load_clone_meta(clone_id: str) -> dict:
         logger.warning("clone_meta_unreadable", key=key, error=str(exc))
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
+    """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
+    answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
+    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
+    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
+    when the caller acts on it. A storage failure raises: it is not "no owner"."""
+    key = f"voice_clones/{companion_id}/meta.json"
+    if not _storage.exists(key):
+        return False
+    try:
+        meta = json.loads(_storage.get(key).decode("utf-8"))
+    except ValueError:
+        return False
+    owner = meta.get("owner") if isinstance(meta, dict) else None
+    return owner is not None and owner != consumer
 
 
 # ── Length budget (#3) ───────────────────────────────────────────────────────
@@ -2617,10 +2643,6 @@ async def clone_voice(
     buf = io.BytesIO()
     torch.save(prompt, buf)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    # Re-cloning overwrites meta.json; keep any pinned temperature/top-k.
-    previous_meta = await asyncio.to_thread(_load_clone_meta, s3_key)
-    await asyncio.to_thread(_storage.put, s3_key, buf.getvalue(), "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -2637,16 +2659,23 @@ async def clone_voice(
         "engine": "miso",
         "owner": consumer,
         "created_at": time.time(),
-        **_sampling_meta_fields(previous_meta),
     }
-    await asyncio.to_thread(
-        _storage.put, f"voice_clones/{companion_id}/meta.json",
-        json.dumps(meta).encode("utf-8"), "application/json",
-    )
 
-    _clone_cache[s3_key] = prompt
-    if len(_clone_cache) > _CLONE_CACHE_MAX:
-        _clone_cache.popitem(last=False)
+    def _store() -> bool:
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                return False  # another consumer's clone: never overwritten, never taken over
+            # Re-cloning overwrites meta.json; keep any pinned temperature/top-k.
+            meta.update(_sampling_meta_fields(_load_clone_meta(s3_key)))
+            _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
+            _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
+            _clone_cache[s3_key] = prompt
+            if len(_clone_cache) > _CLONE_CACHE_MAX:
+                _clone_cache.popitem(last=False)
+            return True
+
+    if not await asyncio.to_thread(_store):
+        return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
 
     logger.info("voice_cloned", companion_id=companion_id, clips=num_clips, uploaded=len(clips), duration=total_seconds, s3_key=s3_key)
     return {**meta, "duration": total_seconds, "clips": reports}
@@ -2728,11 +2757,18 @@ def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
     return None
 
 
-def _delete_clone(companion_id: str) -> bool:
+def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
+    """Delete a clone by id or name. False when there is none, or it is another consumer's."""
     cid = _resolve_clone_companion_id(companion_id)
     if not cid or not _is_valid_companion_id(cid):
         return False
+    with _clone_write_lock(cid):
+        if _owned_by_another(cid, consumer):
+            return False
+        return _delete_clone_objects(cid)
 
+
+def _delete_clone_objects(cid: str) -> bool:
     prefix = f"voice_clones/{cid}/"
     keys = [k for k in _storage.list_keys(prefix) if k.startswith(prefix)]
     if not keys:
@@ -2750,9 +2786,10 @@ def _delete_clone(companion_id: str) -> bool:
 
 
 @app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
-async def delete_clone(companion_id: str):
+async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Delete a stored clone. Another consumer's clone is a 404."""
     try:
-        removed = await asyncio.to_thread(_delete_clone, companion_id)
+        removed = await asyncio.to_thread(_delete_clone, companion_id, consumer)
     except Exception as exc:
         logger.error("clone_delete_error", companion_id=companion_id, error=str(exc))
         return JSONResponse(status_code=500, content={"error": f"Failed to delete clone: {exc}"})
@@ -2879,9 +2916,19 @@ def _build_clone_zip(companion_id: str) -> bytes:
 
 
 @app.get("/clones/{companion_id}/download", dependencies=[Depends(_clone_consumer)])
-async def download_clone(companion_id: str):
+async def download_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Download a clone as a zip. Another consumer's clone is a 404."""
+
+    def _download() -> bytes:
+        if not _is_valid_companion_id(companion_id):
+            raise ValueError(f"Invalid voice clone id: {companion_id!r}")
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            return _build_clone_zip(companion_id)
+
     try:
-        data = await asyncio.to_thread(_build_clone_zip, companion_id)
+        data = await asyncio.to_thread(_download)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
@@ -2910,7 +2957,8 @@ def _import_clone(
 
     The target id comes from the override, else the archive's own metadata, so
     an existing clone under it is never replaced unless ``replace`` is true
-    (``CloneExistsError`` otherwise), as on the XTTS engine. An archive holding
+    (``CloneExistsError`` otherwise), as on the XTTS engine, and never when
+    another consumer owns it (``FileNotFoundError``, whatever ``replace`` says). An archive holding
     only a legacy prompt.pt is refused unread: uploaded bytes never reach
     torch.load or any other unpickler."""
     import torch
@@ -2975,15 +3023,10 @@ def _import_clone(
     companion_id = companion_id[:64].strip("-") or f"voice-{int(time.time())}"
     if not _is_valid_companion_id(companion_id):
         raise ValueError(f"Invalid companion_id: {companion_id!r}")
-    if not replace and _storage.exists(f"voice_clones/{companion_id}/prompt.pt"):
-        raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
-
     # Stored clones stay prompt.pt, re-serialised here from the validated tensors.
     buf = io.BytesIO()
     torch.save(prompt, buf)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -2997,11 +3040,16 @@ def _import_clone(
         "created_at": time.time(),
         **_sampling_meta_fields(src_meta),
     }
-    _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
-
-    _clone_cache[s3_key] = prompt
-    if len(_clone_cache) > _CLONE_CACHE_MAX:
-        _clone_cache.popitem(last=False)
+    with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, owner):
+            raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+        if not replace and _storage.exists(s3_key):
+            raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
+        _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
+        _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
+        _clone_cache[s3_key] = prompt
+        if len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}
 
@@ -3015,7 +3063,8 @@ async def import_clone(
     consumer: str | None = Depends(_clone_consumer),
 ):
     """Import a downloaded voice archive. 409 when the target id already has a
-    clone, unless ``replace`` is true."""
+    clone, unless ``replace`` is true; 404 when another consumer owns it, whatever
+    ``replace`` says."""
     try:
         data = await read_upload(archive, MAX_ARCHIVE_BYTES, what="clone archive")
     except (TooLarge, BadInput) as exc:
@@ -3024,6 +3073,8 @@ async def import_clone(
         meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
+    except FileNotFoundError as exc:  # another consumer's clone
+        return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:

@@ -107,7 +107,8 @@ clones (xAI stores its custom voices) and keeps its WAVs on local disk for a day
 
 `/admin/*` is closed until `ARGUS_ADMIN_TOKEN` is set (`openssl rand -hex 32`). The clone routes (create, download,
 replace, delete) need a named consumer's token from `ECHO_CLONE_TOKENS` (`argus-mask:<token>,agent-composer:<token>`)
-and are closed until one is configured; the engine logs who called and records them as the clone's `owner`. **Synthesis and `GET /clones` are always open** (on Grok, synthesis spends your
+and are closed until one is configured; the engine logs who called and records them as the clone's `owner`, and
+other consumers get `404` from an owned clone's download, replace and delete. **Synthesis and `GET /clones` are always open** (on Grok, synthesis spends your
 xAI credit): keep the ports on a trusted network or behind an authenticating gateway, and reach engines and the
 broker from other machines over https (`https://<service>.smk.dog`-style), never plain http.
 On the grok engine an open port also lets anyone spend your xAI credit.

@@ -2102,6 +2102,29 @@ def _store_clone(companion_id: str, prompt: dict, meta: dict) -> None:
             _clone_cache.popitem(last=False)
 
 
+def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
+    """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
+    answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
+    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
+    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
+    when the caller acts on it."""
+    from botocore.exceptions import ClientError
+
+    buf = io.BytesIO()
+    try:
+        _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise  # S3 failing is not "no owner": the route answers 500
+    try:
+        meta = json.loads(buf.getvalue().decode("utf-8"))
+    except ValueError:
+        return False
+    owner = meta.get("owner") if isinstance(meta, dict) else None
+    return owner is not None and owner != consumer
+
+
 # ── Clone routes: named consumer tokens ──────────────────────────────────────
 # The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
 # token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
@@ -2299,11 +2322,15 @@ async def clone_voice(
         "created_at": time.time(),
     }
 
-    def _store() -> None:
+    def _store() -> bool:
         with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                return False  # another consumer's clone: never overwritten, never taken over
             _store_clone(companion_id, prompt, meta)
+            return True
 
-    await asyncio.to_thread(_store)
+    if not await asyncio.to_thread(_store):
+        return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
 
     logger.info(
         "voice_cloned",
@@ -2488,12 +2515,19 @@ def _build_clone_zip(companion_id: str) -> bytes:
 
 
 @app.get("/clones/{companion_id}/download", dependencies=[Depends(_clone_consumer)])
-async def download_clone(companion_id: str):
-    """Download a clone's latents + metadata sidecar as a zip."""
+async def download_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Download a clone's latents + metadata sidecar as a zip. Another consumer's clone is a 404."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
+
+    def _download() -> bytes:
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            return _build_clone_zip(companion_id)
+
     try:
-        data = await asyncio.to_thread(_build_clone_zip, companion_id)
+        data = await asyncio.to_thread(_download)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2542,14 +2576,16 @@ def _delete_clone(companion_id: str) -> int:
 
 
 @app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
-async def delete_clone(companion_id: str):
-    """Permanently delete a stored voice clone (prompt.pt + meta.json) from S3.
+async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Permanently delete a stored voice clone (prompt.pt + meta.json) from S3. Another consumer's clone is a 404.
     A partial delete (some objects refused by S3) is a 500, never ``deleted``."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     try:
         def _delete() -> int:
             with _clone_write_lock(companion_id):
+                if _owned_by_another(companion_id, consumer):
+                    raise FileNotFoundError(f"Voice clone not found: {companion_id}")
                 return _delete_clone(companion_id)
 
         objects = await asyncio.to_thread(_delete)
@@ -2606,7 +2642,8 @@ def _import_clone(
 
     The target id comes from the override, else the archive's metadata, so an
     existing clone under it is never replaced unless ``replace`` is true
-    (``CloneExistsError`` otherwise).
+    (``CloneExistsError`` otherwise), and never when another consumer owns it
+    (``FileNotFoundError``, whatever ``replace`` says).
     """
     import zipfile
 
@@ -2672,6 +2709,8 @@ def _import_clone(
         "created_at": time.time(),
     }
     with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, owner):
+            raise FileNotFoundError(f"Voice clone not found: {companion_id}")
         if not replace and _s3_object_exists(s3_key):
             raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
         _store_clone(companion_id, prompt, meta)
@@ -2690,8 +2729,8 @@ async def import_clone(
 ):
     """Import a previously downloaded voice archive (prompt.safetensors + meta.json zip).
 
-    409 when the target id already has a clone, unless ``replace`` is true; 413
-    for an archive over ``_MAX_ARCHIVE_BYTES``."""
+    409 when the target id already has a clone, unless ``replace`` is true; 404 when another consumer owns it,
+    whatever ``replace`` says; 413 for an archive over ``_MAX_ARCHIVE_BYTES``."""
     if archive.size is not None and archive.size > _MAX_ARCHIVE_BYTES:
         return JSONResponse(status_code=413, content={"error": f"Archive is larger than {_MAX_ARCHIVE_BYTES} bytes"})
     data = await archive.read(_MAX_ARCHIVE_BYTES + 1)
@@ -2701,6 +2740,8 @@ async def import_clone(
         meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
+    except FileNotFoundError as exc:  # another consumer's clone
+        return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:

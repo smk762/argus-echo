@@ -839,5 +839,124 @@ class ConcurrencyTests(_Base):
         self.assertEqual(codes, [200, 409])
 
 
+# ── Owned clones (#141, docs/api.md#clone-owners) ─────────────────────────────
+
+MASK, COMPOSER = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+
+
+class OwnerTests(_Base):
+    """An owned clone answers 404 to every other consumer on download, replace and delete; one with no recorded
+    owner stays open to every consumer. The check runs under the clone's lock."""
+
+    def setUp(self):
+        super().setUp()
+        base = mock.Mock()
+        base.create_voice_clone_prompt.return_value = [icl_item("the transcript")]
+        mgr = TTSModelManager()
+        mgr.keep_alive_gpu = mgr.keep_alive_cpu = -1
+        mgr._base_model, mgr._state = base, ModelState.GPU
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(tts_server, "_mgr", mgr))
+        tokens = f"argus-mask:{MASK},agent-composer:{COMPOSER}"
+        stack.enter_context(mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": tokens}))
+
+    def own(self, companion_id, owner="argus-mask"):
+        meta = {"companion_id": companion_id, "name": companion_id}
+        if owner != "-":
+            meta["owner"] = owner
+        self.store(companion_id, [icl_item()], meta)
+
+    def meta(self, companion_id="alice"):
+        return json.loads(self.s3.objects[f"voice_clones/{companion_id}/meta.json"])
+
+    @staticmethod
+    def auth(token):
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
+    def download(self, token, cid="alice"):
+        return self.client.get(f"/clones/{cid}/download", headers=self.auth(token))
+
+    def delete(self, token, cid="alice"):
+        return self.client.delete(f"/clones/{cid}", headers=self.auth(token))
+
+    def import_(self, token, cid="alice", replace=True):
+        data = archive(packed([xvec_item()]), {"name": "Imported"})
+        return self.client.post(
+            "/clones/import", files={"archive": ("a.zip", data, "application/zip")},
+            data={"companion_id": cid, "replace": str(replace).lower()}, headers=self.auth(token),
+        )
+
+    def clone(self, token, cid="alice", replace=True):
+        return self.client.post(
+            "/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+            data={"companion_id": cid, "reference_text": "the transcript", "replace": str(replace).lower()},
+            headers=self.auth(token),
+        )
+
+    def test_another_consumer_gets_404_and_changes_nothing(self):
+        self.own("alice")
+        before = dict(self.s3.objects)
+        self.assertEqual(self.download(COMPOSER).status_code, 404)
+        for replace in (True, False):
+            self.assertEqual(self.import_(COMPOSER, replace=replace).status_code, 404)
+            self.assertEqual(self.clone(COMPOSER, replace=replace).status_code, 404)
+        self.assertEqual(self.delete(COMPOSER).status_code, 404)
+        self.assertEqual(self.s3.objects, before)  # not overwritten, not taken over, not deleted
+        self.assertEqual(self.meta()["owner"], "argus-mask")
+
+    def test_the_owner_downloads_replaces_and_deletes(self):
+        self.own("alice")
+        self.assertEqual(self.download(MASK).status_code, 200)
+        r = self.import_(MASK)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((self.meta()["owner"], self.meta()["name"]), ("argus-mask", "Imported"))
+        r = self.clone(MASK)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.meta()["owner"], "argus-mask")
+        self.assertEqual(self.delete(MASK).status_code, 200)
+        self.assertEqual(self.s3.objects, {})
+
+    def test_a_clone_with_no_recorded_owner_stays_open_to_every_consumer(self):
+        for owner in ("-", None):
+            with self.subTest(owner=owner):
+                for cid in ("legacy", "legacy-clone", "legacy-gone"):
+                    self.own(cid, owner)
+                self.assertEqual(self.download(COMPOSER, "legacy").status_code, 200)
+                r = self.import_(COMPOSER, "legacy")
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(self.meta("legacy")["owner"], "agent-composer")  # re-created: now it has one
+                self.assertEqual(self.clone(MASK, "legacy-clone").status_code, 200)
+                self.assertEqual(self.meta("legacy-clone")["owner"], "argus-mask")
+                self.assertEqual(self.delete(MASK, "legacy-gone").status_code, 200)
+
+    def test_without_tokens_an_owned_clone_stays_closed_and_an_unowned_one_open(self):
+        # ECHO_CLONE_INSECURE names no consumer, so it records no owner and is nobody's owner.
+        self.own("alice")
+        self.own("bob", "-")
+        with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": "", "ECHO_CLONE_INSECURE": "1"}):
+            self.assertEqual(self.download(None).status_code, 404)
+            self.assertEqual(self.delete(None).status_code, 404)
+            self.assertEqual(self.download(None, "bob").status_code, 200)
+            r = self.import_(None, "bob")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertIsNone(self.meta("bob")["owner"])
+            self.assertEqual(self.delete(None, "bob").status_code, 200)
+
+    def test_the_owner_check_runs_under_the_clones_lock(self):
+        real, held = tts_server._owned_by_another, []
+
+        def checked(companion_id, consumer):
+            lock = tts_server._clone_locks.get(companion_id)
+            held.append(lock is not None and lock.locked())
+            return real(companion_id, consumer)
+
+        self.own("alice")
+        with mock.patch.object(tts_server, "_owned_by_another", checked):
+            for call in (self.download, self.import_, self.clone, self.delete):
+                self.assertEqual(call(COMPOSER).status_code, 404)
+        self.assertEqual(held, [True] * 4)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -195,7 +195,7 @@ Request: `multipart/form-data`:
 | Field | Required | Notes |
 | --- | --- | --- |
 | `audio` | yes, one or more | Reference clips. Each is converted to mono 24 kHz, high-passed, VAD-trimmed (when `MISO_PREPROCESS=1`) and loudness-normalised, then all are joined and capped at `MISO_REF_MAX_SECONDS` |
-| `companion_id` | yes | Storage id. Used as given in `voice_clones/<companion_id>/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json` |
+| `companion_id` | yes | Storage id. Used as given in `voice_clones/<companion_id>/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json`. Another consumer's clone is not replaced: `404` ([owners](api.md#clone-owners)) |
 | `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
@@ -288,7 +288,7 @@ Request: `multipart/form-data`:
 | `archive` | yes | The zip. Must contain a `prompt.safetensors` (up to 64 MB) with a `ref_audio` tensor; `meta.json` (up to 1 MB) is optional |
 | `companion_id` | no | Id to store under. Default: the archive's `companion_id`, then `voice_name`, then its name. Always slugified |
 | `voice_name` | no | Display name override |
-| `replace` | no | `true` overwrites a clone already stored under the target id. Default `false` |
+| `replace` | no | `true` overwrites a clone already stored under the target id, unless another consumer owns it (`404`, [owners](api.md#clone-owners)). Default `false` |
 
 `prompt.safetensors` is parsed with `safetensors.torch.load`, which reads a JSON
 header and raw tensor bytes, so an archive cannot run code. Nothing uploaded is
@@ -303,7 +303,8 @@ default.
 Response `200`: the new metadata (with `"imported": true`) plus `duration`.
 `413` if the archive is over `MISO_MAX_ARCHIVE_MB` (64 MB by default), or the
 body over that + 1 MB (refused before it is written to disk). `409` if the
-target id already has a clone and `replace` is not `true`. `422`
+target id already has a clone and `replace` is not `true`; `404` if another
+consumer owns it, whatever `replace` says. `422`
 for a bad zip, a missing or malformed `prompt.safetensors` (including a
 non-integer `speaker`, a non-positive or non-integer `sample_rate`, non-string
 metadata, or a missing or empty `ref_audio`), an archive with only a legacy

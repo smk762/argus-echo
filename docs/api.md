@@ -195,8 +195,8 @@ clone-management routes (`/clones/{companion_id}/download`, `DELETE /clones/{com
 own bucket. Every engine's download archive holds `prompt.safetensors` + `meta.json`, with the engine's own
 tensors inside, and its import refuses an archive with only a pickled `prompt.pt` (a download from an older
 version; re-export it from a current engine), because unpickling an upload can run code. `POST /clones/import`
-answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, and `422` for
-an archive that is not this engine's format. Qwen checks both the archive's `meta.json` `engine` and the prompt
+answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, `404` when
+another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format. Qwen checks both the archive's `meta.json` `engine` and the prompt
 itself; see [qwen.md](qwen.md#clones). See
 [voice-cloning.md](voice-cloning.md) for what makes a good reference.
 
@@ -379,8 +379,8 @@ compare checkpoints fairly clone the reference under each.
   stores it as the clone's `owner` in `meta.json` on create and import (an imported archive's own `owner` is
   ignored). A missing or unknown token is `401`. **With no token configured the routes are closed (`503`)**, unless
   `ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them; their clones then have
-  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Ownership is recorded only: any configured consumer can
-  still download or delete any clone (Grok keeps no metadata, so it only logs the consumer).
+  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
+  ([Clone owners](#clone-owners)).
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
 - **No other route is authenticated**: synthesis, `GET /clones` (a clone's id, name, owner and metadata, which the
   Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach those can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
@@ -393,6 +393,18 @@ compare checkpoints fairly clone the reference under each.
   registers nothing, logs `gpu_broker_plain_http_refused` and uses `ARGUS_GPU_BROKER_FALLBACK` (default `lease`).
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
+
+### Clone owners
+
+An owned clone is its owner's (Miso, XTTS and Qwen; #141). Another caller gets `404 Voice clone not found` from
+its download, from `DELETE`, and from anything that would overwrite it:
+`/clone-voice` under its id (with or without Qwen's `replace`) and `/clones/import` onto it, `replace=true` or
+not. Nothing is written, and the owner stays. "Another caller" includes an anonymous one under
+`ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
+before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
+importing it records the caller as its owner. The check runs under the clone's write lock, so it holds for the
+write it guards. Unchanged for now: `GET /clones` lists every clone, synthesis takes any `voice_clone_id`, and
+Grok keeps no metadata, so it only logs the consumer. A per-user login (argus-cortex#327) revisits these.
 
 ## Speech to text
 
