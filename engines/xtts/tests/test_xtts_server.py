@@ -635,6 +635,30 @@ def test_self_seeded_denoise_reports_the_strength_it_used(monkeypatch):
     assert "denoise(self,0.3)" in report["applied"]
 
 
+def test_failed_preprocess_write_leaves_no_temp_file(monkeypatch, tmp_path):
+    # The output temp file exists before the write; a failing write must not leave it behind, since the caller
+    # never receives its path and cannot clean it up.
+    import sys
+    import tempfile
+    import types
+
+    sr = xs.PREPROCESS_SR
+    _fake_audio_stack(monkeypatch, torch.rand(1, sr * 4) - 0.5, sr, [{"start": 0.0, "end": 4.0}])
+    monkeypatch.setattr(xs, "PREPROCESS_DENOISE", False)
+    monkeypatch.setattr(xs, "PREPROCESS_HIGHPASS_HZ", 0)
+    sf = types.ModuleType("soundfile")
+
+    def failing_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    sf.write = failing_write
+    monkeypatch.setitem(sys.modules, "soundfile", sf)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(OSError, match="disk full"):
+        xs._preprocess_clip("clip.wav")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_padded_spans_merge_overlaps():
     ts = [{"start": 1.0, "end": 2.0}, {"start": 2.05, "end": 2.1}, {"start": 2.1, "end": 3.0}]
     spans = xs._padded_spans(ts, 0.1, 100, 1000)
