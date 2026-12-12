@@ -670,7 +670,8 @@ async def synthesise(req: SynthesiseRequest):
         "duration": duration,
         "duration_seconds": round(duration, 3),
         "format": "wav",
-        "seed": req.seed,
+        # xAI offers no seed parameter, so never echo req.seed as if the audio were reproducible.
+        "seed": None,
     }
 
 
