@@ -305,6 +305,33 @@ class LoadPromptTests(_Base):
         with self.assertRaisesRegex(ValueError, "not found"):
             tts_server._get_clone_prompt("voice_clones/nobody/prompt.pt")
 
+    def test_only_not_found_s3_errors_are_reported_as_missing_clone(self):
+        for code in ("404", "NoSuchKey", "NotFound"):
+            err = ClientError({"Error": {"Code": code, "Message": "Not Found"}}, "GetObject")
+            with mock.patch.object(self.s3, "download_fileobj", side_effect=err):
+                with self.assertRaisesRegex(tts_server.RequestRefused, "not found", msg=code):
+                    tts_server._get_clone_prompt("voice_clones/nobody/prompt.pt")
+
+        for code in ("AccessDenied", "SlowDown", "503", "InternalError", "NoSuchBucket"):
+            err = ClientError({"Error": {"Code": code, "Message": "storage error"}}, "GetObject")
+            with mock.patch.object(self.s3, "download_fileobj", side_effect=err):
+                with self.assertRaises(ClientError, msg=code):
+                    tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+
+        req = tts_server.SynthesiseRequest(text="hi", voice_clone_id="voice_clones/alice/prompt.pt")
+        with mock.patch.object(tts_server, "_mgr", mock.Mock(base_model=mock.Mock())):
+            err = ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject")
+            with mock.patch.object(self.s3, "download_fileobj", side_effect=err):
+                resp = asyncio.run(tts_server._plan_generation(req, "req-1"))
+            self.assertEqual(resp.status_code, 500)
+            self.assertNotIn("not found", json.loads(resp.body)["error"].lower())
+
+            err = ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+            with mock.patch.object(self.s3, "download_fileobj", side_effect=err):
+                resp = asyncio.run(tts_server._plan_generation(req, "req-2"))
+            self.assertEqual(resp.status_code, 422)
+            self.assertIn("not found", json.loads(resp.body)["error"].lower())
+
 
 # ── GET /clones ───────────────────────────────────────────────────────────────
 
