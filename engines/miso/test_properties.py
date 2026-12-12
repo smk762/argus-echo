@@ -13,6 +13,7 @@ import io
 import json
 import shutil
 import struct
+import tracemalloc
 import types
 import warnings
 import zipfile
@@ -413,4 +414,33 @@ def test_the_archive_strategy_makes_archives_that_import(env):
 def test_an_unreadable_archive_is_422_and_stores_nothing(env, why):
     response = _import(env, UNREADABLE[why])
     assert response.status_code == 422, (why, response.status_code, response.text)
+    assert _stored(env) == set()
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_a_member_that_is_not_stored_or_deflated_is_refused(env, method):
+    """zipfile can't bound reading a bzip2 or LZMA member, so the size caps would not hold for one. A sound archive
+    in either method is refused; Miso's own downloads are deflated."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as zf:
+        zf.writestr("prompt.safetensors", VALID_PROMPT)
+    response = _import(env, buf.getvalue())
+    assert response.status_code == 422, (response.status_code, response.text)
+    assert "Cannot read prompt.safetensors" in response.json()["error"]
+    assert _stored(env) == set()
+
+
+def test_a_deflated_member_is_not_inflated_past_its_cap(env):
+    """A member's declared size can be wrong. The member is read as far as its cap (meta.json's, 1 MiB), not whole."""
+    members = {"meta.json": bytes(64 * 1024 * 1024), "prompt.safetensors": VALID_PROMPT}
+    archive = _rewritten(_deflated(members), "size", 10)
+    assert len(archive) < 1024 * 1024
+    tracemalloc.start()
+    try:
+        response = _import(env, archive)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert response.status_code == 422, (response.status_code, response.text)
+    assert peak < 16 * 1024 * 1024, peak
     assert _stored(env) == set()

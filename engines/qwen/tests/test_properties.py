@@ -420,3 +420,16 @@ def test_an_unreadable_archive_is_422_and_stores_nothing(env, why):
     response = _import(env, UNREADABLE[why])
     assert response.status_code == 422, (why, response.status_code, response.text)
     assert env.s3.objects == {}
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_a_member_that_is_not_stored_or_deflated_is_refused(env, method):
+    """zipfile can't bound reading a bzip2 or LZMA member, so the size caps would not hold for one. A sound archive
+    in either method is refused; Qwen's own downloads are deflated."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as zf:
+        zf.writestr("prompt.safetensors", VALID_PROMPT)
+    response = _import(env, buf.getvalue())
+    assert response.status_code == 422, (response.status_code, response.text)
+    assert "Cannot read prompt.safetensors" in response.json()["error"]
+    assert env.s3.objects == {}
