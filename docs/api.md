@@ -33,6 +33,13 @@ Its Python statement is [src/argus_echo/contract/tts.py](../src/argus_echo/contr
 | POST | `/admin/load` | no | yes | yes | no |
 | GET | `/media/{key}` | local backend only | no | no | yes |
 
+Each engine serves one delete route, `DELETE /clones/{id}`; there are no aliases. The parameter is the bare
+`companion_id` on Miso, XTTS-v2 and Qwen3-TTS. On Grok it is `{voice_id}`, which is xAI's own id for the custom
+voice (the engine's `companion_id` for that clone, and the `voice_clone_id` to synthesise with). Grok forwards the
+delete to xAI's `DELETE /v1/custom-voices/{voice_id}`; that is xAI's API, not a route the engine serves, so a client
+calls only `DELETE /clones/{id}`. Grok's delete needs a consumer token like the other engines' (see
+[Security](#security)).
+
 Every engine listens on `8031` inside its container. [compose.yaml](../compose.yaml) publishes Miso on `8140`,
 XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `8145`.
 
