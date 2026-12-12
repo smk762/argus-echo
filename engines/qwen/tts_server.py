@@ -2100,8 +2100,6 @@ async def _clone_voice_leased(
     torch.save(clone_prompt, buf)
     prompt_bytes = buf.getvalue()
 
-    await asyncio.to_thread(_upload_to_s3, prompt_bytes, s3_key, "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -2113,12 +2111,7 @@ async def _clone_voice_leased(
         "owner": owner,
         "created_at": time.time(),
     }
-    await asyncio.to_thread(_put_meta, companion_id, meta)
-
-    with _clone_cache_lock:
-        _clone_cache[s3_key] = clone_prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+    await asyncio.to_thread(_store_clone_objects, companion_id, s3_key, prompt_bytes, meta, clone_prompt)
 
     logger.info("voice_cloned", companion_id=companion_id, duration=duration, s3_key=s3_key)
     return {**meta, "duration": duration}
@@ -2130,6 +2123,68 @@ def _meta_key(companion_id: str) -> str:
 
 def _put_meta(companion_id: str, meta: dict) -> None:
     _upload_to_s3(json.dumps(meta).encode("utf-8"), _meta_key(companion_id), "application/json")
+
+
+def _read_s3_bytes(key: str) -> Optional[bytes]:
+    """Raw bytes of an S3 object, or None when it does not exist."""
+    from botocore.exceptions import ClientError
+
+    buf = io.BytesIO()
+    try:
+        _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    return buf.getvalue()
+
+
+def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
+    """Write ``meta.json`` and ``prompt.pt`` and update ``_clone_cache``. Hold ``_clone_lock(companion_id)``.
+
+    ``meta.json`` is uploaded before ``prompt.pt`` so ``prompt.pt`` is the commit point (``GET /clones`` and
+    existence checks key on ``prompt.pt``). If ``meta.json`` fails, ``prompt.pt`` and ``_clone_cache`` are
+    untouched. If ``prompt.pt`` fails, ``meta.json`` is restored to its previous bytes (or deleted when there
+    were none) and ``_clone_cache`` is evicted so it cannot hold a stale prompt.
+    """
+    meta_key = _meta_key(companion_id)
+    prev_meta = _read_s3_bytes(meta_key)
+
+    _put_meta(companion_id, meta)
+    try:
+        _upload_to_s3(prompt_bytes, s3_key, "application/octet-stream")
+    except Exception:
+        with _clone_cache_lock:
+            _clone_cache.pop(s3_key, None)
+        try:
+            if prev_meta is not None:
+                _upload_to_s3(prev_meta, meta_key, "application/json")
+            else:
+                resp = _get_s3_client().delete_objects(
+                    Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]}
+                ) or {}
+                if resp.get("Errors"):
+                    logger.warning(
+                        "clone_meta_rollback_failed",
+                        companion_id=companion_id,
+                        key=meta_key,
+                        errors=resp["Errors"],
+                    )
+        except Exception as rollback_exc:
+            logger.warning(
+                "clone_meta_rollback_failed",
+                companion_id=companion_id,
+                key=meta_key,
+                error=str(rollback_exc),
+            )
+        raise
+
+    with _clone_cache_lock:
+        _clone_cache[s3_key] = clone_prompt
+        _clone_cache.move_to_end(s3_key)
+        if len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
 
 
 def _default_meta(companion_id: str, created_at: Optional[float] = None) -> dict:
@@ -2555,7 +2610,7 @@ def _store_imported_clone(
     # Re-serialised from the validated items, so the stored prompt.pt holds only what validation passed.
     buf = io.BytesIO()
     torch.save(items, buf)
-    _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
+    prompt_bytes = buf.getvalue()
 
     def _number(value, default):
         # json.loads takes Infinity (and NaN), which a JSON response can't carry: keep only finite counts.
@@ -2576,12 +2631,7 @@ def _store_imported_clone(
         "owner": owner,
         "created_at": time.time(),
     }
-    _put_meta(companion_id, meta)
-
-    with _clone_cache_lock:
-        _clone_cache[s3_key] = items
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+    _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, items)
 
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}

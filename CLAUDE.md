@@ -14,7 +14,7 @@ This repo is part of the Argus suite. The suite map below lists every sibling an
 building something a sibling may already do. **On every release, update this repo's row and capabilities in
 argus-cortex's SUITE.md** (a PR to argus-cortex in the same release).
 
-@../argus-core/SUITE.md
+@../argus-cortex/SUITE.md
 
 Not checked out? Read https://github.com/smk762/argus-cortex/blob/dev/SUITE.md
 

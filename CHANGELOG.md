@@ -78,6 +78,7 @@
 ### Changed
 
 - CI calls argus-ci at its `v1.0.0` release, pinned by commit SHA, instead of the moving `@v1` tag; Dependabot proposes each later argus-ci release as a PR.
+- Package metadata: Trove `Topic ::` classifiers, so PyPI lists the package under its subject. They reach PyPI with the next release.
 
 ### Changed
 - **Every engine image runs as `echo` (uid/gid 1000), never root.** The XTTS and Qwen images bake their weights as
