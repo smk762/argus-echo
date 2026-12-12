@@ -3073,8 +3073,7 @@ def _import_clone(
 
     prompt_name = _member(_ARCHIVE_PROMPT)
     meta_name = _member("meta.json")
-    # zipfile stops reading a member at its declared size, so checking that
-    # size bounds what z.read() inflates.
+    # The declared size is only a claim: _read bounds what is actually inflated.
     if prompt_name and z.getinfo(prompt_name).file_size > _MAX_PROMPT_BYTES:
         raise ValueError(f"{_ARCHIVE_PROMPT} is unexpectedly large")
     if meta_name and z.getinfo(meta_name).file_size > _MAX_META_BYTES:
@@ -3088,17 +3087,26 @@ def _import_clone(
             )
         raise ValueError(f"Archive does not contain {_ARCHIVE_PROMPT}")
 
-    def _read(name: str) -> bytes:
-        # The archive is in memory, so whatever zipfile or a decompressor raises is the archive's fault: a bad CRC,
-        # an encrypted member, a compression method this build can't read, a corrupt or truncated stream.
+    def _read(name: str, limit: int) -> bytes:
+        # zipfile reads a deflated member only as far as it is asked to (limit + 1 here; z.read() asks for all of
+        # it), but it can't bound reading a bzip2, LZMA or zstd one, so the cap would not hold for those. Miso's own
+        # archives are deflated.
+        if z.getinfo(name).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError(
+                f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+                "(only stored and deflated members are read)"
+            )
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
         try:
-            return z.read(name)
+            with z.open(name) as f:
+                return f.read(limit + 1)
         except Exception as exc:
             raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
 
     src_meta: dict = {}
     if meta_name:
-        meta_bytes = _read(meta_name)
+        meta_bytes = _read(meta_name, _MAX_META_BYTES)
         try:
             src_meta = json.loads(meta_bytes.decode("utf-8"))
         except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
@@ -3106,7 +3114,7 @@ def _import_clone(
         if not isinstance(src_meta, dict):
             src_meta = {}  # valid JSON, but not an object: as good as no sidecar
 
-    prompt = _prompt_from_safetensors(_read(prompt_name), src_meta.get("ref_text", ""))
+    prompt = _prompt_from_safetensors(_read(prompt_name, _MAX_PROMPT_BYTES), src_meta.get("ref_text", ""))
     sample_rate = prompt["sample_rate"]
 
     def _meta_str(field: str) -> str:

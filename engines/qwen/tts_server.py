@@ -2528,14 +2528,24 @@ class CloneExistsError(Exception):
 def _read_member(z, name: str, limit: int) -> bytes:
     """Read one archive member, refusing it past ``limit`` bytes by its declared
     size and by what decompression actually yields (a header can lie)."""
-    if z.getinfo(name).file_size > limit:
+    import zipfile
+
+    info = z.getinfo(name)
+    if info.file_size > limit:
         raise ValueError(f"{name} is unexpectedly large")
+    # zipfile reads a deflated member only as far as it is asked to (limit + 1 below), but it can't bound reading a
+    # bzip2, LZMA or zstd one, so the cap would not hold for those. This engine's own archives are deflated.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError(
+            f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+            "(only stored and deflated members are read)"
+        )
     try:
         with z.open(name) as f:
             data = f.read(limit + 1)
     except Exception as exc:
-        # The archive is in memory, so whatever zipfile or a decompressor raises is the archive's fault: a bad CRC,
-        # an encrypted member, a compression method this build can't read, a corrupt or truncated stream.
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
         raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
     if len(data) > limit:
         raise ValueError(f"{name} is unexpectedly large")
