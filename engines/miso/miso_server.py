@@ -1084,7 +1084,7 @@ def _coerce_temperature(value) -> float | None:
         return None
     try:
         return _clamp_temperature(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
 
 
@@ -1094,7 +1094,7 @@ def _coerce_topk(value) -> int | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
     if not math.isfinite(number):
         return None
@@ -3063,7 +3063,7 @@ def _import_clone(
 
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    except zipfile.BadZipFile as exc:
+    except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
         raise ValueError(f"Not a valid zip archive: {exc}") from exc
 
     names = z.namelist()
@@ -3073,8 +3073,7 @@ def _import_clone(
 
     prompt_name = _member(_ARCHIVE_PROMPT)
     meta_name = _member("meta.json")
-    # zipfile stops reading a member at its declared size, so checking that
-    # size bounds what z.read() inflates.
+    # The declared size is only a claim: _read bounds what is actually inflated.
     if prompt_name and z.getinfo(prompt_name).file_size > _MAX_PROMPT_BYTES:
         raise ValueError(f"{_ARCHIVE_PROMPT} is unexpectedly large")
     if meta_name and z.getinfo(meta_name).file_size > _MAX_META_BYTES:
@@ -3088,16 +3087,26 @@ def _import_clone(
             )
         raise ValueError(f"Archive does not contain {_ARCHIVE_PROMPT}")
 
-    def _read(name: str) -> bytes:
-        # A bad CRC, an encrypted member or an unknown compression method is a bad archive, not a server error.
+    def _read(name: str, limit: int) -> bytes:
+        # zipfile reads a deflated member only as far as it is asked to (limit + 1 here; z.read() asks for all of
+        # it), but it can't bound reading a bzip2, LZMA or zstd one, so the cap would not hold for those. Miso's own
+        # archives are deflated.
+        if z.getinfo(name).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError(
+                f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+                "(only stored and deflated members are read)"
+            )
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
         try:
-            return z.read(name)
-        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
+            with z.open(name) as f:
+                return f.read(limit + 1)
+        except Exception as exc:
             raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
 
     src_meta: dict = {}
     if meta_name:
-        meta_bytes = _read(meta_name)
+        meta_bytes = _read(meta_name, _MAX_META_BYTES)
         try:
             src_meta = json.loads(meta_bytes.decode("utf-8"))
         except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
@@ -3105,12 +3114,13 @@ def _import_clone(
         if not isinstance(src_meta, dict):
             src_meta = {}  # valid JSON, but not an object: as good as no sidecar
 
-    prompt = _prompt_from_safetensors(_read(prompt_name), src_meta.get("ref_text", ""))
+    prompt = _prompt_from_safetensors(_read(prompt_name, _MAX_PROMPT_BYTES), src_meta.get("ref_text", ""))
     sample_rate = prompt["sample_rate"]
 
     def _meta_str(field: str) -> str:
+        # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
         value = src_meta.get(field)
-        return value.strip() if isinstance(value, str) else ""
+        return value.encode("utf-8", "ignore").decode("utf-8").strip() if isinstance(value, str) else ""
 
     num_clips = src_meta.get("num_clips")
     if isinstance(num_clips, bool) or not isinstance(num_clips, int) or not 0 <= num_clips <= 1000:

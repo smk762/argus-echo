@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- `/clones/import` on Miso, XTTS and Qwen answers `422`, not `500`, for an archive zipfile can't read: a zip version
+  newer than the build's on all three; a corrupt compressed stream on all three; and on XTTS and Qwen also a member
+  with a bad CRC, the encrypted flag or an unknown compression method, which Miso already refused. Property tests
+  found these (#172).
+- XTTS `/clones/import` refuses a `prompt.safetensors` whose float64 latents are finite but past float32's range
+  (`422`). It stored them as infinity.
+- Qwen `/clones/import` answers `422` for a `prompt.safetensors` header nested past the JSON parser's limit, ignores a
+  `meta.json` nested that deep, drops a `num_clips` or `total_seconds` too large for a float, and drops characters
+  that can't be encoded from the sidecar's `name`. Miso drops the same characters from the sidecar's `name` and
+  `companion_id`, and ignores a `temperature` or `topk` too large for a float. Each was a `500`.
+- `/clones/import` on Miso, XTTS and Qwen refuses (`422`) an archive member compressed with anything but store or
+  deflate, and Miso reads a member no further than its size cap, so the size caps hold for what is actually read
+  (zipfile can't bound reading a bzip2 or LZMA member). **Migration:** re-zip such an archive with deflate; every engine's own download already is.
 - **Qwen and Grok abort a `/synthesise/stream` that fails after its `200`**, as Miso and XTTS do: the connection
   closes without the chunked body's terminator, so a client sees a transport error instead of a clean end of
   truncated audio. On every engine a stream that ends cleanly is now the whole utterance. **Migration:** a client
