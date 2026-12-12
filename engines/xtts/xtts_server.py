@@ -1810,7 +1810,15 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
 
     out = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     out.close()
-    sf.write(out.name, audio_np, sr, subtype="PCM_16")
+    try:
+        sf.write(out.name, audio_np, sr, subtype="PCM_16")
+    except BaseException:
+        # The caller never gets this path, so a failed write must not leave the file behind.
+        try:
+            os.unlink(out.name)
+        except OSError:
+            pass
+        raise
     report["sample_rate"] = sr
     return out.name, report
 
