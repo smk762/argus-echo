@@ -266,8 +266,24 @@ def _instructions(dockerfile: str) -> list[str]:
     return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
 
+def _is_home_env(instruction: str) -> bool:
+    return instruction.split(None, 1)[0].upper() == "ENV" and instruction.split(None, 1)[1].strip() == (
+        f"HOME=/home/{IMAGE_USER}"
+    )
+
+
 def _users(instructions: list[str]) -> list[str]:
     return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
+
+
+def _final_stage(instructions: list[str]) -> list[str]:
+    """The instructions of the last build stage: what the shipped image is made of (earlier stages are discarded)."""
+    starts = [n for n, i in enumerate(instructions) if i.split(None, 1)[0].upper() == "FROM"]
+    return instructions[starts[-1] :] if starts else instructions
+
+
+def _runs(instructions: list[str]) -> list[str]:
+    return [i for i in instructions if i.split(None, 1)[0].upper() == "RUN"]
 
 
 def _stage_user(instructions: list[str]) -> str:
@@ -289,8 +305,9 @@ def test_no_engine_image_runs_as_root() -> None:
         instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
         user = _stage_user(instructions)
         assert user == IMAGE_USER, f"{engine}: the final stage runs as {user}"
-        assert any(i.startswith("RUN") and "useradd --uid 1000" in i for i in instructions), f"{engine}: no useradd"
-        assert f"ENV HOME=/home/{IMAGE_USER}" in instructions, f"{engine}: HOME isn't the user's"
+        final = _final_stage(instructions)
+        assert any("useradd --uid 1000" in r for r in _runs(final)), f"{engine}: no useradd"
+        assert any(_is_home_env(i) for i in final), f"{engine}: HOME isn't the user's"
 
 
 def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
@@ -303,11 +320,21 @@ def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
 
 def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
     for engine, dirs in WRITABLE_DIRS.items():
-        runs = [i for i in _instructions((ENGINES / engine / "Dockerfile").read_text()) if i.startswith("RUN")]
+        runs = _runs(_final_stage(_instructions((ENGINES / engine / "Dockerfile").read_text())))
         for d in dirs:
             assert any("mkdir -p" in r and d in r and f"chown {IMAGE_USER}:{IMAGE_USER}" in r for r in runs), (
                 f"{engine}: {d} isn't created and chowned to {IMAGE_USER}"
             )
+
+
+def test_the_final_stage_scan_bites() -> None:
+    # Setup done only in a builder stage isn't in the shipped image.
+    two = _instructions("FROM x AS b\nRUN useradd --uid 1000 echo\nENV HOME=/home/echo\nFROM y\nUSER echo\n")
+    assert _runs(_final_stage(two)) == []
+    assert not any(_is_home_env(i) for i in _final_stage(two))
+    one = _instructions("FROM y\nrun useradd --uid 1000 echo\nenv HOME=/home/echo\n")
+    assert len(_runs(_final_stage(one))) == 1
+    assert any(_is_home_env(i) for i in _final_stage(one))
 
 
 def test_the_user_scan_bites() -> None:
