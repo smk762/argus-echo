@@ -12,3 +12,4 @@ python-multipart
 pydantic
 pytest
 safetensors
+hypothesis
