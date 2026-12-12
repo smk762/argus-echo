@@ -723,7 +723,7 @@ async def media(name: str):
 
 # ── Voices ────────────────────────────────────────────────────────────────────
 
-_voices_cache: tuple[float, list[dict]] = (0.0, [])
+_voices_cache: tuple[float | None, list[dict]] = (None, [])  # fetched=None: never fetched
 _voices_lock = asyncio.Lock()
 
 
@@ -745,7 +745,7 @@ async def list_speakers():
     global _voices_cache
     async with _voices_lock:
         fetched, voices = _voices_cache
-        if not voices or time.monotonic() - fetched > VOICES_TTL_S:
+        if fetched is None or time.monotonic() - fetched > VOICES_TTL_S:
             data = await _get_json("/tts/voices", what="voices")
             items = data.get("voices") if isinstance(data, dict) else None
             if not isinstance(items, list):
