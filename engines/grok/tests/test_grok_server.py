@@ -164,7 +164,7 @@ def test_synthesise_stores_a_wav_and_serves_it(xai, client):
     r = client.post("/synthesise", json={"text": "hello", "seed": 3})
     assert r.status_code == 200
     body = r.json()
-    assert body["format"] == "wav" and body["seed"] == 3
+    assert body["format"] == "wav" and body["seed"] is None
     assert body["duration_seconds"] == round(6 / 24000, 3)
     name = body["audio_url"].rsplit("/media/", 1)[1]
     wav_bytes = client.get(f"/media/{name}").content
@@ -172,6 +172,15 @@ def test_synthesise_stores_a_wav_and_serves_it(xai, client):
         assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (24000, 1, 2)
         assert w.readframes(w.getnframes()) == PCM
     assert "optimize_streaming_latency" not in xai.bodies("/v1/tts")[0]
+
+
+def test_synthesise_returns_null_seed_even_when_requested(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    for seed in (0, 42):
+        r = client.post("/synthesise", json={"text": "hello", "seed": seed})
+        assert r.status_code == 200
+        assert r.json()["seed"] is None
+    assert all("seed" not in b for b in xai.bodies("/v1/tts"))
 
 
 def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, client, monkeypatch, tmp_path):
