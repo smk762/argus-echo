@@ -760,3 +760,13 @@ def test_evict_and_promote_keep_the_weights_and_an_idle_reload_rehashes_to_the_s
         assert mgr.weights == loaded  # ... to the same fingerprint
 
     asyncio.run(run())
+
+
+def test_hash_cache_is_bounded(monkeypatch, tmp_path):
+    monkeypatch.setattr(xs, "_HASH_CACHE_MAX", 3, raising=False)
+    xs._hash_cache.clear()
+    for i in range(6):
+        f = tmp_path / f"f{i}.bin"
+        f.write_bytes(bytes([i]))
+        xs._sha256(f)
+    assert len(xs._hash_cache) == 3
