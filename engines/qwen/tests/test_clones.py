@@ -66,8 +66,15 @@ class FakeTensor:
     def cpu(self):
         return self
 
+    def _array(self):
+        return np.zeros(self.shape) if self.values is None else np.asarray(self.values, dtype=float).reshape(self.shape)
+
     def __eq__(self, other):
-        return isinstance(other, FakeTensor) and (self.shape, self.dtype) == (other.shape, other.dtype)
+        return (
+            isinstance(other, FakeTensor)
+            and (self.shape, self.dtype) == (other.shape, other.dtype)
+            and np.array_equal(self._array(), other._array())
+        )
 
 
 @dataclass
@@ -539,6 +546,35 @@ class ImportTests(_Base):
             self.assertEqual(r.status_code, 422, (name, r.text))
         self.assertEqual(self.s3.objects, {})
 
+    def test_failed_upload_rolls_back_meta_and_preserves_consistency(self):
+        # Failed meta upload on a new import leaves no orphan prompt.pt.
+        data = archive(packed([xvec_item()]), {"companion_id": "bob", "name": "Bob"})
+        with mock.patch.object(tts_server, "_put_meta", side_effect=RuntimeError("meta boom")):
+            r = self._import(data)
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+
+        # Failed prompt.pt upload on a replace rolls back meta.json and evicts _clone_cache.
+        self.store("alice", [icl_item("old text")], {"companion_id": "alice", "name": "Old Alice", "engine": "qwen-tts"})
+        key = "voice_clones/alice/prompt.pt"
+        tts_server._get_clone_prompt(key)
+        before_prompt = self.s3.objects[key]
+        before_meta = self.s3.objects["voice_clones/alice/meta.json"]
+        real_put = self.s3.put_object
+
+        def fail_prompt(Bucket, Key, Body, ContentType=None):
+            if Key == key:
+                raise RuntimeError("prompt boom")
+            return real_put(Bucket, Key, Body, ContentType=ContentType)
+
+        replace_data = archive(packed([xvec_item()]), {"companion_id": "alice", "name": "New Alice"})
+        with mock.patch.object(self.s3, "put_object", side_effect=fail_prompt):
+            r = self._import(replace_data, replace="true")
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/alice/meta.json"], before_meta)
+        self.assertNotIn(key, tts_server._clone_cache)
+
 
 # ── /clone-voice: meta.json and the upload cap ────────────────────────────────
 
@@ -634,6 +670,87 @@ class CloneVoiceMetaTests(_Base):
         wav, sr = audio
         self.assertEqual((wav.dtype, wav.ndim, len(wav), sr), (np.float32, 1, 4 * 24000, 24000))
         self.assertEqual((kwargs["ref_text"], kwargs["x_vector_only_mode"]), ("the transcript", False))
+
+    def test_failed_meta_upload_leaves_no_orphan_prompt_on_new_clone(self):
+        client = TestClient(tts_server.app, raise_server_exceptions=False)
+        with mock.patch.object(tts_server, "_put_meta", side_effect=RuntimeError("meta write failed")):
+            r = client.post(
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "Carol"},
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+        self.assertEqual(self.client.get("/clones").json()["clones"], [])
+        self.assertNotIn("voice_clones/carol/prompt.pt", tts_server._clone_cache)
+        self.assertEqual(tts_server._mgr._in_use, 0)
+
+    def test_failed_meta_upload_on_replace_preserves_old_prompt_meta_and_cache(self):
+        self.store("carol", [xvec_item()], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"})
+        key = "voice_clones/carol/prompt.pt"
+        cached = tts_server._get_clone_prompt(key)
+        self.assertTrue(cached[0].x_vector_only_mode)
+        before_prompt = self.s3.objects[key]
+        before_meta = self.s3.objects["voice_clones/carol/meta.json"]
+
+        client = TestClient(tts_server.app, raise_server_exceptions=False)
+        with mock.patch.object(tts_server, "_put_meta", side_effect=RuntimeError("meta write failed")):
+            r = client.post(
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "New Carol", "replace": "true"},
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
+        self.assertIs(tts_server._clone_cache[key], cached)
+        self.assertTrue(tts_server._load_prompt(self.s3.objects[key])[0].x_vector_only_mode)
+
+    def test_failed_prompt_upload_rolls_back_meta_on_new_clone(self):
+        real_put = self.s3.put_object
+
+        def fail_prompt(Bucket, Key, Body, ContentType=None):
+            if Key == "voice_clones/carol/prompt.pt":
+                raise RuntimeError("prompt write failed")
+            return real_put(Bucket, Key, Body, ContentType=ContentType)
+
+        client = TestClient(tts_server.app, raise_server_exceptions=False)
+        with mock.patch.object(self.s3, "put_object", side_effect=fail_prompt):
+            r = client.post(
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "Carol"},
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+        self.assertEqual(self.client.get("/clones").json()["clones"], [])
+        self.assertNotIn("voice_clones/carol/prompt.pt", tts_server._clone_cache)
+
+    def test_failed_prompt_upload_rolls_back_meta_and_evicts_cache_on_replace(self):
+        self.store("carol", [xvec_item()], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"})
+        key = "voice_clones/carol/prompt.pt"
+        tts_server._get_clone_prompt(key)
+        before_prompt = self.s3.objects[key]
+        before_meta = self.s3.objects["voice_clones/carol/meta.json"]
+        real_put = self.s3.put_object
+
+        def fail_prompt(Bucket, Key, Body, ContentType=None):
+            if Key == key:
+                raise RuntimeError("prompt write failed")
+            return real_put(Bucket, Key, Body, ContentType=ContentType)
+
+        client = TestClient(tts_server.app, raise_server_exceptions=False)
+        with mock.patch.object(self.s3, "put_object", side_effect=fail_prompt):
+            r = client.post(
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "New Carol", "replace": "true"},
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
+        self.assertNotIn(key, tts_server._clone_cache)
+        self.assertTrue(tts_server._get_clone_prompt(key)[0].x_vector_only_mode)
 
 
 # ── /analyze-clips ────────────────────────────────────────────────────────────
@@ -956,6 +1073,13 @@ class OwnerTests(_Base):
             for call in (self.download, self.import_, self.clone, self.delete):
                 self.assertEqual(call(COMPOSER).status_code, 404)
         self.assertEqual(held, [True] * 4)
+
+
+class FakeTensorEqualityTests(unittest.TestCase):
+    def test_equality_compares_values_not_just_shape_and_dtype(self):
+        self.assertNotEqual(FakeTensor((2,), values=[0.0, 1.0]), FakeTensor((2,), values=[5.0, 6.0]))
+        self.assertEqual(FakeTensor((2,), values=[0.0, 1.0]), FakeTensor((2,), values=[0.0, 1.0]))
+        self.assertEqual(FakeTensor((2,)), FakeTensor((2,), values=[0.0, 0.0]))  # None reads as zeros
 
 
 if __name__ == "__main__":

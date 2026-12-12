@@ -436,7 +436,7 @@ client (Home Assistant) reaches it through the `wyoming-whisper` bridge, which p
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), 8 to 96 kHz; or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz (open_audio refuses any other rate, 12 kHz say); or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
@@ -499,8 +499,8 @@ The audio gets the same caps as a `/transcribe` upload before anything is decode
 base64 size of `STT_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
 download, the format and the duration (`STT_MAX_SECONDS`) are checked as on `/transcribe`. At most
 `STT_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `STT_QUEUE_TIMEOUT_S`, then get
-`503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the ones it
-takes, such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
+`503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the list under `/transcribe`,
+such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
 ffmpeg CLI (in the image): the bytes go in on a pipe, and `-protocol_whitelist pipe` stops anything inside them (a
 playlist, a reference) from opening a file or the network. MP4/M4A/MOV is the exception, because its index often
 comes after the audio (ffmpeg's and most recorders' default without faststart) and the demuxer must seek back to it,
