@@ -68,7 +68,7 @@ PINNED_IMAGES = {
 
 def _install_commands(dockerfile: str, command: str) -> list[str]:
     """Each RUN instruction's text (continuation lines joined) that runs *command*."""
-    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
+    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
     return [line for line in joined.splitlines() if line.lstrip().startswith("RUN") and command in line]
 
 
@@ -274,8 +274,12 @@ WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 def _instructions(dockerfile: str) -> list[str]:
     """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
+    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
     return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
+    assert _instructions("RUN a \\\r\n  && b\r\nUSER echo\r\n") == ["RUN a && b", "USER echo"]
 
 
 def _is_home_env(instruction: str) -> bool:
