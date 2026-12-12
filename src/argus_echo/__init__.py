@@ -14,3 +14,7 @@ except ImportError:  # running from a source checkout that hasn't been built
         __version__ = "0.0.0+unknown"
 
 __all__ = ["__version__"]
+
+
+# Dry run: a seeded type error that the type check must fail on.
+_SEEDED: int = "not an int"
