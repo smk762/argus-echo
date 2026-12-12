@@ -254,7 +254,7 @@ IMAGE_USER = "echo"
 
 #: Engines that bake model weights into the image under the user's home (the HF cache, Coqui's data dir), and the text
 #: of that RUN: it must run as the image's user, or the server looks in its own empty home and downloads them again.
-HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "ModelManager().download_model"}
+HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "snapshot_download"}
 
 #: Directories a server writes at runtime (compose mounts them; unmounted, the image's own copy is used).
 WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}

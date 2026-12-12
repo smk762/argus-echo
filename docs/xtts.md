@@ -15,7 +15,8 @@ non-commercial use only. The image bakes them in and accepts that licence at bui
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `XTTS_MODEL` | `tts_models/multilingual/multi-dataset/xtts_v2` | Coqui model name |
+| `XTTS_MODEL` | `tts_models/multilingual/multi-dataset/xtts_v2` | Coqui model name, used only when `XTTS_WEIGHTS_DIR` is empty |
+| `XTTS_WEIGHTS_DIR` | empty | Directory of pinned stock weights (`config.json`, `model.pth`, `vocab.json`, `speakers_xtts.pth`). The image sets it to the files checked at build against `xtts_v2.sha256`. Empty, the server downloads `XTTS_MODEL` |
 | `XTTS_DEVICE` | `cuda:0` | `cuda:N` or `cpu` |
 | `XTTS_PRELOAD` | `0` | `1` loads the model at startup |
 | `XTTS_USE_DEEPSPEED` | `0` | `1` uses DeepSpeed inference (needs it installed) |

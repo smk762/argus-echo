@@ -62,9 +62,18 @@ ENV HOME=/home/echo
 USER echo
 
 # Bake the XTTS-v2 weights into the image so first-run is instant (as echo: under its home).
+# The Coqui registry name is mutable. Fetch one Hugging Face commit and refuse the layer
+# unless every weight file matches the SHA-256s recorded in xtts_v2.sha256.
+ARG XTTS_HF_REPO=coqui/XTTS-v2
+ARG XTTS_HF_REVISION=6c2b0d75eae4b7047358e3b6bd9325f857d43f77
+ENV XTTS_WEIGHTS_DIR=/home/echo/.local/share/xtts-v2 \
+    XTTS_HF_REPO=${XTTS_HF_REPO} \
+    XTTS_HF_REVISION=${XTTS_HF_REVISION}
+COPY xtts_v2.sha256 verify_xtts_weights.py /tmp/
 RUN python -c "\
-from TTS.utils.manage import ModelManager; \
-ModelManager().download_model('${XTTS_MODEL}')"
+from huggingface_hub import snapshot_download; \
+snapshot_download('${XTTS_HF_REPO}', revision='${XTTS_HF_REVISION}', local_dir='${XTTS_WEIGHTS_DIR}')" \
+ && python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}"
 
 COPY xtts_server.py .
 
