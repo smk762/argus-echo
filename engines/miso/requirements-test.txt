@@ -16,3 +16,5 @@ noisereduce
 soundfile
 httpx
 pytest
+# 1.46 changed _logs.get_logger, which fastapi 0.165 still calls the old way; the image runs 1.45.2 (server-constraints.txt)
+opentelemetry-api==1.45.2
