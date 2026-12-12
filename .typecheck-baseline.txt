@@ -1,0 +1,2 @@
+# Files with mypy errors when the type check came in. Only shrinks: fix a file, then remove it.
+src/argus_echo/check.py

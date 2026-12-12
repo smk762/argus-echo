@@ -15,13 +15,15 @@ permissions:
 
 jobs:
   ci:
-    uses: smk762/argus-ci/.github/workflows/python-ci.yml@9e68932e22d7dcaba7c0536e2385d20e6abcfdc0 # v1.0.0
+    uses: smk762/argus-ci/.github/workflows/python-ci.yml@d680fce7680ea773dd3fb88d1bf53f0a8b932bff # argus-ci dev, dry run
     with:
       ruff-version: "0.15.16"
       test-extras: "dev"
+      typecheck: true
+      cov-fail-under: 92
 
 
   suite-rules:
     # argus-ci suite rules: lint rules that each eliminate a finding class. New violations fail;
     # existing ones are in .suite-rules-baseline.json, which may only shrink.
-    uses: smk762/argus-ci/.github/workflows/suite-rules.yml@9e68932e22d7dcaba7c0536e2385d20e6abcfdc0 # v1.0.0
+    uses: smk762/argus-ci/.github/workflows/suite-rules.yml@d680fce7680ea773dd3fb88d1bf53f0a8b932bff # argus-ci dev, dry run
