@@ -221,6 +221,19 @@ def test_the_peer_label_mark_scan_bites() -> None:
         assert not mark.search(compose), compose
 
 
+#: Wyoming bridge services in compose.yaml. Digits and further hyphens are part of the service-name grammar
+#: (``wyoming-whisper2``, ``wyoming-piper-hq``). ``[a-z]+`` skipped those, so the suite-dir exclusion never ran,
+#: and a compose with no match at all made the loop pass vacuously.
+_WYOMING_BRIDGE = re.compile(r"^  (wyoming-[a-z0-9-]+):", re.M)
+
+
+def _wyoming_bridges(compose: str) -> list[str]:
+    """Every Wyoming bridge service. Empty means the exclusion check would not have looked at anything."""
+    bridges = _WYOMING_BRIDGE.findall(compose)
+    assert bridges, "no Wyoming bridge matched; the suite-dir exclusion check would pass vacuously"
+    return bridges
+
+
 def test_every_engine_mounts_the_suite_directory() -> None:
     # argus_cortex.settings reads /etc/argus/suite.env (root-owned, gid 8120, mode 640). Mount the directory (a host
     # without it still starts; a file mount would not, and pins the inode), and join gid 8120 so a non-root image can
@@ -232,12 +245,28 @@ def test_every_engine_mounts_the_suite_directory() -> None:
         block = _compose_service(service)
         assert re.search(r'^    group_add: \["8120"\]', block, re.M), service
         assert re.search(r"^    volumes:\n      - \*suite-dir$", block, re.M), service
-    for bridge in re.findall(r"^  (wyoming-[a-z]+):", compose, re.M):
+    for bridge in _wyoming_bridges(compose):
         assert "suite-dir" not in _compose_service(bridge), bridge
     suite = (ROOT / "compose.suite.yaml").read_text()
     assert re.search(r'^x-suite-dir: &suite-dir "\$\{ARGUS_SUITE_DIR:-/etc/argus\}:/etc/argus:ro"$', suite, re.M)
     for service in ENGINE_PEERS:
         assert re.search(rf"^  {service}:\n    volumes:\n      - \*suite-dir$", suite, re.M), service
+
+
+def test_the_wyoming_bridge_exclusion_scan_bites() -> None:
+    # A digit or a second hyphen is still a bridge. The old ``wyoming-[a-z]+`` scan matched neither, so a bridge
+    # named that way was never checked, and a compose with no match passed the loop without asserting anything.
+    compose = (
+        "services:\n  wyoming-whisper2:\n    image: x\n  wyoming-piper-hq:\n    image: x\n  whisper:\n    image: x\n"
+    )
+    assert _wyoming_bridges(compose) == ["wyoming-whisper2", "wyoming-piper-hq"]
+    assert re.findall(r"^  (wyoming-[a-z]+):", compose, re.M) == []
+    skipped = False
+    try:
+        _wyoming_bridges("services:\n  whisper:\n    image: x\n")
+    except AssertionError as exc:
+        skipped = "no Wyoming bridge matched" in str(exc)
+    assert skipped, "a compose with no Wyoming bridge must fail the exclusion scan, not pass vacuously"
 
 
 TTS_ENGINE_SERVERS = {

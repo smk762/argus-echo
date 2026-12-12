@@ -1,6 +1,13 @@
 # What miso_server.py and its tests need on top of the locked inference environment
 # (pyproject.toml / uv.lock). The Dockerfile installs the server packages itself; CI
 # (engines.yml) and ai-code-auditor's validate_patch install this file for the tests.
+#
+# Versions match server-constraints.txt (the image). uv.lock pins argus-cortex 0.19.0,
+# whose logger factory is get_logger(name). An unpinned structlog resolved a release
+# that calls that factory with 3 positional arguments and 1 keyword-only argument, so
+# every request died with TypeError before a handler ran. fastapi and opentelemetry-api
+# are pinned the same way: unpinned, CI picked up an opentelemetry-api whose get_logger()
+# rejects fastapi's telemetry call.
 # The image's exact server versions (server-constraints.txt) apply here too: unconstrained, fastapi resolves
 # newer than the opentelemetry-api it imports and every TestClient request fails in fastapi's telemetry
 # (get_logger() signature mismatch, TypeError in every route test).
@@ -11,13 +18,13 @@ setuptools
 # (get_logger() takes 1 positional argument), as on CI run 48849529140.
 fastapi==0.165.0
 opentelemetry-api==1.45.2
-uvicorn[standard]
-python-multipart
-structlog
-boto3
-silero-vad
-pyloudnorm
-noisereduce
+uvicorn[standard]==0.54.0
+python-multipart==0.0.34
+structlog==26.1.0
+boto3==1.44.9
+silero-vad==6.2.3
+pyloudnorm==0.2.0
+noisereduce==3.0.3
 soundfile
 httpx
 pytest
