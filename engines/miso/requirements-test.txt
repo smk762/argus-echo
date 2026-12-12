@@ -6,6 +6,9 @@
 # (get_logger() signature mismatch, TypeError in every route test).
 -c server-constraints.txt
 setuptools
+# fastapi and opentelemetry-api are pinned to the versions the Miso image ships (server-constraints.txt). Unpinned,
+# a fresh resolve pairs a newer fastapi with an older opentelemetry-api and TestClient fails in fastapi's telemetry
+# (get_logger() takes 1 positional argument), as on CI run 48849529140.
 fastapi==0.165.0
 opentelemetry-api==1.45.2
 uvicorn[standard]
