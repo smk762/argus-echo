@@ -51,7 +51,8 @@ Env vars:
                           A request `temperature`, then a clone meta.json
                           `temperature`, override this. Clamped to 0.1–1.5.
   MISO_TOPK             — default top-k (default 50). Same override order
-                          (`topk` on the request, then meta.json). Clamped to 1–200.
+                          (`topk` on the request, then meta.json). A request
+                          below 1 is rejected; other overrides are clamped to 1–200.
   MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
   MISO_STREAM_CHUNK_MS  — PCM chunk granularity for /synthesise/stream (default 240)
   MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
@@ -1931,7 +1932,8 @@ class SynthesiseRequest(BaseModel):
     device: Optional[str] = None             # XTTS-only ("cpu"); unused by Miso, accepted for compat
     # None → clone meta.json (when present) → MISO_TEMPERATURE / MISO_TOPK.
     temperature: Optional[float] = Field(default=None, allow_inf_nan=False)
-    topk: Optional[int] = None
+    # 0 and negative crash or disable top-k. Larger than the codebook is clamped in sample_topk.
+    topk: Optional[int] = Field(default=None, ge=1)
     # Previous utterance(s), oldest first, placed after the clone's reference.
     # Omitted → behaviour is unchanged.
     context: Optional[list[ContextSegment]] = None
@@ -2716,10 +2718,18 @@ async def list_clones():
 
 
 def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
-    """Map a delete id to a stored companion_id (exact key or slugified name)."""
+    """Map a delete id to one stored companion_id, or None when that is not safe.
+
+    Exact id or name (case-insensitive) is collected across every clone before
+    any slug is considered. A slug match is used only when nothing matched
+    exactly and exactly one clone slugs to the input. Two matches in either
+    tier return None, so a delete cannot land on an arbitrary clone. None
+    deletes nothing: the route answers 404.
+    """
     raw = (companion_id or "").strip()
     if not raw:
         return None
+
     def _stored(cid: str) -> bool:
         return _is_valid_companion_id(cid) and _storage.exists(f"voice_clones/{cid}/prompt.pt")
 
@@ -2732,33 +2742,52 @@ def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
                 return parts[1]
         return None
 
-    if _stored(raw):
-        return raw
-
     # Strict slug (no `voice-<ts>` fallback): an input with no slug characters,
     # like '..', must not match every clone whose name also slugifies to ''.
     def _strict_slug(value: str) -> str:
         return _SLUG_RE.sub("-", (value or "").strip().lower()).strip("-")
 
-    slug = _strict_slug(raw)
-    if slug and slug != raw and _stored(slug):
-        return slug
+    def _add(bucket: list[str], cid: str) -> None:
+        if cid not in bucket:
+            bucket.append(cid)
 
+    slug = _strict_slug(raw)
     needle = raw.lower()
+    exact: list[str] = []
+    fuzzy: list[str] = []
+
+    # A stored key equal to the raw id is an exact id match. It does not win
+    # on its own: another clone with the same name is a second exact match.
+    if _stored(raw):
+        _add(exact, raw)
+
     for clone in _list_clones():
         cid = str(clone.get("companion_id", ""))
         name = str(clone.get("name", ""))
         if not _is_valid_companion_id(cid):
             continue
         if raw == cid or raw == name or needle == cid.lower() or needle == name.lower():
-            return cid
+            _add(exact, cid)
+            continue
         if slug and (slug == cid or slug == _strict_slug(name)):
-            return cid
+            _add(fuzzy, cid)
+
+    if len(exact) > 1:
+        return None
+    if len(exact) == 1:
+        return exact[0]
+
+    # Slug fallback, including a stored id whose meta.json was unreadable.
+    # Counted only when it is the sole slug match.
+    if slug and slug != raw and _stored(slug):
+        _add(fuzzy, slug)
+    if len(fuzzy) == 1:
+        return fuzzy[0]
     return None
 
 
 def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
-    """Delete a clone by id or name. False when there is none, or it is another consumer's."""
+    """Delete a clone by id or name. False when there is none, the id is ambiguous, or it is another consumer's."""
     cid = _resolve_clone_companion_id(companion_id)
     if not cid or not _is_valid_companion_id(cid):
         return False
@@ -2787,7 +2816,7 @@ def _delete_clone_objects(cid: str) -> bool:
 
 @app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
-    """Delete a stored clone. Another consumer's clone is a 404."""
+    """Delete a stored clone. A missing, ambiguous, or another consumer's id is a 404."""
     try:
         removed = await asyncio.to_thread(_delete_clone, companion_id, consumer)
     except Exception as exc:

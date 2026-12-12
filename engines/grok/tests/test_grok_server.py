@@ -56,12 +56,20 @@ def xai(monkeypatch, tmp_path):
     monkeypatch.setattr(gs, "_voices_cache", (0.0, []))
     monkeypatch.setattr(gs, "_spent_day", -1, raising=False)  # each test starts a new day's budget
     monkeypatch.setenv("XAI_API_KEY", KEY)
-    return fake
+    yield fake
+    asyncio.run(gs._close_client())
 
 
 @pytest.fixture
 def client():
     return TestClient(gs.app, raise_server_exceptions=False)
+
+
+@pytest.fixture(autouse=True)
+def _release_xai_client():
+    # A loop-per-test suite would otherwise leave the pooled client to GC, which cannot aclose() a dead loop.
+    yield
+    asyncio.run(gs._close_client())
 
 
 def _tts_ok(parts=(PCM,)):
@@ -532,6 +540,80 @@ def test_a_new_event_loop_gets_a_new_client_even_when_its_id_is_reused(xai, monk
     first = asyncio.run(get())
     second = asyncio.run(get())
     assert second is not first
+
+
+class _IdleSocket:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _IdleStream:
+    """A pooled stream shaped like httpcore's: sync ``close``, optional inner stream."""
+
+    def __init__(self, sock: _IdleSocket) -> None:
+        self._stream = sock
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class _IdleConn:
+    def __init__(self, stream: _IdleStream) -> None:
+        self._network_stream = stream
+
+
+def test_a_replaced_client_is_closed_when_its_loop_is_already_gone(monkeypatch):
+    # asyncio.run closes the loop before the next call, so the old client's aclose() cannot be scheduled on it.
+    # Replacing it must still drop the keep-alive pool; GC only warns and leaves the sockets open.
+    monkeypatch.setattr(gs, "transport", None)
+    sock = _IdleSocket()
+
+    async def open_client():
+        return gs._client()
+
+    first = asyncio.run(open_client())
+    pool = first._transport._pool
+    pool._connections.append(_IdleConn(_IdleStream(sock)))
+    try:
+        second = asyncio.run(open_client())
+        assert second is not first
+        assert first.is_closed and sock.closed
+    finally:
+        asyncio.run(gs._close_client())
+
+
+def test_a_replaced_client_is_closed_when_the_transport_changes(monkeypatch):
+    # Same loop, new transport (what a test does when it swaps the fake api.x.ai): the old client is still live,
+    # so its aclose() has to be scheduled on this loop rather than overwritten.
+    closed: list[bool] = []
+
+    class Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200)
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    async def run():
+        first = gs._client()
+        monkeypatch.setattr(gs, "transport", Transport())
+        second = gs._client()
+        for _ in range(10):
+            if first.is_closed:
+                break
+            await asyncio.sleep(0)
+        assert second is not first and first.is_closed and closed == [True]
+        await gs._close_client()
+
+    monkeypatch.setattr(gs, "transport", Transport())
+    try:
+        asyncio.run(run())
+    finally:
+        if gs._http is not None and not gs._http.is_closed:
+            asyncio.run(gs._close_client())
 
 
 def test_on_close_runs_to_the_end_when_the_request_is_cancelled(xai):
