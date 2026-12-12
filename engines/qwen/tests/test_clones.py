@@ -66,8 +66,15 @@ class FakeTensor:
     def cpu(self):
         return self
 
+    def _array(self):
+        return np.zeros(self.shape) if self.values is None else np.asarray(self.values, dtype=float).reshape(self.shape)
+
     def __eq__(self, other):
-        return isinstance(other, FakeTensor) and (self.shape, self.dtype) == (other.shape, other.dtype)
+        return (
+            isinstance(other, FakeTensor)
+            and (self.shape, self.dtype) == (other.shape, other.dtype)
+            and np.array_equal(self._array(), other._array())
+        )
 
 
 @dataclass
@@ -956,6 +963,13 @@ class OwnerTests(_Base):
             for call in (self.download, self.import_, self.clone, self.delete):
                 self.assertEqual(call(COMPOSER).status_code, 404)
         self.assertEqual(held, [True] * 4)
+
+
+class FakeTensorEqualityTests(unittest.TestCase):
+    def test_equality_compares_values_not_just_shape_and_dtype(self):
+        self.assertNotEqual(FakeTensor((2,), values=[0.0, 1.0]), FakeTensor((2,), values=[5.0, 6.0]))
+        self.assertEqual(FakeTensor((2,), values=[0.0, 1.0]), FakeTensor((2,), values=[0.0, 1.0]))
+        self.assertEqual(FakeTensor((2,)), FakeTensor((2,), values=[0.0, 0.0]))  # None reads as zeros
 
 
 if __name__ == "__main__":
