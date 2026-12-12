@@ -1,11 +1,13 @@
 # What miso_server.py and its tests need on top of the locked inference environment
 # (pyproject.toml / uv.lock). The Dockerfile installs the server packages itself; CI
-# (engines.yml) and ai-code-auditor's validate_patch install this file for the tests. The image's exact server
-# versions (server-constraints.txt) apply here too: unconstrained, fastapi resolves newer than the opentelemetry-api
-# it imports and every TestClient request fails in fastapi's telemetry.
+# (engines.yml) and ai-code-auditor's validate_patch install this file for the tests.
+# The image's exact server versions (server-constraints.txt) apply here too: unconstrained, fastapi resolves
+# newer than the opentelemetry-api it imports and every TestClient request fails in fastapi's telemetry
+# (get_logger() signature mismatch, TypeError in every route test).
 -c server-constraints.txt
 setuptools
-fastapi
+fastapi==0.165.0
+opentelemetry-api==1.45.2
 uvicorn[standard]
 python-multipart
 structlog

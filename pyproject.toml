@@ -10,6 +10,20 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "smk762" }]
+keywords = [
+    "tts",
+    "text-to-speech",
+    "speech-to-text",
+    "speech-server",
+    "xtts-v2",
+    "qwen3-tts",
+    "miso",
+    "wyoming",
+    "home-assistant",
+    "voice-cloning",
+    "whisper",
+    "argus",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -17,6 +31,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
 dependencies = [
@@ -38,6 +54,7 @@ Documentation = "https://docs.dragonhound.dev/packages/echo/"
 Repository = "https://github.com/smk762/argus-echo"
 Issues = "https://github.com/smk762/argus-echo/issues"
 Changelog = "https://github.com/smk762/argus-echo/blob/dev/CHANGELOG.md"
+"Argus suite" = "https://dragonhound.dev/#suite"
 
 [tool.hatch.version]
 source = "vcs"
