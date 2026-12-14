@@ -2,7 +2,7 @@
 # (pyproject.toml / uv.lock). The Dockerfile installs the server packages itself; CI
 # (engines.yml) and ai-code-auditor's validate_patch install this file for the tests.
 #
-# Versions match server-constraints.txt (the image). uv.lock pins argus-cortex 0.21.0,
+# Versions match server-constraints.txt (the image). uv.lock pins argus-cortex 0.22.0,
 # whose logger factory is get_logger(name). An unpinned structlog resolved a release
 # that calls that factory with 3 positional arguments and 1 keyword-only argument, so
 # every request died with TypeError before a handler ran. fastapi and opentelemetry-api

@@ -75,10 +75,11 @@
 
 ### Changed
 
-- **argus-cortex 0.21** (`>=0.21,<0.22`, was 0.19) in the package, every engine and the Wyoming bridge, which now
+- **argus-cortex 0.22** (`>=0.22,<0.23`, was 0.19) in the package, every engine and the Wyoming bridge, which now
   installs it for the plain-http token rule. The engines' own copy of the plain-http broker rule is gone: cortex's
   broker client holds it. **Migration:** cortex 0.20 reads a root-owned suite file only as `root:argus` mode `640`
-  (argus-cortex's changelog has the host steps).
+  (argus-cortex's changelog has the host steps). Cortex 0.22 no longer reads `ARGUS_ADMIN_OPEN`, the old name of
+  `ARGUS_ADMIN_INSECURE`: a development setup that still sets only the old name gets `503` on `/admin/*`.
 - CI calls argus-ci at its `v1.0.0` release, pinned by commit SHA, instead of the moving `@v1` tag; Dependabot proposes each later argus-ci release as a PR.
 - Package metadata: Trove `Topic ::` classifiers, so PyPI lists the package under its subject. They reach PyPI with the next release.
 - **Every engine image runs as `echo` (uid/gid 1000), never root.** The XTTS and Qwen images bake their weights as
