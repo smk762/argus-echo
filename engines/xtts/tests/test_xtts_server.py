@@ -10,14 +10,13 @@ import itertools
 import json
 import os
 
+import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
-if not hasattr(torch, "zeros"):  # another test module's stub, not real torch
-    pytest.skip("real torch not installed", allow_module_level=True)
-np = pytest.importorskip("numpy")
-
-import xtts_server as xs  # noqa: E402
+# Real torch (CPU, from requirements-test.txt), imported and not importorskip'd: when this module skipped without
+# torch, CI never ran it, and neither did the validator that checks a fix's repro test.
+import torch
+import xtts_server as xs
 
 
 # ── 59b9e3a46b: torch.load(weights_only=True) + structure validation ─────────
@@ -306,6 +305,31 @@ def test_stream_disconnect_stops_producer_and_releases(monkeypatch, mgr):
         assert mgr.active == 0
         assert mgr.fake.closed
         assert mgr.fake.produced < 10_000
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
+    mgr.fake.n_chunks = 10_000
+    _install(monkeypatch, mgr)
+    mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, -1
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        await xs.synthesise_stream(xs.SynthesiseRequest(text="hi"))
+
+        def closed(*a, **k):
+            raise RuntimeError("Event loop is closed")
+
+        # The loop went away mid-stream. The patch is undone before run() returns: asyncio.run closes the
+        # default executor through call_soon_threadsafe and would wait forever on one that raises.
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_soon_threadsafe", closed)
+            for _ in range(100):
+                if mgr.active == 0:
+                    break
+                await asyncio.sleep(0.05)
+        assert mgr.active == 0
 
     asyncio.run(asyncio.wait_for(run(), 30))
 
@@ -638,6 +662,30 @@ def test_self_seeded_denoise_reports_the_strength_it_used(monkeypatch):
     assert "denoise(self,0.3)" in report["applied"]
 
 
+def test_failed_preprocess_write_leaves_no_temp_file(monkeypatch, tmp_path):
+    # The output temp file exists before the write; a failing write must not leave it behind, since the caller
+    # never receives its path and cannot clean it up.
+    import sys
+    import tempfile
+    import types
+
+    sr = xs.PREPROCESS_SR
+    _fake_audio_stack(monkeypatch, torch.rand(1, sr * 4) - 0.5, sr, [{"start": 0.0, "end": 4.0}])
+    monkeypatch.setattr(xs, "PREPROCESS_DENOISE", False)
+    monkeypatch.setattr(xs, "PREPROCESS_HIGHPASS_HZ", 0)
+    sf = types.ModuleType("soundfile")
+
+    def failing_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    sf.write = failing_write
+    monkeypatch.setitem(sys.modules, "soundfile", sf)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(OSError, match="disk full"):
+        xs._preprocess_clip("clip.wav")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_padded_spans_merge_overlaps():
     ts = [{"start": 1.0, "end": 2.0}, {"start": 2.05, "end": 2.1}, {"start": 2.1, "end": 3.0}]
     spans = xs._padded_spans(ts, 0.1, 100, 1000)
@@ -677,6 +725,11 @@ class _ImportS3:
         if Key not in self.existing:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {}
+
+    def download_fileobj(self, Bucket, Key, buf):  # the owner check reads meta.json: these clones record none
+        from botocore.exceptions import ClientError
+
+        raise ClientError({"Error": {"Code": "404"}}, "GetObject")
 
 
 @pytest.fixture

@@ -857,6 +857,12 @@ class XTTSModelManager:
         if self._active == 0:
             self._arm_evict()
 
+    def release_loop_closed(self) -> None:
+        """Drop a lease from a thread when the event loop is closed (shutdown). The loop can't
+        run ``release``, and there is no loop to arm eviction on, so only the count changes."""
+        self._active = max(0, self._active - 1)
+        self._last_used = time.time()
+
     @asynccontextmanager
     async def lease(self, device: Optional[str] = None):
         """``acquire()``/``release()`` around the body; yields where the model runs."""
@@ -1554,8 +1560,8 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 _deliver(None if aborted is None else StreamAborted(aborted))
                 try:
                     loop.call_soon_threadsafe(_mgr.release)
-                except RuntimeError:  # loop already closed (shutdown)
-                    pass
+                except RuntimeError:  # loop already closed (shutdown): don't leak the lease
+                    _mgr.release_loop_closed()
 
         threading.Thread(target=_produce, name="xtts-stream", daemon=True).start()
         handed_off = True
@@ -1775,7 +1781,15 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
 
     out = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     out.close()
-    sf.write(out.name, audio_np, sr, subtype="PCM_16")
+    try:
+        sf.write(out.name, audio_np, sr, subtype="PCM_16")
+    except BaseException:
+        # The caller never gets this path, so a failed write must not leave the file behind.
+        try:
+            os.unlink(out.name)
+        except OSError:
+            pass
+        raise
     report["sample_rate"] = sr
     return out.name, report
 
