@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import os
+import threading
 
 import numpy as np
 import pytest
@@ -316,19 +317,23 @@ def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
 
     async def run():
         loop = asyncio.get_running_loop()
+        real = loop.call_soon_threadsafe
+
+        def closed_for_the_producer(*a, **k):
+            # Only the producer thread finds the loop closed, and from its first chunk. Patched once the stream
+            # was running, the producer could already be waiting for a free slot and never reach the loop again
+            # within this test. Every other thread gets the real call: asyncio needs it to finish to_thread
+            # calls and to close the default executor when run() returns.
+            if threading.current_thread().name == "xtts-stream":
+                raise RuntimeError("Event loop is closed")
+            return real(*a, **k)
+
+        monkeypatch.setattr(loop, "call_soon_threadsafe", closed_for_the_producer)
         await xs.synthesise_stream(xs.SynthesiseRequest(text="hi"))
-
-        def closed(*a, **k):
-            raise RuntimeError("Event loop is closed")
-
-        # The loop went away mid-stream. The patch is undone before run() returns: asyncio.run closes the
-        # default executor through call_soon_threadsafe and would wait forever on one that raises.
-        with monkeypatch.context() as patch:
-            patch.setattr(loop, "call_soon_threadsafe", closed)
-            for _ in range(100):
-                if mgr.active == 0:
-                    break
-                await asyncio.sleep(0.05)
+        for _ in range(100):
+            if mgr.active == 0:
+                break
+            await asyncio.sleep(0.05)
         assert mgr.active == 0
 
     asyncio.run(asyncio.wait_for(run(), 30))
