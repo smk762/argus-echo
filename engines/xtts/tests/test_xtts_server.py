@@ -10,14 +10,13 @@ import itertools
 import json
 import os
 
+import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
-if not hasattr(torch, "zeros"):  # another test module's stub, not real torch
-    pytest.skip("real torch not installed", allow_module_level=True)
-np = pytest.importorskip("numpy")
-
-import xtts_server as xs  # noqa: E402
+# Real torch (CPU, from requirements-test.txt), imported and not importorskip'd: when this module skipped without
+# torch, CI never ran it, and neither did the validator that checks a fix's repro test.
+import torch
+import xtts_server as xs
 
 
 # ── 59b9e3a46b: torch.load(weights_only=True) + structure validation ─────────
@@ -677,6 +676,11 @@ class _ImportS3:
         if Key not in self.existing:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {}
+
+    def download_fileobj(self, Bucket, Key, buf):  # the owner check reads meta.json: these clones record none
+        from botocore.exceptions import ClientError
+
+        raise ClientError({"Error": {"Code": "404"}}, "GetObject")
 
 
 @pytest.fixture
