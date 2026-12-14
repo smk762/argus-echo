@@ -17,9 +17,9 @@ Start a new record from [`0000-template.md`](0000-template.md) with the next fre
 accepted ADR is never edited: a change of mind is a new ADR that supersedes it, and only the old one's `status` and
 `superseded-by` change.
 
-The records below were backfilled by an agent from `CLAUDE.md`, `INVARIANTS.md`, issues and merged PRs (#75). Each is
-**proposed** until a person reads it against its sources and accepts it; accepting one changes its `status` here and in
-its front matter.
+Records 0001 to 0007 were backfilled by an agent from `CLAUDE.md`, `INVARIANTS.md`, issues and merged PRs (#75). Each
+is **proposed** until a person reads it against its sources and accepts it; accepting one changes its `status` here
+and in its front matter. Later records are written with the change that makes the decision.
 
 | ADR | Title | Status | Date |
 |---|---|---|---|
@@ -30,5 +30,6 @@ its front matter.
 | [0005](0005-pin-every-image-install-to-exact-versions.md) | Pin every XTTS, Qwen and Miso image install to exact versions | proposed | 2026-11-22 |
 | [0006](0006-xtts-v2-is-the-suites-cloning-engine.md) | XTTS-v2 is the suite's voice-cloning engine | proposed | 2026-11-22 |
 | [0007](0007-grok-is-a-hosted-engine-behind-the-tts-contract.md) | Grok Voice is a hosted engine behind the `tts` contract: no GPU, iris resident or `/admin/*` | proposed | 2026-11-29 |
+| [0008](0008-groks-synthesis-needs-a-named-consumers-token.md) | Grok's synthesis needs a named consumer's token; `/admin/*` takes cortex's gate | accepted | 2026-12-14 |
 
 `0000-template.md` is cortex's template, not a decision; its link to ADR-0001 points at cortex's record.

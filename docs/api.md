@@ -12,7 +12,9 @@ Per-engine detail: [Miso](miso-api.md) (the most complete reference; most of it 
 ## Text to speech
 
 The `tts` contract, served by **Miso**, **XTTS-v2**, **Qwen3-TTS** and **Grok Voice** (each advertises
-`capabilities: ["tts"]`). Grok is hosted: it relays to xAI's API and runs no model ([grok.md](grok.md)).
+`capabilities: ["tts"]`). Grok is hosted: it relays to xAI's API and runs no model ([grok.md](grok.md)). Its two
+synthesis routes differ from the other engines' in one way: they need a consumer's bearer token
+([Security](#security)), because xAI bills each utterance.
 Its Python statement is [src/argus_echo/contract/tts.py](../src/argus_echo/contract/tts.py).
 
 ### Routes
@@ -371,12 +373,16 @@ compare checkpoints fairly clone the reference under each.
 
 ## Security
 
-- `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `bearer`). With the token unset
-  the routes answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them for local development only.
-- **Grok spends money.** Every utterance on the grok engine is billed to the operator's xAI team, so an open
-  port lets anyone spend that credit. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with
-  `429` once it has sent `GROK_DAILY_CHARS` characters (default 1,000,000) in a UTC day
-  ([grok.md](grok.md#the-key-and-login)).
+- `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `admin_bearer`). With the token
+  unset the routes answer `503`, and the answer says what is missing. The only way past that is the suite's one
+  development opt-out: `ARGUS_ADMIN_INSECURE` exactly `1`, on a server listening on loopback
+  (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` set to a loopback address.
+  The images listen on every interface, so under compose the token is always required.
+- **Grok spends money, so its synthesis needs a token.** Every utterance on the grok engine is billed to the
+  operator's xAI team. On that engine `POST /synthesise` and `POST /synthesise/stream` take the clone routes'
+  guard (next item): a named consumer's `ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
+  configured. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
+  `GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
 - **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
   `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and
   `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ECHO_CLONE_TOKENS`
@@ -390,15 +396,17 @@ compare checkpoints fairly clone the reference under each.
   `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
   ([Clone owners](#clone-owners)).
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
-- **No other route is authenticated**: synthesis, `GET /clones` (a clone's id, name, owner and metadata, which the
+- **No other route is authenticated**: synthesis on Miso, XTTS and Qwen, `GET /clones` (a clone's id, name, owner and metadata, which the
   Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach those can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
   defaults to `127.0.0.1`, so by default only the host itself reaches them. Widen it only to a trusted network, or
   put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
   another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
   network in cleartext.
-- **A GPU engine never hands a token to a plain-http broker.** With `ARGUS_GPU_BROKER_URL` plain `http://` to a host
-  that is not loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`, and a broker or admin token configured, it
-  registers nothing, logs `gpu_broker_plain_http_refused` and uses `ARGUS_GPU_BROKER_FALLBACK` (default `lease`).
+- **A GPU engine never hands a token to a plain-http broker** (argus-cortex's broker client). With
+  `ARGUS_GPU_BROKER_URL` plain `http://` to a host that is not loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`:
+  a broker token is never sent, the broker counts as unreachable and leases come from
+  `ARGUS_GPU_BROKER_FALLBACK` (default `lease`); with no broker token, the engine registers without its admin
+  token, so the broker can't unload its models. A warning names the variable, never a token.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
 

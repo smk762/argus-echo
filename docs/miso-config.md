@@ -93,7 +93,8 @@ on for the full 30 s.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
-| `ARGUS_ADMIN_INSECURE` | empty | `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty. Local development only |
+| `UVICORN_HOST` | `0.0.0.0` | The address the server listens on |
+| `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. Never in a container |
 
 ## Idle lifecycle
 

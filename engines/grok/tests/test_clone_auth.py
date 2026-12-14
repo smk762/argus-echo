@@ -1,4 +1,4 @@
-"""The clone routes that create, export, replace or delete a stored voice take a named consumer's token from
+"""Synthesis (xAI bills every utterance) and the clone routes that create or delete a stored voice take a named consumer's token from
 ECHO_CLONE_TOKENS (`consumer:token` pairs): closed (503) while none is configured unless ECHO_CLONE_INSECURE=1, 401
 for a missing or unknown token, and the consumer's name (never the token) is logged. docs/api.md#security."""
 
@@ -14,7 +14,12 @@ import grok_server as SERVER  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 #: Grok keeps no clone archive, so it has no download or import route, and xAI keeps the voice: no owner is stored.
-ROUTES = (("post", "/clone-voice"), ("delete", "/clones/bad.id"))
+ROUTES = (
+    ("post", "/synthesise"),
+    ("post", "/synthesise/stream"),
+    ("post", "/clone-voice"),
+    ("delete", "/clones/bad.id"),
+)
 OPEN_STATUS = dict.fromkeys(ROUTES, 422)
 
 

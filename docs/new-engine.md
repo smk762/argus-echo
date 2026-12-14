@@ -30,8 +30,9 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       evict and unload wait for leases to drop; keep-alive timers demote GPU to RAM, then free it; a negative
       keep-alive pins that stage; a load runs shielded so a cancelled request can't strand `loading`
       (`ModelManager`).
-- [ ] **Admin routes** `POST /admin/{evict,unload,wake}` behind `argus_cortex.auth.bearer("ARGUS_ADMIN_TOKEN")`,
-      **closed (503) when the token is unset** unless `ARGUS_ADMIN_INSECURE=1`, read per request. A busy model
+- [ ] **Admin routes** `POST /admin/{evict,unload,wake}` behind
+      `argus_cortex.auth.admin_bearer(listen_host=...)` reading `UVICORN_HOST` (the image sets it, and passes no
+      `--host`): **closed (503) when the token is unset**, with no hand-written opt-out. A busy model
       answers `409` (`_require_admin`, `admin_*`). Log a warning at startup when the token is unset.
 - [ ] **Uploads through `argus_cortex.limits`** (`read_upload`, and `open_audio` for audio): byte, format, channel,
       rate and duration caps are checked before decoding (`transcribe()`).
@@ -66,7 +67,7 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 - [ ] **`compose.yaml`**: a profile named after the engine, `ports: "${ECHO_BIND:-127.0.0.1}:${<ENGINE>_PORT:-81xx}:8031"`,
       the env mapping, `ARGUS_GPU_BROKER_URL`/`ARGUS_GPU_BROKER_TOKEN`,
       the `gpu-tenant.yaml` mount at `/app/gpu-tenant.yaml`, the shared `*health` healthcheck and `*gpu` blocks.
-      Pass `ARGUS_ADMIN_TOKEN` and `ARGUS_ADMIN_INSECURE` through with no value (`VAR:`), never `${VAR:-}`:
+      Pass `ARGUS_ADMIN_TOKEN` through with no value (`VAR:`), never `${VAR:-}`:
       an unset host variable must stay unset so the suite file can fill it. Add the engine to `.env.example`.
 - [ ] **Broker registration**: the lifespan wraps its body in
       `async with aregistered(coordinator_from_env()):` (`argus_cortex.gpu`, with cortex's `[remote,yaml]` extras),

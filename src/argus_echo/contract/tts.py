@@ -6,7 +6,8 @@ with every route and status code, is ``docs/api.md``.
 
 - ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage).
 - ``POST /synthesise/stream`` takes the same body and streams raw PCM. The format is in the response headers
-  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today.
+  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. Both synthesis routes are open
+  on Miso, XTTS and Qwen; on Grok, where each utterance is billed, they take the clone routes' consumer token.
 - ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. ``POST /clone-voice``,
   ``POST /clones/import``, ``GET /clones/{id}/download`` and ``DELETE /clones/{id}`` take ``Authorization: Bearer``
   with a named consumer's token from ``ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless

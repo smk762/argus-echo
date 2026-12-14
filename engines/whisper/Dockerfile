@@ -54,4 +54,7 @@ ENV STT_DEVICE=cuda
 ENV HOME=/home/echo
 USER echo
 
-CMD ["uvicorn", "stt_server:app", "--host", "0.0.0.0", "--port", "8031"]
+# uvicorn takes its listen address from UVICORN_HOST, which the admin gate reads too (admin_bearer's listen_host):
+# one value, so the gate can't believe in a loopback listener the server doesn't have.
+ENV UVICORN_HOST=0.0.0.0
+CMD ["uvicorn", "stt_server:app", "--port", "8031"]

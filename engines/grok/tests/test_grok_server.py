@@ -94,6 +94,25 @@ def test_health_is_resident_and_service_health_and_advertises_tts(xai, client):
     assert xai.seen == []  # /health never calls xAI
 
 
+def test_health_says_whether_synthesis_needs_a_token_and_the_default_daily_budget(xai, client, monkeypatch):
+    assert gs.DAILY_CHARS == 250_000  # no GROK_DAILY_CHARS in the test environment: the default
+    assert client.get("/health").json()["daily_chars"]["limit"] == 250_000
+    assert client.get("/health").json()["synthesis_token_required"] is False  # conftest's ECHO_CLONE_INSECURE=1
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    assert client.get("/health").json()["synthesis_token_required"] is True
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    assert client.get("/health").json()["synthesis_token_required"] is True  # a configured token wins
+
+
+def test_a_refused_caller_costs_nothing(xai, client, monkeypatch):
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    before = gs._spent_today()
+    for path in ("/synthesise", "/synthesise/stream"):
+        assert client.post(path, json={"text": "hello"}).status_code == 401
+    assert xai.seen == [] and gs._spent_today() == before
+
+
 def test_health_lists_xais_languages_and_the_fields_grok_honours(xai, client):
     body = client.get("/health").json()
     assert len(body["languages"]) == 20 and "auto" not in body["languages"]
@@ -247,7 +266,7 @@ def test_languages_map_onto_xais_codes(raw, code):
 
 
 def test_the_daily_character_budget_stops_synthesis_before_xai(xai, client, monkeypatch):
-    # Synthesis is unauthenticated and billed per character: past GROK_DAILY_CHARS nothing more is sent that day.
+    # Synthesis is billed per character: past GROK_DAILY_CHARS nothing more is sent that day, whoever asks.
     monkeypatch.setattr(gs, "DAILY_CHARS", 10, raising=False)
     xai.routes[("POST", "/v1/tts")] = _tts_ok()
     assert client.post("/synthesise/stream", json={"text": "abcdef"}).status_code == 200

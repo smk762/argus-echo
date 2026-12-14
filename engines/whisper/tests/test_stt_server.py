@@ -549,6 +549,10 @@ class LifecycleTest(EngineTest):
             asyncio.run(go())
 
 
+#: The suite's dev opt-out for /admin/* (argus-cortex admin_bearer): the flag, a loopback listener, a loopback publish.
+DEV_OPT_OUT = {"ARGUS_ADMIN_INSECURE": "1", "UVICORN_HOST": "127.0.0.1", "ARGUS_PUBLISHED_BIND": "127.0.0.1"}
+
+
 class AdminAuthTest(EngineTest):
     ROUTES = ("/admin/evict", "/admin/unload", "/admin/wake")
 
@@ -557,8 +561,21 @@ class AdminAuthTest(EngineTest):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 503, route)
 
-    def test_insecure_opens_when_token_unset(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}):
+    def test_the_dev_opt_out_opens_only_on_a_loopback_listener_published_on_loopback(self):
+        # argus-cortex's admin_bearer: the flag alone opens nothing (the image listens on every interface).
+        flag = {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1", "UVICORN_HOST": "", "ARGUS_PUBLISHED_BIND": ""}
+        loopback = {"UVICORN_HOST": "127.0.0.1", "ARGUS_PUBLISHED_BIND": "127.0.0.1"}
+        closed = (
+            flag,
+            {**flag, "UVICORN_HOST": "0.0.0.0", "ARGUS_PUBLISHED_BIND": "127.0.0.1"},
+            {**flag, "UVICORN_HOST": "127.0.0.1"},
+            {**flag, **loopback, "ARGUS_ADMIN_INSECURE": "true"},
+        )
+        for env in closed:
+            with mock.patch.dict("os.environ", env):
+                for route in self.ROUTES:
+                    self.assertEqual(self.client.post(route).status_code, 503, (route, env))
+        with mock.patch.dict("os.environ", {**flag, **loopback}):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 200, route)
 
@@ -844,7 +861,7 @@ class StreamTest(EngineTest):
             mock.patch.object(stt_server, "vad_factory", counting_vad),
             mock.patch.object(stt_server, "STREAM_PARTIAL_S", 0),  # no partials: no lease mid-utterance
             mock.patch.object(stt_server, "DEVICE", "cuda"),
-            mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}),
+            mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", **DEV_OPT_OUT}),
             self.client.websocket_connect("/transcribe/stream") as ws,
         ):
             ws.receive_json()
