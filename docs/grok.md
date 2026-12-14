@@ -55,7 +55,7 @@ argus-iris.
 | `voice_clone_id`, `speaker` | An xAI voice id (`eve`, `ara`, `rex`, … or a custom voice's id). The clone wins over the speaker, and with neither the engine uses `GROK_DEFAULT_VOICE` (`eve`). An id xAI doesn't know is `422` |
 | `language` | xAI's codes: `en`, `ar-EG`, `ar-SA`, `ar-AE`, `bn`, `zh`, `fr`, `de`, `hi`, `id`, `it`, `ja`, `ko`, `pt-BR`, `pt-PT`, `ru`, `es-MX`, `es-ES`, `tr`, `vi`, or `auto`. `en-US` becomes `en`, and a bare `pt`, `es` or `ar` becomes `pt-BR`, `es-ES` or `ar-SA`. Anything else is `422` |
 | `speed` | Passed to xAI and clamped to its range, 0.7 to 1.5 (the contract's); unset or not positive is not sent |
-| `seed` | Echoed back, but it has no effect: xAI offers no seed, so the output isn't reproducible |
+| `seed` | Accepted and ignored (`/synthesise` always returns `seed: null`): xAI offers no seed, so the output isn't reproducible |
 | `text_normalization` | Grok only: speak numbers and abbreviations as words (default `GROK_TEXT_NORMALIZATION`) |
 | `replace` | Grok only: pronunciations, `{"phrase": "respelling or IPA"}` (xAI allows up to 200 entries) |
 | `optimize_streaming_latency` | Grok only, streams only: `0` best quality, `2` fastest first audio (default `GROK_STREAM_LATENCY`, 1) |
