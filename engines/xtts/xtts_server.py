@@ -36,6 +36,8 @@ under the same `voice_clones/{companion_id}/prompt.pt` key the Qwen path used.
 
 Env vars:
   XTTS_MODEL           — Coqui model id (default tts_models/multilingual/multi-dataset/xtts_v2)
+  XTTS_WEIGHTS_DIR     — pinned stock weights (config.json, model.pth, …). The image sets this to the
+                         files checked at build against xtts_v2.sha256. Empty, download XTTS_MODEL
   XTTS_DEVICE          — "cuda:0" (default) or "cpu"
   XTTS_PRELOAD         — "1" to load to GPU at startup, "0" (default) lazy
   XTTS_USE_DEEPSPEED   — "1" to enable DeepSpeed inference (default "0")
@@ -286,7 +288,8 @@ def _resolve_checkpoint(name: str) -> Path:
 
 
 # sha256 by (resolved path, size, mtime): a reload of unchanged files (after an idle unload) is not hashed again.
-_hash_cache: dict[tuple[str, int, int], str] = {}
+_HASH_CACHE_MAX = 256
+_hash_cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 _hash_cache_lock = threading.Lock()
 
 
@@ -295,6 +298,7 @@ def _sha256(path: Path) -> str:
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
     with _hash_cache_lock:
         if key in _hash_cache:
+            _hash_cache.move_to_end(key)
             return _hash_cache[key]
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -303,6 +307,9 @@ def _sha256(path: Path) -> str:
     value = digest.hexdigest()
     with _hash_cache_lock:
         _hash_cache[key] = value
+        _hash_cache.move_to_end(key)
+        while len(_hash_cache) > _HASH_CACHE_MAX:
+            _hash_cache.popitem(last=False)
     return value
 
 
@@ -589,6 +596,17 @@ class XTTSModelManager:
 
     def _stock_paths(self) -> tuple[str, Optional[str], str]:
         """``(checkpoint_dir, checkpoint_path, config_path)`` of the stock model, downloaded if it isn't cached."""
+        # The image sets this to the directory it checked against xtts_v2.sha256. Loading those files
+        # skips the registry download, which fetches whatever is currently served under XTTS_MODEL.
+        baked = os.getenv("XTTS_WEIGHTS_DIR", "").strip()
+        if baked:
+            checkpoint_dir = os.fspath(baked)
+            config_path = os.path.join(checkpoint_dir, "config.json")
+            model_file = os.path.join(checkpoint_dir, "model.pth")
+            if not (os.path.isfile(config_path) and os.path.isfile(model_file)):
+                raise RuntimeError(f"XTTS_WEIGHTS_DIR ({checkpoint_dir}) is missing config.json or model.pth")
+            return checkpoint_dir, model_file, config_path
+
         from TTS.utils.manage import ModelManager
 
         # Download (no-op if cached). coqui-tts may return the checkpoint
@@ -2473,12 +2491,18 @@ def _prompt_from_safetensors(data: bytes) -> dict:
         raise ValueError(f"Invalid prompt.safetensors: {exc}") from exc
     if not all(k in arrays for k in _LATENT_KEYS):
         raise ValueError("prompt.safetensors must contain gpt_cond_latent and speaker_embedding")
+    latents = {}
     for k in _LATENT_KEYS:
         a = arrays[k]
-        if not (a.dtype.kind == "f" and a.size > 0 and np.isfinite(a).all()):
+        if not (a.dtype.kind == "f" and a.size > 0):
+            raise ValueError("prompt.safetensors latents must be non-empty, finite float tensors")
+        # Finite as stored (float32), not as uploaded: a float64 past float32's range becomes infinity in the cast.
+        with np.errstate(over="ignore"):
+            latents[k] = a.astype(np.float32)
+        if not np.isfinite(latents[k]).all():
             raise ValueError("prompt.safetensors latents must be non-empty, finite float tensors")
     # XTTS-v2's shapes, so a broken clone fails here rather than in inference() on every request.
-    gpt, spk = arrays["gpt_cond_latent"], arrays["speaker_embedding"]
+    gpt, spk = latents["gpt_cond_latent"], latents["speaker_embedding"]
     if spk.shape != (1, _SPEAKER_EMBEDDING_DIM, 1):
         raise ValueError(f"prompt.safetensors speaker_embedding must be shaped (1, {_SPEAKER_EMBEDDING_DIM}, 1)")
     if not (gpt.ndim == 3 and gpt.shape[0] == 1 and gpt.shape[2] == _GPT_LATENT_DIM
@@ -2487,7 +2511,7 @@ def _prompt_from_safetensors(data: bytes) -> dict:
             f"prompt.safetensors gpt_cond_latent must be shaped (1, T, {_GPT_LATENT_DIM}) "
             f"with T at most {_MAX_GPT_LATENT_LEN}"
         )
-    return {k: _from_array(arrays[k].astype(np.float32)) for k in _LATENT_KEYS}
+    return {k: _from_array(latents[k]) for k in _LATENT_KEYS}
 
 
 def _build_clone_zip(companion_id: str) -> bytes:
@@ -2629,10 +2653,25 @@ class CloneExistsError(Exception):
 def _read_member(z, name: str, limit: int) -> bytes:
     """Read one archive member, refusing it past ``limit`` bytes by its declared
     size and by what decompression actually yields (a header can lie)."""
-    if z.getinfo(name).file_size > limit:
+    import zipfile
+
+    info = z.getinfo(name)
+    if info.file_size > limit:
         raise ValueError(f"{name} is unexpectedly large")
-    with z.open(name) as f:
-        data = f.read(limit + 1)
+    # zipfile reads a deflated member only as far as it is asked to (limit + 1 below), but it can't bound reading a
+    # bzip2, LZMA or zstd one, so the cap would not hold for those. This engine's own archives are deflated.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError(
+            f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+            "(only stored and deflated members are read)"
+        )
+    try:
+        with z.open(name) as f:
+            data = f.read(limit + 1)
+    except Exception as exc:
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
+        raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
     if len(data) > limit:
         raise ValueError(f"{name} is unexpectedly large")
     return data
@@ -2657,7 +2696,7 @@ def _import_clone(
 
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    except zipfile.BadZipFile as exc:
+    except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
         raise ValueError(f"Not a valid zip archive: {exc}") from exc
 
     names = z.namelist()

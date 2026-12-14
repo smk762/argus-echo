@@ -8,6 +8,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "engines"
 
@@ -66,7 +68,7 @@ PINNED_IMAGES = {
 
 def _install_commands(dockerfile: str, command: str) -> list[str]:
     """Each RUN instruction's text (continuation lines joined) that runs *command*."""
-    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
+    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
     return [line for line in joined.splitlines() if line.lstrip().startswith("RUN") and command in line]
 
 
@@ -120,7 +122,17 @@ def _passes_text_splitting(source: str) -> bool:
 
 def _splits_text(engine: str) -> bool:
     """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
-    return any(_passes_text_splitting(p.read_text()) for p in (ENGINES / engine).glob("*.py"))
+    directory = ENGINES / engine
+    if not directory.is_dir():
+        # A misspelled or renamed engine would glob nothing and read as "doesn't split": fail instead.
+        raise FileNotFoundError(f"no engine directory {directory}")
+    return any(_passes_text_splitting(p.read_text()) for p in directory.glob("*.py"))
+
+
+def test_a_missing_engine_directory_fails_loudly() -> None:
+    # A misspelled or renamed engine must not read as "doesn't split text": the spaCy check would skip it silently.
+    with pytest.raises(FileNotFoundError, match="no_such_engine"):
+        _splits_text("no_such_engine")
 
 
 def test_an_engine_that_splits_text_installs_spacy() -> None:
@@ -209,6 +221,19 @@ def test_the_peer_label_mark_scan_bites() -> None:
         assert not mark.search(compose), compose
 
 
+#: Wyoming bridge services in compose.yaml. Digits and further hyphens are part of the service-name grammar
+#: (``wyoming-whisper2``, ``wyoming-piper-hq``). ``[a-z]+`` skipped those, so the suite-dir exclusion never ran,
+#: and a compose with no match at all made the loop pass vacuously.
+_WYOMING_BRIDGE = re.compile(r"^  (wyoming-[a-z0-9-]+):", re.M)
+
+
+def _wyoming_bridges(compose: str) -> list[str]:
+    """Every Wyoming bridge service. Empty means the exclusion check would not have looked at anything."""
+    bridges = _WYOMING_BRIDGE.findall(compose)
+    assert bridges, "no Wyoming bridge matched; the suite-dir exclusion check would pass vacuously"
+    return bridges
+
+
 def test_every_engine_mounts_the_suite_directory() -> None:
     # argus_cortex.settings reads /etc/argus/suite.env (root-owned, gid 8120, mode 640). Mount the directory (a host
     # without it still starts; a file mount would not, and pins the inode), and join gid 8120 so a non-root image can
@@ -220,12 +245,28 @@ def test_every_engine_mounts_the_suite_directory() -> None:
         block = _compose_service(service)
         assert re.search(r'^    group_add: \["8120"\]', block, re.M), service
         assert re.search(r"^    volumes:\n      - \*suite-dir$", block, re.M), service
-    for bridge in re.findall(r"^  (wyoming-[a-z]+):", compose, re.M):
+    for bridge in _wyoming_bridges(compose):
         assert "suite-dir" not in _compose_service(bridge), bridge
     suite = (ROOT / "compose.suite.yaml").read_text()
     assert re.search(r'^x-suite-dir: &suite-dir "\$\{ARGUS_SUITE_DIR:-/etc/argus\}:/etc/argus:ro"$', suite, re.M)
     for service in ENGINE_PEERS:
         assert re.search(rf"^  {service}:\n    volumes:\n      - \*suite-dir$", suite, re.M), service
+
+
+def test_the_wyoming_bridge_exclusion_scan_bites() -> None:
+    # A digit or a second hyphen is still a bridge. The old ``wyoming-[a-z]+`` scan matched neither, so a bridge
+    # named that way was never checked, and a compose with no match passed the loop without asserting anything.
+    compose = (
+        "services:\n  wyoming-whisper2:\n    image: x\n  wyoming-piper-hq:\n    image: x\n  whisper:\n    image: x\n"
+    )
+    assert _wyoming_bridges(compose) == ["wyoming-whisper2", "wyoming-piper-hq"]
+    assert re.findall(r"^  (wyoming-[a-z]+):", compose, re.M) == []
+    skipped = False
+    try:
+        _wyoming_bridges("services:\n  whisper:\n    image: x\n")
+    except AssertionError as exc:
+        skipped = "no Wyoming bridge matched" in str(exc)
+    assert skipped, "a compose with no Wyoming bridge must fail the exclusion scan, not pass vacuously"
 
 
 TTS_ENGINE_SERVERS = {
@@ -254,7 +295,7 @@ IMAGE_USER = "echo"
 
 #: Engines that bake model weights into the image under the user's home (the HF cache, Coqui's data dir), and the text
 #: of that RUN: it must run as the image's user, or the server looks in its own empty home and downloads them again.
-HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "ModelManager().download_model"}
+HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "snapshot_download"}
 
 #: Directories a server writes at runtime (compose mounts them; unmounted, the image's own copy is used).
 WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
@@ -262,12 +303,32 @@ WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 def _instructions(dockerfile: str) -> list[str]:
     """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
+    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
     return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
+    assert _instructions("RUN a \\\r\n  && b\r\nUSER echo\r\n") == ["RUN a && b", "USER echo"]
+
+
+def _is_home_env(instruction: str) -> bool:
+    return instruction.split(None, 1)[0].upper() == "ENV" and instruction.split(None, 1)[1].strip() == (
+        f"HOME=/home/{IMAGE_USER}"
+    )
 
 
 def _users(instructions: list[str]) -> list[str]:
     return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
+
+
+def _final_stage(instructions: list[str]) -> list[str]:
+    """The instructions of the last build stage: what the shipped image is made of (earlier stages are discarded)."""
+    starts = [n for n, i in enumerate(instructions) if i.split(None, 1)[0].upper() == "FROM"]
+    return instructions[starts[-1] :] if starts else instructions
+
+
+def _runs(instructions: list[str]) -> list[str]:
+    return [i for i in instructions if i.split(None, 1)[0].upper() == "RUN"]
 
 
 def _stage_user(instructions: list[str]) -> str:
@@ -289,8 +350,9 @@ def test_no_engine_image_runs_as_root() -> None:
         instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
         user = _stage_user(instructions)
         assert user == IMAGE_USER, f"{engine}: the final stage runs as {user}"
-        assert any(i.startswith("RUN") and "useradd --uid 1000" in i for i in instructions), f"{engine}: no useradd"
-        assert f"ENV HOME=/home/{IMAGE_USER}" in instructions, f"{engine}: HOME isn't the user's"
+        final = _final_stage(instructions)
+        assert any("useradd --uid 1000" in r for r in _runs(final)), f"{engine}: no useradd"
+        assert any(_is_home_env(i) for i in final), f"{engine}: HOME isn't the user's"
 
 
 def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
@@ -303,11 +365,21 @@ def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
 
 def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
     for engine, dirs in WRITABLE_DIRS.items():
-        runs = [i for i in _instructions((ENGINES / engine / "Dockerfile").read_text()) if i.startswith("RUN")]
+        runs = _runs(_final_stage(_instructions((ENGINES / engine / "Dockerfile").read_text())))
         for d in dirs:
             assert any("mkdir -p" in r and d in r and f"chown {IMAGE_USER}:{IMAGE_USER}" in r for r in runs), (
                 f"{engine}: {d} isn't created and chowned to {IMAGE_USER}"
             )
+
+
+def test_the_final_stage_scan_bites() -> None:
+    # Setup done only in a builder stage isn't in the shipped image.
+    two = _instructions("FROM x AS b\nRUN useradd --uid 1000 echo\nENV HOME=/home/echo\nFROM y\nUSER echo\n")
+    assert _runs(_final_stage(two)) == []
+    assert not any(_is_home_env(i) for i in _final_stage(two))
+    one = _instructions("FROM y\nrun useradd --uid 1000 echo\nenv HOME=/home/echo\n")
+    assert len(_runs(_final_stage(one))) == 1
+    assert any(_is_home_env(i) for i in _final_stage(one))
 
 
 def test_the_user_scan_bites() -> None:
