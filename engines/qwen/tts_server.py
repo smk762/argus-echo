@@ -192,7 +192,7 @@ SPEAKER_NATIVE_LANGUAGE: dict[str, str] = {
 }
 
 # The optional /synthesise fields Qwen applies, listed in /health as `honoured_fields`; it accepts and ignores the
-# contract's others (speed, device). The instruction fields drop out on the 0.6B CustomVoice model, which ignores
+# contract's other one (device). The instruction fields drop out on the 0.6B CustomVoice model, which ignores
 # instructions (see _honoured_fields).
 HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "voice_description", "instruction", "emotion", "speed", "seed"]
 _INSTRUCTION_FIELDS = ("voice_description", "instruction", "emotion")
@@ -1323,6 +1323,76 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Voice Stack — Qwen3-TTS", version="1.1.0", lifespan=lifespan)
+
+# Request body caps per upload route: FastAPI parses a body (multipart spooled to
+# disk) before any dependency runs, so without this a caller with no token can
+# send an unlimited body before the 401. Same guard as Miso's _UploadBodyCap.
+_FORM_SLACK = 1024 * 1024
+_UPLOAD_BODY_CAPS = {
+    "/analyze-clips": lambda: MAX_CLIPS * CLIP_MAX_BYTES + _FORM_SLACK,
+    "/clone-voice": lambda: CLIP_MAX_BYTES + _FORM_SLACK,
+    "/clones/import": lambda: _MAX_ARCHIVE_BYTES + _FORM_SLACK,
+}
+
+
+class _BodyOverCap(Exception):
+    pass
+
+
+class _UploadBodyCap:
+    """Pure ASGI: 413 for a POST body over its route's cap (``_UPLOAD_BODY_CAPS``), 400 for a malformed Content-Length.
+
+    A declared Content-Length over the cap is refused before the body is read; a
+    chunked body is counted as it streams, so at most the cap reaches the parser."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        cap_for = _UPLOAD_BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
+        if cap_for is None or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        cap = cap_for()
+        raw = dict(scope["headers"]).get(b"content-length")
+        if raw is not None:
+            raw = raw.strip()
+            if not raw.isdigit():
+                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+            if int(raw) > cap:
+                return await self._refuse(scope, receive, send, cap)
+        seen = 0
+        over = False
+
+        async def counted():
+            nonlocal seen, over
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > cap:
+                    over = True
+                    raise _BodyOverCap()
+            return message
+
+        async def guarded(message):
+            if not over:
+                await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except _BodyOverCap:
+            pass
+        if over:
+            await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _refuse(scope, receive, send, cap):
+        logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
+        body = {"error": f"upload is larger than {cap} bytes"}
+        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
+
+
+app.add_middleware(_UploadBodyCap)
+
 
 
 # ── Request / Response models ─────────────────────────────────────────────────

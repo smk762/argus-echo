@@ -294,6 +294,13 @@ class XttsEventHandler(AsyncEventHandler):
             await self.write_event(AudioStop(timestamp=0).event())
             return
 
+        voice = (synth.voice.name if synth.voice is not None else None) or DEFAULT_VOICE or DEFAULT_SPEAKER
+        cid = voice.strip().split(":", 1)[1].strip() if voice.strip().startswith("clone:") else None
+        if cid and "/" not in cid and cid not in _CLONE_KEYS:
+            # Not listed since this process started (a Synthesize with no Describe before it): learn the engine's
+            # own key before falling back to the voice_clones/<id>/prompt.pt layout, which Grok's ids don't use.
+            await _fetch_clones()
+
         try:
             payload = self._resolve_payload(synth)
         except ValueError as exc:
