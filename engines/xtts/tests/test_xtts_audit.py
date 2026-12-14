@@ -240,6 +240,7 @@ def _clone_reports(client, monkeypatch, tmp_path, overrides):
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
     monkeypatch.setattr(xs._mgr, "lease", lambda *a, **k: _Lease())
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key, ct="": stored.__setitem__(key, data))
+    monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: None)  # no earlier meta.json to restore
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
     files = [("audio", (f"c{i}.wav", b"x" * 10, "audio/wav")) for i in range(len(overrides))]
     r = client.post("/clone-voice", files=files, data={"companion_id": "abc"})
@@ -413,3 +414,62 @@ def test_the_calling_consumer_is_the_clones_owner(client, monkeypatch, tmp_path)
     assert r.status_code == 200, r.text
     assert r.json()["owner"] == "argus-mask"
     assert stored["owner"] == "argus-mask"
+
+
+# ── 3fe0da5b4b: a failed write never leaves a clone with no owner ─────────────
+
+
+class _Bucket:
+    """S3 for ``_store_clone``: uploads into ``objects``, failing for any key in ``fail``."""
+
+    def __init__(self, objects, fail=()):
+        self.objects, self.fail = objects, set(fail)
+
+    def upload(self, data, key, ct=""):
+        if key in self.fail:
+            raise RuntimeError(f"S3 refused {key}")
+        self.objects[key] = data
+
+    def download_fileobj(self, bucket, key, buf):
+        from botocore.exceptions import ClientError
+
+        if key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "GetObject")
+        buf.write(self.objects[key])
+
+    def delete_objects(self, Bucket, Delete):
+        for obj in Delete["Objects"]:
+            self.objects.pop(obj["Key"], None)
+        return {"Deleted": Delete["Objects"]}
+
+
+def _store_with(monkeypatch, objects, fail, cache):
+    torch = types.ModuleType("torch")
+    torch.save = lambda obj, buf: buf.write(b"NEW")
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    bucket = _Bucket(objects, fail)
+    monkeypatch.setattr(xs, "_upload_to_s3", bucket.upload)
+    monkeypatch.setattr(xs, "_get_s3_client", lambda: bucket)
+    monkeypatch.setattr(xs, "_clone_cache", cache)
+    with pytest.raises(RuntimeError, match="S3 refused"):
+        xs._store_clone("abc", {"latents": "new"}, {"companion_id": "abc", "owner": "argus-mask"})
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_failed_meta_write_stores_no_prompt(monkeypatch, existing):
+    old = {"voice_clones/abc/prompt.pt": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
+    objects = dict(old) if existing else {}
+    cache = xs.OrderedDict({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
+    _store_with(monkeypatch, objects, {"voice_clones/abc/meta.json"}, cache)
+    assert objects == (old if existing else {})  # no ownerless prompt.pt, and S3 agrees with the cache
+    assert dict(cache) == ({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_failed_prompt_write_restores_meta(monkeypatch, existing):
+    old = {"voice_clones/abc/prompt.pt": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
+    objects = dict(old) if existing else {}
+    cache = xs.OrderedDict({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
+    _store_with(monkeypatch, objects, {"voice_clones/abc/prompt.pt"}, cache)
+    assert objects == (old if existing else {})
+    assert "voice_clones/abc/prompt.pt" not in cache
