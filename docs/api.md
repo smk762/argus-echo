@@ -33,6 +33,13 @@ Its Python statement is [src/argus_echo/contract/tts.py](../src/argus_echo/contr
 | POST | `/admin/load` | no | yes | yes | no |
 | GET | `/media/{key}` | local backend only | no | no | yes |
 
+Each engine serves one delete route, `DELETE /clones/{id}`; there are no aliases. The parameter is the bare
+`companion_id` on Miso, XTTS-v2 and Qwen3-TTS. On Grok it is `{voice_id}`, which is xAI's own id for the custom
+voice (the engine's `companion_id` for that clone, and the `voice_clone_id` to synthesise with). Grok forwards the
+delete to xAI's `DELETE /v1/custom-voices/{voice_id}`; that is xAI's API, not a route the engine serves, so a client
+calls only `DELETE /clones/{id}`. Grok's delete needs a consumer token like the other engines' (see
+[Security](#security)).
+
 Every engine listens on `8031` inside its container. [compose.yaml](../compose.yaml) publishes Miso on `8140`,
 XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `8145`.
 
@@ -59,7 +66,7 @@ An engine ignores fields it has no use for instead of refusing them, so one requ
 exception is a `language` the engine cannot speak: Miso refuses it rather than mispronounce it.
 
 `/synthesise` stores a WAV and returns `{"audio_url", "duration", "duration_seconds", "format", "seed"}` (`seed`
-echoes the request's, or `null`). XTTS adds `device`: where it ran (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen add
+is the seed applied, or `null` when unseeded or unsupported — Grok always returns `null`). XTTS adds `device`: where it ran (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen add
 the weights that generated this utterance: `checkpoint` (the name loaded with `/admin/load`, or `null` for stock)
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
@@ -196,7 +203,8 @@ own bucket. Every engine's download archive holds `prompt.safetensors` + `meta.j
 tensors inside, and its import refuses an archive with only a pickled `prompt.pt` (a download from an older
 version; re-export it from a current engine), because unpickling an upload can run code. `POST /clones/import`
 answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, `404` when
-another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format. Qwen checks both the archive's `meta.json` `engine` and the prompt
+another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format or
+has a member compressed with anything but store or deflate (every engine's download is deflated). Qwen checks both the archive's `meta.json` `engine` and the prompt
 itself; see [qwen.md](qwen.md#clones). See
 [voice-cloning.md](voice-cloning.md) for what makes a good reference.
 
@@ -429,7 +437,7 @@ client (Home Assistant) reaches it through the `wyoming-whisper` bridge, which p
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), 8 to 96 kHz; or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz (open_audio refuses any other rate, 12 kHz say); or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
@@ -492,8 +500,8 @@ The audio gets the same caps as a `/transcribe` upload before anything is decode
 base64 size of `STT_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
 download, the format and the duration (`STT_MAX_SECONDS`) are checked as on `/transcribe`. At most
 `STT_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `STT_QUEUE_TIMEOUT_S`, then get
-`503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the ones it
-takes, such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
+`503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the list under `/transcribe`,
+such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
 ffmpeg CLI (in the image): the bytes go in on a pipe, and `-protocol_whitelist pipe` stops anything inside them (a
 playlist, a reference) from opening a file or the network. MP4/M4A/MOV is the exception, because its index often
 comes after the audio (ffmpeg's and most recorders' default without faststart) and the demuxer must seek back to it,

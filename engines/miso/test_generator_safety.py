@@ -80,6 +80,25 @@ class CheckpointLoadTest(unittest.TestCase):
         self.assertFalse(model.training)
 
 
+class SampleTopkBoundsTest(unittest.TestCase):
+    def test_topk_outside_vocab_is_clamped(self):
+        logits = torch.tensor([[1.0, 2.0, 0.5, 0.25]])
+        vocab = logits.size(-1)
+        torch.manual_seed(0)
+        oversized = models.sample_topk(logits, 10_000, 1.0)
+        torch.manual_seed(0)
+        full = models.sample_topk(logits, vocab, 1.0)
+        self.assertEqual(oversized.tolist(), full.tolist())
+        self.assertTrue(0 <= oversized.item() < vocab)
+
+        for bad in (0, -3):
+            torch.manual_seed(1)
+            sample = models.sample_topk(logits, bad, 1.0)
+            torch.manual_seed(1)
+            only_max = models.sample_topk(logits, 1, 1.0)
+            self.assertEqual(sample.tolist(), only_max.tolist())
+
+
 class BackboneConfigTest(unittest.TestCase):
     def test_no_attention_dropout(self):
         for name, build in models.FLAVORS.items():

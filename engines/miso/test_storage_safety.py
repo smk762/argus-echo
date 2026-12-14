@@ -86,6 +86,26 @@ class LocalStorageTest(unittest.TestCase):
 
 
 class S3CredentialsTest(unittest.TestCase):
+    def setUp(self):
+        # mock.patch.dict only overlays keys, so an S3_* value exported in the developer's or CI shell would
+        # leak into any test that doesn't set it. Clear them for every test in this class.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("S3_")}
+        patcher = mock.patch.dict("os.environ", env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_setup_hides_ambient_s3_variables(self):
+        # A developer or CI shell may export S3_* values; the tests below must not inherit them.
+        ambient = {"S3_ENDPOINT_URL": "localhost:9000", "S3_BUCKET_NAME": "", "S3_PUBLIC_URL": "ftp://cdn.example"}
+        with mock.patch.dict("os.environ", ambient):
+            probe = S3CredentialsTest("test_configured_credentials_are_used")
+            probe.setUp()
+            try:
+                for name in ambient:
+                    self.assertNotIn(name, os.environ)
+            finally:
+                probe.doCleanups()
+
     def test_no_default_credentials(self):
         for env in ({}, {"S3_ACCESS_KEY_ID": "key"}, {"S3_ACCESS_KEY_ID": "", "S3_SECRET_ACCESS_KEY": "secret"}):
             with mock.patch.dict("os.environ", env):

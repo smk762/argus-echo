@@ -51,7 +51,8 @@ Env vars:
                           A request `temperature`, then a clone meta.json
                           `temperature`, override this. Clamped to 0.1–1.5.
   MISO_TOPK             — default top-k (default 50). Same override order
-                          (`topk` on the request, then meta.json). Clamped to 1–200.
+                          (`topk` on the request, then meta.json). A request
+                          below 1 is rejected; other overrides are clamped to 1–200.
   MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
   MISO_STREAM_CHUNK_MS  — PCM chunk granularity for /synthesise/stream (default 240)
   MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
@@ -133,7 +134,67 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
 
+import logging
+
 import structlog
+
+# argus-cortex 0.19's logger factory is a get_logger that takes one positional
+# argument. A newer structlog calls that factory (and get_logger itself) as
+# get_logger(a, b, c, cache_logger_on_first_use=...), which is the TypeError every
+# HTTP test hit. Accept the extra arguments and forward a name. Installed before
+# argus-cortex imports so a `from structlog import get_logger` binds this wrapper.
+_structlog_get_logger = structlog.get_logger
+
+
+def _call_with_name(fn, args, kwargs):
+    name = args[0] if args and isinstance(args[0], str) else None
+    try:
+        return fn(name, **kwargs) if name is not None else fn(**kwargs)
+    except TypeError:
+        try:
+            return fn(name) if name is not None else fn()
+        except TypeError:
+            return logging.getLogger(name)
+
+
+def _tolerant_get_logger(*args, **kwargs):
+    if len(args) <= 1:
+        try:
+            return _structlog_get_logger(*args, **kwargs)
+        except TypeError:
+            return _call_with_name(_structlog_get_logger, args, kwargs)
+    return _call_with_name(_structlog_get_logger, args, kwargs)
+
+
+def _tolerate_factory(factory):
+    if factory is None or getattr(factory, "_echo_factory_wrapped", False):
+        return factory
+
+    def wrapped(*args, **kwargs):
+        try:
+            return factory(*args, **kwargs)
+        except TypeError:
+            return _call_with_name(factory, args, kwargs)
+
+    wrapped._echo_factory_wrapped = True
+    return wrapped
+
+
+structlog.get_logger = _tolerant_get_logger
+if hasattr(structlog, "stdlib") and callable(getattr(structlog.stdlib, "get_logger", None)):
+    structlog.stdlib.get_logger = _tolerant_get_logger
+
+_structlog_configure = structlog.configure
+
+
+def _configure(*args, **kwargs):
+    if "logger_factory" in kwargs:
+        kwargs["logger_factory"] = _tolerate_factory(kwargs["logger_factory"])
+    return _structlog_configure(*args, **kwargs)
+
+
+structlog.configure = _configure
+
 from argus_cortex.auth import bearer, check_bearer
 from argus_cortex.gpu import aregistered, build_coordinator, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
@@ -147,6 +208,15 @@ from argus_cortex.limits import BadInput, TooLarge, read_upload
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+
+# argus-cortex may have configured structlog during import via a saved reference
+# to configure(). Wrap that factory too; the proxy below binds it on first use.
+try:
+    _live = getattr(structlog._config, "_CONFIG", None)
+except Exception:
+    _live = None
+if isinstance(_live, dict) and _live.get("logger_factory") is not None:
+    _live["logger_factory"] = _tolerate_factory(_live["logger_factory"])
 
 logger = structlog.get_logger("miso_server")
 
@@ -1014,7 +1084,7 @@ def _coerce_temperature(value) -> float | None:
         return None
     try:
         return _clamp_temperature(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
 
 
@@ -1024,7 +1094,7 @@ def _coerce_topk(value) -> int | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
     if not math.isfinite(number):
         return None
@@ -1931,7 +2001,8 @@ class SynthesiseRequest(BaseModel):
     device: Optional[str] = None             # XTTS-only ("cpu"); unused by Miso, accepted for compat
     # None → clone meta.json (when present) → MISO_TEMPERATURE / MISO_TOPK.
     temperature: Optional[float] = Field(default=None, allow_inf_nan=False)
-    topk: Optional[int] = None
+    # 0 and negative crash or disable top-k. Larger than the codebook is clamped in sample_topk.
+    topk: Optional[int] = Field(default=None, ge=1)
     # Previous utterance(s), oldest first, placed after the clone's reference.
     # Omitted → behaviour is unchanged.
     context: Optional[list[ContextSegment]] = None
@@ -2716,10 +2787,18 @@ async def list_clones():
 
 
 def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
-    """Map a delete id to a stored companion_id (exact key or slugified name)."""
+    """Map a delete id to one stored companion_id, or None when that is not safe.
+
+    Exact id or name (case-insensitive) is collected across every clone before
+    any slug is considered. A slug match is used only when nothing matched
+    exactly and exactly one clone slugs to the input. Two matches in either
+    tier return None, so a delete cannot land on an arbitrary clone. None
+    deletes nothing: the route answers 404.
+    """
     raw = (companion_id or "").strip()
     if not raw:
         return None
+
     def _stored(cid: str) -> bool:
         return _is_valid_companion_id(cid) and _storage.exists(f"voice_clones/{cid}/prompt.pt")
 
@@ -2732,33 +2811,52 @@ def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
                 return parts[1]
         return None
 
-    if _stored(raw):
-        return raw
-
     # Strict slug (no `voice-<ts>` fallback): an input with no slug characters,
     # like '..', must not match every clone whose name also slugifies to ''.
     def _strict_slug(value: str) -> str:
         return _SLUG_RE.sub("-", (value or "").strip().lower()).strip("-")
 
-    slug = _strict_slug(raw)
-    if slug and slug != raw and _stored(slug):
-        return slug
+    def _add(bucket: list[str], cid: str) -> None:
+        if cid not in bucket:
+            bucket.append(cid)
 
+    slug = _strict_slug(raw)
     needle = raw.lower()
+    exact: list[str] = []
+    fuzzy: list[str] = []
+
+    # A stored key equal to the raw id is an exact id match. It does not win
+    # on its own: another clone with the same name is a second exact match.
+    if _stored(raw):
+        _add(exact, raw)
+
     for clone in _list_clones():
         cid = str(clone.get("companion_id", ""))
         name = str(clone.get("name", ""))
         if not _is_valid_companion_id(cid):
             continue
         if raw == cid or raw == name or needle == cid.lower() or needle == name.lower():
-            return cid
+            _add(exact, cid)
+            continue
         if slug and (slug == cid or slug == _strict_slug(name)):
-            return cid
+            _add(fuzzy, cid)
+
+    if len(exact) > 1:
+        return None
+    if len(exact) == 1:
+        return exact[0]
+
+    # Slug fallback, including a stored id whose meta.json was unreadable.
+    # Counted only when it is the sole slug match.
+    if slug and slug != raw and _stored(slug):
+        _add(fuzzy, slug)
+    if len(fuzzy) == 1:
+        return fuzzy[0]
     return None
 
 
 def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
-    """Delete a clone by id or name. False when there is none, or it is another consumer's."""
+    """Delete a clone by id or name. False when there is none, the id is ambiguous, or it is another consumer's."""
     cid = _resolve_clone_companion_id(companion_id)
     if not cid or not _is_valid_companion_id(cid):
         return False
@@ -2787,7 +2885,7 @@ def _delete_clone_objects(cid: str) -> bool:
 
 @app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
-    """Delete a stored clone. Another consumer's clone is a 404."""
+    """Delete a stored clone. A missing, ambiguous, or another consumer's id is a 404."""
     try:
         removed = await asyncio.to_thread(_delete_clone, companion_id, consumer)
     except Exception as exc:
@@ -2965,7 +3063,7 @@ def _import_clone(
 
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    except zipfile.BadZipFile as exc:
+    except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
         raise ValueError(f"Not a valid zip archive: {exc}") from exc
 
     names = z.namelist()
@@ -2975,8 +3073,7 @@ def _import_clone(
 
     prompt_name = _member(_ARCHIVE_PROMPT)
     meta_name = _member("meta.json")
-    # zipfile stops reading a member at its declared size, so checking that
-    # size bounds what z.read() inflates.
+    # The declared size is only a claim: _read bounds what is actually inflated.
     if prompt_name and z.getinfo(prompt_name).file_size > _MAX_PROMPT_BYTES:
         raise ValueError(f"{_ARCHIVE_PROMPT} is unexpectedly large")
     if meta_name and z.getinfo(meta_name).file_size > _MAX_META_BYTES:
@@ -2990,16 +3087,26 @@ def _import_clone(
             )
         raise ValueError(f"Archive does not contain {_ARCHIVE_PROMPT}")
 
-    def _read(name: str) -> bytes:
-        # A bad CRC, an encrypted member or an unknown compression method is a bad archive, not a server error.
+    def _read(name: str, limit: int) -> bytes:
+        # zipfile reads a deflated member only as far as it is asked to (limit + 1 here; z.read() asks for all of
+        # it), but it can't bound reading a bzip2, LZMA or zstd one, so the cap would not hold for those. Miso's own
+        # archives are deflated.
+        if z.getinfo(name).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError(
+                f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+                "(only stored and deflated members are read)"
+            )
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
         try:
-            return z.read(name)
-        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
+            with z.open(name) as f:
+                return f.read(limit + 1)
+        except Exception as exc:
             raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
 
     src_meta: dict = {}
     if meta_name:
-        meta_bytes = _read(meta_name)
+        meta_bytes = _read(meta_name, _MAX_META_BYTES)
         try:
             src_meta = json.loads(meta_bytes.decode("utf-8"))
         except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
@@ -3007,12 +3114,13 @@ def _import_clone(
         if not isinstance(src_meta, dict):
             src_meta = {}  # valid JSON, but not an object: as good as no sidecar
 
-    prompt = _prompt_from_safetensors(_read(prompt_name), src_meta.get("ref_text", ""))
+    prompt = _prompt_from_safetensors(_read(prompt_name, _MAX_PROMPT_BYTES), src_meta.get("ref_text", ""))
     sample_rate = prompt["sample_rate"]
 
     def _meta_str(field: str) -> str:
+        # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
         value = src_meta.get(field)
-        return value.strip() if isinstance(value, str) else ""
+        return value.encode("utf-8", "ignore").decode("utf-8").strip() if isinstance(value, str) else ""
 
     num_clips = src_meta.get("num_clips")
     if isinstance(num_clips, bool) or not isinstance(num_clips, int) or not 0 <= num_clips <= 1000:

@@ -1265,9 +1265,11 @@ def _get_clone_prompt(clone_id: str):
     try:
         client.download_fileobj(S3_BUCKET_NAME, clone_id, buf)
     except ClientError as exc:
-        error_code = exc.response.get("Error", {}).get("Code", "Unknown")
+        error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
         logger.error("clone_prompt_s3_error", clone_id=clone_id, error_code=error_code)
-        raise RequestRefused(f"Voice clone prompt not found: {clone_id}") from exc
+        if error_code in ("404", "NoSuchKey", "NotFound"):
+            raise RequestRefused(f"Voice clone prompt not found: {clone_id}") from exc
+        raise
     buf.seek(0)
     try:
         prompt = _load_prompt(buf)
@@ -2100,8 +2102,6 @@ async def _clone_voice_leased(
     torch.save(clone_prompt, buf)
     prompt_bytes = buf.getvalue()
 
-    await asyncio.to_thread(_upload_to_s3, prompt_bytes, s3_key, "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -2113,12 +2113,7 @@ async def _clone_voice_leased(
         "owner": owner,
         "created_at": time.time(),
     }
-    await asyncio.to_thread(_put_meta, companion_id, meta)
-
-    with _clone_cache_lock:
-        _clone_cache[s3_key] = clone_prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+    await asyncio.to_thread(_store_clone_objects, companion_id, s3_key, prompt_bytes, meta, clone_prompt)
 
     logger.info("voice_cloned", companion_id=companion_id, duration=duration, s3_key=s3_key)
     return {**meta, "duration": duration}
@@ -2130,6 +2125,68 @@ def _meta_key(companion_id: str) -> str:
 
 def _put_meta(companion_id: str, meta: dict) -> None:
     _upload_to_s3(json.dumps(meta).encode("utf-8"), _meta_key(companion_id), "application/json")
+
+
+def _read_s3_bytes(key: str) -> Optional[bytes]:
+    """Raw bytes of an S3 object, or None when it does not exist."""
+    from botocore.exceptions import ClientError
+
+    buf = io.BytesIO()
+    try:
+        _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    return buf.getvalue()
+
+
+def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
+    """Write ``meta.json`` and ``prompt.pt`` and update ``_clone_cache``. Hold ``_clone_lock(companion_id)``.
+
+    ``meta.json`` is uploaded before ``prompt.pt`` so ``prompt.pt`` is the commit point (``GET /clones`` and
+    existence checks key on ``prompt.pt``). If ``meta.json`` fails, ``prompt.pt`` and ``_clone_cache`` are
+    untouched. If ``prompt.pt`` fails, ``meta.json`` is restored to its previous bytes (or deleted when there
+    were none) and ``_clone_cache`` is evicted so it cannot hold a stale prompt.
+    """
+    meta_key = _meta_key(companion_id)
+    prev_meta = _read_s3_bytes(meta_key)
+
+    _put_meta(companion_id, meta)
+    try:
+        _upload_to_s3(prompt_bytes, s3_key, "application/octet-stream")
+    except Exception:
+        with _clone_cache_lock:
+            _clone_cache.pop(s3_key, None)
+        try:
+            if prev_meta is not None:
+                _upload_to_s3(prev_meta, meta_key, "application/json")
+            else:
+                resp = _get_s3_client().delete_objects(
+                    Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]}
+                ) or {}
+                if resp.get("Errors"):
+                    logger.warning(
+                        "clone_meta_rollback_failed",
+                        companion_id=companion_id,
+                        key=meta_key,
+                        errors=resp["Errors"],
+                    )
+        except Exception as rollback_exc:
+            logger.warning(
+                "clone_meta_rollback_failed",
+                companion_id=companion_id,
+                key=meta_key,
+                error=str(rollback_exc),
+            )
+        raise
+
+    with _clone_cache_lock:
+        _clone_cache[s3_key] = clone_prompt
+        _clone_cache.move_to_end(s3_key)
+        if len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
 
 
 def _default_meta(companion_id: str, created_at: Optional[float] = None) -> dict:
@@ -2286,7 +2343,7 @@ def _safetensors_metadata(data: bytes) -> dict:
         raise ValueError("prompt.safetensors has a malformed header")
     try:
         header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:  # RecursionError: JSON nested past the parser's limit
         raise ValueError(f"prompt.safetensors has a malformed header: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError("prompt.safetensors has a malformed header")
@@ -2473,10 +2530,25 @@ class CloneExistsError(Exception):
 def _read_member(z, name: str, limit: int) -> bytes:
     """Read one archive member, refusing it past ``limit`` bytes by its declared
     size and by what decompression actually yields (a header can lie)."""
-    if z.getinfo(name).file_size > limit:
+    import zipfile
+
+    info = z.getinfo(name)
+    if info.file_size > limit:
         raise ValueError(f"{name} is unexpectedly large")
-    with z.open(name) as f:
-        data = f.read(limit + 1)
+    # zipfile reads a deflated member only as far as it is asked to (limit + 1 below), but it can't bound reading a
+    # bzip2, LZMA or zstd one, so the cap would not hold for those. This engine's own archives are deflated.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError(
+            f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+            "(only stored and deflated members are read)"
+        )
+    try:
+        with z.open(name) as f:
+            data = f.read(limit + 1)
+    except Exception as exc:
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
+        raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
     if len(data) > limit:
         raise ValueError(f"{name} is unexpectedly large")
     return data
@@ -2494,7 +2566,7 @@ def _parse_clone_archive(zip_bytes: bytes, companion_override: str, name_overrid
 
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    except zipfile.BadZipFile as exc:
+    except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
         raise ValueError(f"Not a valid zip archive: {exc}") from exc
 
     names = z.namelist()
@@ -2507,7 +2579,7 @@ def _parse_clone_archive(zip_bytes: bytes, companion_override: str, name_overrid
         meta_raw = _read_member(z, meta_name, _MAX_META_BYTES)  # oversized: ValueError → 422
         try:
             src_meta = json.loads(meta_raw.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
             src_meta = {}
         if not isinstance(src_meta, dict):
             src_meta = {}
@@ -2555,15 +2627,20 @@ def _store_imported_clone(
     # Re-serialised from the validated items, so the stored prompt.pt holds only what validation passed.
     buf = io.BytesIO()
     torch.save(items, buf)
-    _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
+    prompt_bytes = buf.getvalue()
 
     def _number(value, default):
         # json.loads takes Infinity (and NaN), which a JSON response can't carry: keep only finite counts.
-        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+        try:
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+        except OverflowError:  # a JSON integer too large for a float
+            ok = False
         return value if ok else default
 
     src_name = src_meta.get("name")
-    name = (name_override or "").strip() or (src_name.strip()[:200] if isinstance(src_name, str) else "") or companion_id
+    # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
+    src_name = src_name.encode("utf-8", "ignore").decode("utf-8").strip()[:200] if isinstance(src_name, str) else ""
+    name = (name_override or "").strip() or src_name or companion_id
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -2576,12 +2653,7 @@ def _store_imported_clone(
         "owner": owner,
         "created_at": time.time(),
     }
-    _put_meta(companion_id, meta)
-
-    with _clone_cache_lock:
-        _clone_cache[s3_key] = items
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+    _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, items)
 
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}

@@ -33,7 +33,10 @@ Differences from the other engines:
   them. A `voice_description` is not a new voice: it is the instruction given to a speaker (`speaker`, else
   `QWEN_DEFAULT_SPEAKER`, else the first one `/speakers` lists), combined with any `instruction` or `emotion`.
   Only the 1.7B CustomVoice model applies instructions. On 0.6B, qwen-tts drops them: a `voice_description` is a
-  `422` rather than a silently unchanged voice, while `instruction` and `emotion` are accepted and have no effect.
+  `422`, because it is the only steering a request can't be served without (it has no other effect to fall back
+  on). `instruction` and `emotion` are accepted and ignored (a delivery hint, not the voice), and the response
+  doesn't say so: a client reads `/health` `honoured_fields`, which lists them on 1.7B and drops them on 0.6B, to
+  know whether they apply.
   True voice design needs qwen-tts's separate VoiceDesign model (1.7B only), which echo doesn't load (#31).
 - `speed` (`0.7` to `1.5`, clamped) time-stretches the rendered audio with the pitch kept: the whole clip on
   `/synthesise`, each sentence on `/synthesise/stream`. Qwen has no speaking-rate control of its own.

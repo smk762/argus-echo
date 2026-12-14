@@ -138,7 +138,10 @@ def test_keep_alive_zero_waits_for_lease(mgr):
             assert await mgr.demote_to_cpu() is False
             assert await mgr.unload() is False
             assert mgr.state == xs.ModelState.GPU
-        await asyncio.sleep(0.05)  # release re-armed eviction
+        # release re-armed eviction: poll for the state change with a generous deadline
+        deadline = asyncio.get_running_loop().time() + 5
+        while mgr.state != xs.ModelState.CPU and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert mgr.active == 0
         assert mgr.state == xs.ModelState.CPU and mgr.moves == ["cpu"]
 
