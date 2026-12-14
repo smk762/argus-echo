@@ -30,13 +30,14 @@
   (argus-mask, agent-composer) a `consumer:token` pair in `ECHO_CLONE_TOKENS` and have it send the token; a
   client that only switched its TTS URL to Grok now gets `401` or `503`. The Wyoming bridge takes the token as
   `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose) and keeps it off plain http to a host that is not loopback or in
-  `ARGUS_PLAIN_HTTP_KEY_HOSTS` (compose lists `grok:8031`); `argus-echo check --speak` takes `--token` or
-  `ARGUS_ECHO_TOKEN`.
+  its `ARGUS_PLAIN_HTTP_KEY_HOSTS` (in compose `WYOMING_GROK_PLAIN_HTTP_HOSTS`, default `grok:8031`).
+  `argus-echo check --speak` takes `--token` or `ARGUS_ECHO_TOKEN`, under the same plain-http rule.
 - **Breaking: `/admin/*` uses argus-cortex's `admin_bearer`; `ARGUS_ADMIN_INSECURE` no longer works in a
   container.** Miso, XTTS, Qwen and Whisper drop their hand-written opt-out. With `ARGUS_ADMIN_TOKEN` unset the
   routes stay `503` unless `ARGUS_ADMIN_INSECURE` is exactly `1` (`true` and `yes` no longer count), the server
   listens on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` is set and loopback; the `503` says which is
-  missing. The images set `UVICORN_HOST=0.0.0.0`, and compose no longer passes `ARGUS_ADMIN_INSECURE` through.
+  missing. Every image listens on `0.0.0.0` (XTTS, Qwen and Whisper through `UVICORN_HOST`, which replaces
+  `--host`; Miso by default), and compose no longer passes `ARGUS_ADMIN_INSECURE` through.
   **Migration:** set `ARGUS_ADMIN_TOKEN` for every compose deployment; a server run by hand for development sets
   `UVICORN_HOST=127.0.0.1 ARGUS_PUBLISHED_BIND=127.0.0.1 ARGUS_ADMIN_INSECURE=1`.
 - `filelock` 4.3.3 in the Miso lock and the XTTS and Qwen image constraints (was 4.2.12 and 4.2.4), which clears
@@ -223,7 +224,7 @@
   detected) instead of dropping the round, and clears the round's audio before anything can fail.
 - A pushed pre-release tag (`v0.2.0-rc1`, `v0.2.0rc1`, `v0.2.0b1`) no longer moves the images' `latest`: only a final
   `vX.Y.Z` does, on a push as on a cortex dispatch.
-- **Admin auth no longer keeps a fail-open bearer, and Compose no longer invents a blank admin env.** The four GPU engines drop the module-level `bearer(..., open_when_unset=True)`. `/admin/*` stays closed (503) while the token is unset, unless `ARGUS_ADMIN_INSECURE` is `1`, `true`, or `yes`; a set token still wins and is read on each request. `compose.yaml` passes `ARGUS_ADMIN_TOKEN` and `ARGUS_ADMIN_INSECURE` through only when the host sets them, so an unset variable stays unset and the suite file can still fill it.
+- **Admin auth no longer keeps a fail-open bearer, and Compose no longer invents a blank admin env.** The four GPU engines drop the module-level `bearer(..., open_when_unset=True)`. `/admin/*` stays closed (503) while the token is unset (the one opt-out is under Security above); a set token still wins and is read on each request. `compose.yaml` passes `ARGUS_ADMIN_TOKEN` through only when the host sets it, so an unset variable stays unset and the suite file can still fill it.
 - **XTTS speaks text longer than one sentence limit.** The engine synthesises with `enable_text_splitting=True`,
   and coqui-tts splits text over the language's character limit (250 for English) into sentences with spaCy, which
   it doesn't declare and the image didn't install: every such utterance failed with

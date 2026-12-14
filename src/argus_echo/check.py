@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 from argus_cortex.gpu_wire import ResidentHealth
+from argus_cortex.net import PLAIN_HTTP_KEY_HOSTS_VAR, plaintext_credential_host
 from argus_cortex.service import ServiceHealth
 from pydantic import ValidationError
 
@@ -295,6 +296,14 @@ def _check_stream(
     client: httpx.Client, report: Report, req: SynthesiseRequest, timeout: float, token: str | None = None
 ) -> None:
     name = "POST /synthesise/stream"
+    if token and (host := plaintext_credential_host(str(client.base_url))):
+        # The suite's rule for every token (argus-cortex): never in cleartext to a host nobody allowed.
+        report.add(
+            name,
+            False,
+            f"not sending the token to {host} over plain http: use https, or list the host in {PLAIN_HTTP_KEY_HOSTS_VAR}",
+        )
+        return
     payload = req.model_dump(exclude_none=True)
     start = time.monotonic()
     first: float | None = None

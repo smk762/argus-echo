@@ -361,7 +361,7 @@ def _token_gated_engine(seen: dict[str, str | None]) -> httpx.MockTransport:
 
 def test_speak_sends_the_token_to_the_stream_and_to_nothing_else() -> None:
     seen: dict[str, str | None] = {}
-    report = check("http://e", speak="Hello.", token="consumer-token-0123456789", transport=_token_gated_engine(seen))
+    report = check("https://e", speak="Hello.", token="consumer-token-0123456789", transport=_token_gated_engine(seen))
     assert report.ok, report.findings
     assert seen.pop("/synthesise/stream") == "Bearer consumer-token-0123456789"
     assert set(seen.values()) == {None}, seen
@@ -371,3 +371,24 @@ def test_speak_without_a_token_says_one_is_needed() -> None:
     report = check("http://e", speak="Hello.", transport=_token_gated_engine({}))
     stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
     assert not stream.ok and "HTTP 401" in stream.detail and "--token" in stream.detail
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed", "sent"),
+    [
+        ("http://grok.lan:8145", "", False),
+        ("http://grok.lan:8145", "grok.lan:8145", True),
+        ("http://127.0.0.1:8145", "", True),
+        ("https://grok.example", "", True),
+    ],
+)
+def test_the_token_never_crosses_plain_http_to_a_host_nobody_allowed(monkeypatch, url, allowed, sent) -> None:
+    monkeypatch.setenv("ARGUS_ENV_FILE", "off")
+    monkeypatch.setenv("ARGUS_PLAIN_HTTP_KEY_HOSTS", allowed)
+    seen: dict[str, str | None] = {}
+    report = check(url, speak="Hello.", token="consumer-token-0123456789", transport=_token_gated_engine(seen))
+    stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
+    assert stream.ok is sent, stream.detail
+    assert ("/synthesise/stream" in seen) is sent
+    if not sent:
+        assert "plain http" in stream.detail and "consumer-token" not in stream.detail

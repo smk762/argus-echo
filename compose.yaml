@@ -368,10 +368,11 @@ services:
     environment:
       TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
       # Grok's synthesis needs a consumer's token: give the bridge one of ECHO_CLONE_TOKENS' (e.g. the token of a
-      # `wyoming:<token>` pair). It is not sent over plain http to a host this list doesn't name; the default
-      # names the engine on this compose network.
+      # `wyoming:<token>` pair). It is not sent over plain http to a host this list doesn't name. The list is the
+      # bridge's own (not the host's ARGUS_PLAIN_HTTP_KEY_HOSTS, which names other services' hosts and would
+      # drop this one): the default names the engine on this compose network. Set it with the engine URL.
       TTS_TOKEN: ${WYOMING_GROK_TOKEN:-}
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_PLAIN_HTTP_KEY_HOSTS:-grok:8031}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_GROK_PLAIN_HTTP_HOSTS:-grok:8031}
       XTTS_DEFAULT_SPEAKER: ${WYOMING_GROK_SPEAKER:-eve}
       WYOMING_TTS_LIST_SPEAKERS: "1"
       WYOMING_TTS_PROGRAM_NAME: grok
