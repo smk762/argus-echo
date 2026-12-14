@@ -55,6 +55,18 @@ def test_the_insecure_opt_in_opens_them_while_no_token_is_configured(monkeypatch
         assert _call(client, route).status_code == OPEN_STATUS[route], route
 
 
+def test_the_insecure_opt_in_stays_closed_off_a_loopback_bind(monkeypatch, client):
+    # ECHO_CLONE_INSECURE=1 in a container (listening on every interface) or published past loopback must not open
+    # the routes to the network: the same bind rule as argus-cortex's ARGUS_ADMIN_INSECURE.
+    monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    for listen, published in (("0.0.0.0", "127.0.0.1"), ("127.0.0.1", "0.0.0.0"), ("127.0.0.1", ""), ("", "")):
+        monkeypatch.setenv("UVICORN_HOST", listen) if listen else monkeypatch.delenv("UVICORN_HOST", raising=False)
+        monkeypatch.setenv("ARGUS_PUBLISHED_BIND", published)
+        for route in ROUTES:
+            assert _call(client, route).status_code == 503, (listen, published, route)
+
+
 def test_each_named_consumer_gets_in_and_nobody_else(monkeypatch, client):
     monkeypatch.setenv("ECHO_CLONE_TOKENS", TOKENS)
     monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")  # a configured token wins over the opt-in

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind.** On Miso, XTTS, Qwen and Grok it opened the clone
+  routes (and Grok's synthesis) on any bind, a container listening on every interface included. It now applies only
+  while the server listens on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` is set and loopback, the rule
+  argus-cortex's `ARGUS_ADMIN_INSECURE` follows. compose no longer passes it into the containers, where it can't apply.
+  **Migration:** a deployment that relied on it in a container must set `ECHO_CLONE_TOKENS`.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security
