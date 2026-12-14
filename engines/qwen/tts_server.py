@@ -1265,9 +1265,11 @@ def _get_clone_prompt(clone_id: str):
     try:
         client.download_fileobj(S3_BUCKET_NAME, clone_id, buf)
     except ClientError as exc:
-        error_code = exc.response.get("Error", {}).get("Code", "Unknown")
+        error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
         logger.error("clone_prompt_s3_error", clone_id=clone_id, error_code=error_code)
-        raise RequestRefused(f"Voice clone prompt not found: {clone_id}") from exc
+        if error_code in ("404", "NoSuchKey", "NotFound"):
+            raise RequestRefused(f"Voice clone prompt not found: {clone_id}") from exc
+        raise
     buf.seek(0)
     try:
         prompt = _load_prompt(buf)
