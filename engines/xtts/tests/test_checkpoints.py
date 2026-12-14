@@ -15,6 +15,7 @@ import types
 import numpy as np
 import pytest
 import xtts_server as xs
+from argus_cortex.hashing import sha256_hex
 from fastapi.testclient import TestClient
 
 TOKEN = "s3cret"
@@ -131,10 +132,6 @@ def client(monkeypatch, mgr):
     return TestClient(xs.app, raise_server_exceptions=False)
 
 
-def _sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 # ── the admin route ──────────────────────────────────────────────────────────
 
 
@@ -155,7 +152,7 @@ def test_names_that_escape_the_root_are_refused(client, mgr, name):
     r = client.post("/admin/load", json={"checkpoint": name}, headers=AUTH)
     assert r.status_code == 400, r.text
     assert "checkpoint" in r.json()["error"]
-    assert _FakeXtts.loads == [] and mgr.state == xs.TTSState.UNLOADED
+    assert _FakeXtts.loads == [] and mgr.state == xs.ModelState.UNLOADED
 
 
 def test_a_symlink_out_of_the_root_is_refused(client, coqui):
@@ -197,9 +194,9 @@ def test_load_reports_the_checkpoint_and_its_hashes_then_unload_returns_to_stock
     weights = r.json()["weights"]
     assert weights["checkpoint"] == "forge/run-7"
     assert weights["files"] == [
-        {"name": "config.json", "sha256": _sha(b'{"model": "xtts"}'), "bytes": 17},
-        {"name": "model.pth", "sha256": _sha(b"fine-tuned"), "bytes": 10},
-        {"name": "vocab.json", "sha256": _sha(b"{}"), "bytes": 2},
+        {"name": "config.json", "sha256": sha256_hex(b'{"model": "xtts"}'), "bytes": 17},
+        {"name": "model.pth", "sha256": sha256_hex(b"fine-tuned"), "bytes": 10},
+        {"name": "vocab.json", "sha256": sha256_hex(b"{}"), "bytes": 2},
     ]
     health = client.get("/health").json()
     assert health["weights"] == weights and health["model_state"] == "cpu"
@@ -215,8 +212,8 @@ def test_load_reports_the_checkpoint_and_its_hashes_then_unload_returns_to_stock
     asyncio.run(next_request())
     assert _FakeXtts.loads[-1] == str(coqui.stock)  # the next load is stock
     files = {f["name"]: f["sha256"] for f in mgr.weights["files"]}
-    assert files["model.pth"] == _sha(b"stock weights")
-    assert files["speakers_xtts.pth"] == _sha(b"speakers")
+    assert files["model.pth"] == sha256_hex(b"stock weights")
+    assert files["speakers_xtts.pth"] == sha256_hex(b"speakers")
     assert mgr.weights["checkpoint"] is None
 
 
@@ -230,6 +227,7 @@ def test_null_loads_the_stock_weights(client, coqui):
 def test_an_idle_unload_keeps_the_checkpoint(client, coqui, mgr):
     _write_checkpoint(coqui.root / "voice")
     assert client.post("/admin/load", json={"checkpoint": "voice"}, headers=AUTH).status_code == 200
+    loaded = len(_FakeXtts.loads)
 
     async def idle_then_request():
         assert await mgr.unload()  # what the eviction loop calls
@@ -237,6 +235,7 @@ def test_an_idle_unload_keeps_the_checkpoint(client, coqui, mgr):
             pass
 
     asyncio.run(idle_then_request())
+    assert len(_FakeXtts.loads) == loaded + 1, "the lease reloads"
     assert _FakeXtts.loads[-1].endswith("voice")
     assert mgr.weights["checkpoint"] == "voice"
 
@@ -261,7 +260,7 @@ def test_a_failed_load_leaves_nothing_loaded_and_stock_selected(client, coqui, m
     _write_checkpoint(coqui.root / "broken")
     r = client.post("/admin/load", json={"checkpoint": "broken"}, headers=AUTH)
     assert r.status_code == 500 and "size mismatch" in r.json()["error"]
-    assert mgr.model is None and mgr.state == xs.TTSState.ERROR
+    assert mgr.model is None and mgr.state == xs.ModelState.ERROR
     assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
 
 
@@ -283,7 +282,7 @@ def test_a_lazy_reload_that_fails_falls_back_to_stock(client, coqui, mgr, monkey
         with pytest.raises(RuntimeError, match="unexpected EOF"):
             async with mgr.lease():
                 pass
-        assert mgr.state == xs.TTSState.ERROR
+        assert mgr.state == xs.ModelState.ERROR
         assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
         async with mgr.lease():  # the next request loads stock
             pass
@@ -393,7 +392,7 @@ class _Model:
 def speaking(client, mgr, torch_calls, monkeypatch):
     async def load():
         mgr._model = _Model(torch_calls)
-        mgr._state = xs.TTSState.CPU
+        mgr._state = xs.ModelState.CPU
 
     monkeypatch.setattr(mgr, "_do_load", load)
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key: f"http://s3/{key}")
@@ -528,6 +527,131 @@ def test_a_stream_whose_client_left_while_it_waited_generates_nothing(speaking, 
     assert mgr.active == 0 and not xs._rng_gate._exclusive
 
 
+# ── how a stream ends ────────────────────────────────────────────────────────
+
+
+async def _until_released(mgr):
+    for _ in range(200):  # the producer thread hands the lease back through the loop
+        if mgr.active == 0 and not xs._rng_gate._exclusive and not xs._rng_gate._shared:
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+def _asgi(body: bytes = b'{"text": "hi"}'):
+    msgs = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if msgs:
+            return msgs.pop(0)
+        await asyncio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    return {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "method": "POST"}, receive
+
+
+def test_a_stream_that_fails_after_its_200_is_aborted_not_ended_cleanly(speaking, mgr, torch_calls):
+    """Truncated audio must not look complete: the body is never finished (no more_body=False), so the server
+    drops the connection and the client sees an incomplete chunked body."""
+
+    def failing(*args, **kwargs):
+        yield np.zeros(4, dtype=np.float32)
+        raise RuntimeError("generation broke")
+
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        mgr._model.inference_stream = failing
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A", seed=2))
+        scope, receive = _asgi()
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        with pytest.raises(xs.StreamAborted, match="generation broke"):
+            await response(scope, receive, send)
+        bodies = [m for m in sent if m["type"] == "http.response.body"]
+        assert b"".join(m.get("body", b"") for m in bodies) == bytes(16)  # the one chunk it made went out
+        assert not any(m.get("more_body") is False for m in bodies)  # but the body was never finished
+        assert await _until_released(mgr)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_stream_whose_client_stalled_is_aborted(speaking, mgr, torch_calls, monkeypatch):
+    monkeypatch.setattr(xs, "_STREAM_QUEUE_MAX", 2)
+    monkeypatch.setattr(xs, "_STREAM_PUT_POLL_S", 0.01)
+    monkeypatch.setattr(xs, "_STREAM_STALL_TIMEOUT_S", 0.2)
+
+    def endless(*args, **kwargs):
+        while True:
+            yield np.zeros(4, dtype=np.float32)
+
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        mgr._model.inference_stream = endless
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A"))
+        assert await _until_released(mgr)  # the producer gave up on the client that took nothing
+        got = []
+        with pytest.raises(xs.StreamAborted):
+            async for chunk in response.body_iterator:
+                got.append(chunk)
+        assert len(got) == 2  # what was queued, then the abort, not a clean end
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_complete_stream_still_ends_cleanly(speaking, mgr, torch_calls):
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A"))
+        scope, receive = _asgi()
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        await response(scope, receive, send)
+        assert sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+        assert await _until_released(mgr)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
+def test_a_client_gone_before_the_body_is_iterated_frees_the_lease_and_sampler(speaking, mgr, torch_calls):
+    """The body generator never starts when sending the headers fails, so its finally can't stop the producer;
+    the response must, or the lease and a seeded stream's sampler are held for the stall timeout."""
+    produced = []
+
+    def endless(*args, **kwargs):
+        while True:
+            produced.append(1)
+            yield np.zeros(4, dtype=np.float32)
+
+    async def run():
+        await mgr.acquire()
+        mgr.release()
+        mgr._model.inference_stream = endless
+        response = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi", speaker="A", seed=5))
+        assert response.status_code == 200 and mgr.active == 1 and xs._rng_gate._exclusive
+        scope, receive = _asgi()
+
+        async def send(message):
+            raise OSError("connection reset by peer")  # gone as the 200 went out
+
+        with pytest.raises(Exception):
+            await response(scope, receive, send)
+        assert await _until_released(mgr)  # within 2 s, not XTTS_RNG_WAIT_S (60 s)
+        n = len(produced)
+        await asyncio.sleep(0.1)
+        assert len(produced) == n  # and it stopped generating
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
 # ── weights fingerprint ──────────────────────────────────────────────────────
 
 # The worked example in docs/api.md ("Weights fingerprint"): keep the two in step.
@@ -622,7 +746,7 @@ def test_evict_and_promote_keep_the_weights_and_an_idle_reload_rehashes_to_the_s
         loaded = mgr.weights
         async with mgr.lease() as ran_on:
             assert ran_on == "cuda:0"
-        assert await mgr.evict() and mgr.state == xs.TTSState.CPU
+        assert await mgr.evict() and mgr.state == xs.ModelState.CPU
         async with mgr.lease() as ran_on:
             assert ran_on == "cuda:0"
         assert mgr.model.moves == ["cuda:0", "cpu", "cuda:0"]
@@ -636,3 +760,13 @@ def test_evict_and_promote_keep_the_weights_and_an_idle_reload_rehashes_to_the_s
         assert mgr.weights == loaded  # ... to the same fingerprint
 
     asyncio.run(run())
+
+
+def test_hash_cache_is_bounded(monkeypatch, tmp_path):
+    monkeypatch.setattr(xs, "_HASH_CACHE_MAX", 3, raising=False)
+    xs._hash_cache.clear()
+    for i in range(6):
+        f = tmp_path / f"f{i}.bin"
+        f.write_bytes(bytes([i]))
+        xs._sha256(f)
+    assert len(xs._hash_cache) == 3

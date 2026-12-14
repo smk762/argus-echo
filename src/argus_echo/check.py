@@ -15,10 +15,13 @@ from pathlib import Path
 
 import httpx
 from argus_cortex.gpu_wire import ResidentHealth
+from argus_cortex.net import PLAIN_HTTP_KEY_HOSTS_VAR, plaintext_credential_host
+from argus_cortex.service import ServiceHealth
 from pydantic import ValidationError
 
 from argus_echo.contract import (
     DEFAULT_CAPABILITIES,
+    EngineSupport,
     ImageIdentity,
     StreamFormat,
     SynthesiseRequest,
@@ -78,11 +81,13 @@ def check(
     timeout: float = 30.0,
     speak_timeout: float = 600.0,
     transcribe: bool | str | Path = False,
+    token: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> Report:
     """Run the checks against the engine at *url* and return what each found.
 
     *transcribe* posts a clip to an ``stt`` engine: ``True`` for the bundled one, or a path to a WAV or FLAC file.
+    *token* is sent as the bearer token of the *speak* request only, for an engine whose synthesis needs one (Grok).
     """
     url = url.rstrip("/")
     report = Report(url)
@@ -108,10 +113,14 @@ def check(
                     f"engine={engine} model={extra.get('model')} model_state={health.model_state} busy={health.busy} "
                     f"capabilities={','.join(capabilities)}",
                 )
+                _check_service(report, extra)
+                _check_support(report, extra)
                 _check_identity(report, extra)
 
         if "tts" in capabilities:
-            _check_tts(client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout)
+            _check_tts(
+                client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout, token=token
+            )
         if "stt" in capabilities:
             if transcribe:
                 clip = None if transcribe is True else Path(transcribe)
@@ -119,6 +128,50 @@ def check(
             else:
                 report.add(f"POST {TRANSCRIBE_PATH}", True, "skipped: transcribing loads the model (--transcribe)")
     return report
+
+
+def _check_service(report: Report, health: dict) -> None:
+    """Report who the engine says it is when ``/health`` is also argus-cortex's ``ServiceHealth`` (engines since
+    argus-cortex 0.16; it carries ``service_version``). An older engine sends none of it and is not failed for that."""
+    if "service_version" not in health:
+        return
+    try:
+        service = ServiceHealth.model_validate(health)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        where = ".".join(str(part) for part in error["loc"]) or "body"
+        report.add("service", False, f"not argus-cortex ServiceHealth: {where}: {error['msg']}")
+        return
+    failed = sorted(name for name, result in service.checks.items() if not result.ok and result.required)
+    detail = f"{service.service} {service.version} status={service.status} peer={service.peer or 'unset'}"
+    if failed:
+        detail += f"; failed checks: {', '.join(failed)}"
+    report.add("service", True, detail)
+
+
+def _check_support(report: Report, health: dict) -> None:
+    """Report the languages and honoured request fields ``/health`` lists (:class:`EngineSupport`). An engine from
+    before they were added sends neither and is not failed for that. A list that isn't strings, an empty string, or
+    no languages at all fails."""
+    if "languages" not in health and "honoured_fields" not in health:
+        return
+    try:
+        support = EngineSupport.model_validate(health)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        where = ".".join(str(part) for part in error["loc"]) or "body"
+        report.add("support", False, f"malformed {where}: {error['msg']}")
+        return
+    parts, ok = [], True
+    for name, values in (("languages", support.languages), ("honoured_fields", support.honoured_fields)):
+        if values is None:
+            continue
+        if (name == "languages" and not values) or not all(v.strip() for v in values):
+            ok = False
+            parts.append(f"{name} is empty or names an empty value")
+        else:
+            parts.append(f"{name}={','.join(values)}")
+    report.add("support", ok, "; ".join(parts))
 
 
 def _check_identity(report: Report, health: dict) -> None:
@@ -160,7 +213,14 @@ def _check_identity(report: Report, health: dict) -> None:
 
 
 def _check_tts(
-    client: httpx.Client, report: Report, *, loaded: bool, speak: str | None, speaker: str | None, speak_timeout: float
+    client: httpx.Client,
+    report: Report,
+    *,
+    loaded: bool,
+    speak: str | None,
+    speaker: str | None,
+    speak_timeout: float,
+    token: str | None = None,
 ) -> None:
     # On XTTS and Qwen, /speakers takes a model lease, so it would load an unloaded model.
     if loaded or speak:
@@ -190,7 +250,7 @@ def _check_tts(
             report.add("GET /clones", ok, f"{len(items)} clone(s)" if ok else "no `clones` list")
 
     if speak:
-        _check_stream(client, report, SynthesiseRequest(text=speak, speaker=speaker), speak_timeout)
+        _check_stream(client, report, SynthesiseRequest(text=speak, speaker=speaker), speak_timeout, token)
 
 
 def _check_transcribe(client: httpx.Client, report: Report, clip: Path | None, timeout: float) -> None:
@@ -232,17 +292,33 @@ def _check_transcribe(client: httpx.Client, report: Report, clip: Path | None, t
     )
 
 
-def _check_stream(client: httpx.Client, report: Report, req: SynthesiseRequest, timeout: float) -> None:
+def _check_stream(
+    client: httpx.Client, report: Report, req: SynthesiseRequest, timeout: float, token: str | None = None
+) -> None:
     name = "POST /synthesise/stream"
+    if token and (host := plaintext_credential_host(str(client.base_url))):
+        # The suite's rule for every token (argus-cortex): never in cleartext to a host nobody allowed.
+        report.add(
+            name,
+            False,
+            f"not sending the token to {host} over plain http: use https, or list the host in {PLAIN_HTTP_KEY_HOSTS_VAR}",
+        )
+        return
     payload = req.model_dump(exclude_none=True)
     start = time.monotonic()
     first: float | None = None
     n_bytes = 0
     try:
-        with client.stream("POST", "/synthesise/stream", json=payload, timeout=timeout) as r:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        with client.stream("POST", "/synthesise/stream", json=payload, timeout=timeout, headers=headers) as r:
             if r.status_code != 200:
                 r.read()
-                report.add(name, False, f"HTTP {r.status_code}: {r.text[:200]}")
+                hint = (
+                    " (this engine's synthesis needs a consumer token: --token)"
+                    if r.status_code == 401 and not token
+                    else ""
+                )
+                report.add(name, False, f"HTTP {r.status_code}: {r.text[:200]}{hint}")
                 return
             try:
                 fmt = StreamFormat.from_headers(r.headers)

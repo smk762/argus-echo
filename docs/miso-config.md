@@ -84,7 +84,7 @@ on for the full 30 s.
 | `MISO_MAX_ARCHIVE_MB` | `64` | Largest zip `/clones/import` accepts; a larger one is `413` |
 | `MISO_MAX_CLIPS` | `10` | Most clips one `/clone-voice` or `/analyze-clips` request takes; more is `422`. The whole upload body is capped at `MISO_MAX_CLIPS` × `MISO_MAX_CLIP_MB` (or `MISO_MAX_ARCHIVE_MB` for `/clones/import`) plus 1 MB, and is refused with `413` before it is written to disk |
 | `MISO_PREPROCESS` | `1` | `1` trims silence and non-speech from each clip with VAD. `0` skips the trim; the high-pass, length cap and loudness normalisation always run |
-| `MISO_STT_URL` | empty | Echo's speech-to-text engine (the whisper engine, e.g. `http://whisper:8031`). `/clone-voice` with an empty `reference_text` sends each clip to its `POST /transcribe`; a failure refuses the clone (`502`/`503`/`504`). Empty: such clones have no transcript and clone quality drops. Env only, never a request field. `MISO_WHISPER_URL`, the old name, is read when this is unset |
+| `MISO_STT_URL` | empty | Echo's speech-to-text engine (the whisper engine, e.g. `http://whisper:8031`). `/clone-voice` with an empty `reference_text` sends each clip to its `POST /transcribe`; a failure refuses the clone (`502`/`503`/`504`). Resolved as an argus-cortex peer: this variable, then `MISO_WHISPER_URL` (the old name), then the suite-wide `ARGUS_WHISPER_URL` (environment or the suite file); an empty one falls through to the next. None set: such clones have no transcript and clone quality drops. `off` keeps it off whatever the suite sets. A value that is not an absolute `http(s)` URL stops the server at startup, naming the variable. Env only, never a request field |
 | `MISO_STT_TIMEOUT_S` | `60` | Timeout for each clip's transcription request |
 | `MISO_ANALYZE_THRESHOLD` | `60` | `/analyze-clips` score at or above which a clip is `recommended` |
 
@@ -93,7 +93,8 @@ on for the full 30 s.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
-| `ARGUS_ADMIN_INSECURE` | empty | `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty. Local development only |
+| `UVICORN_HOST` | `0.0.0.0` | The address the server listens on |
+| `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. Never in a container |
 
 ## Idle lifecycle
 
@@ -134,7 +135,7 @@ One generation holds the GPU at a time.
 | --- | --- | --- |
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
-| `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example `http://tts.lan:8140`. **Set this** whenever clients are on another machine or the server runs in a container |
+| `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
 | `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>`. If both are empty the server uses the IP its hostname resolves to |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
@@ -148,7 +149,7 @@ credentials have no default: the server refuses to start without both.
 | `S3_ACCESS_KEY_ID` | none, required | Access key. Use a key scoped to the bucket, not the store's root account |
 | `S3_SECRET_ACCESS_KEY` | none, required | Secret key |
 | `S3_BUCKET_NAME` | `voice` | Bucket (must exist) |
-| `S3_PUBLIC_URL` | `http://localhost:9000/voice` | Public base for returned URLs: `<S3_PUBLIC_URL>/<key>`. The objects must be readable there |
+| `S3_PUBLIC_URL` | `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` | Public base for returned URLs: `<S3_PUBLIC_URL>/<key>`. The objects must be readable there. Set it when clients reach the store by another address than the engine does. Must be an http(s) URL, or the engine refuses to start |
 
 Both backends use the same keys: `generated/voice/<uuid>.wav` for synthesis
 output and `voice_clones/<companion_id>/{prompt.pt,meta.json}` for clones.

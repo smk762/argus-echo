@@ -25,17 +25,15 @@ if "torch" not in sys.modules:
     sys.modules["torch"] = _torch
 
 import numpy as np  # noqa: E402
+from argus_cortex.hashing import sha256_hex  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import tts_server  # noqa: E402
-from tts_server import TTSModelManager, TTSState  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
+from tts_server import TTSModelManager  # noqa: E402
 
 TOKEN = "s3cret"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-
-
-def _sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _write_model(path: Path, *, tts_model_type="custom_voice", weights=b"weights", model_type="qwen3_tts") -> Path:
@@ -150,7 +148,7 @@ class AdminLoadTests(CheckpointTestCase):
             r = self.load(name)
             self.assertEqual(r.status_code, 400, (name, r.text))
         self.assertEqual(self.loads, [])
-        self.assertEqual(self.mgr.state, TTSState.UNLOADED)
+        self.assertEqual(self.mgr.state, ModelState.UNLOADED)
 
     def test_missing_and_wrong_format_checkpoints(self):
         self.assertEqual(self.load("nope").status_code, 404)
@@ -186,9 +184,9 @@ class AdminLoadTests(CheckpointTestCase):
         weights = body["weights"]
         self.assertEqual(weights["checkpoint"], "forge/run-7")
         files = {f["name"]: f["sha256"] for f in weights["files"]}
-        self.assertEqual(files["custom_voice/model.safetensors"], _sha(b"fine-tuned"))
-        self.assertEqual(files["custom_voice/speech_tokenizer/model.safetensors"], _sha(b"codec"))
-        self.assertEqual(files["base/model.safetensors"], _sha(b"stock base"))  # the other slot is pinned too
+        self.assertEqual(files["custom_voice/model.safetensors"], sha256_hex(b"fine-tuned"))
+        self.assertEqual(files["custom_voice/speech_tokenizer/model.safetensors"], sha256_hex(b"codec"))
+        self.assertEqual(files["base/model.safetensors"], sha256_hex(b"stock base"))  # the other slot is pinned too
         self.assertEqual(len(files), 12)  # 6 files a slot; dotfiles skipped
         health = self.client.get("/health").json()
         self.assertEqual(health["weights"], weights)
@@ -200,7 +198,7 @@ class AdminLoadTests(CheckpointTestCase):
         self.lease_once()
         self.assertEqual(self.loads, list(self.stock))  # the next load is stock
         files = {f["name"]: f["sha256"] for f in self.mgr.weights["files"]}
-        self.assertEqual(files["custom_voice/model.safetensors"], _sha(b"stock cv"))
+        self.assertEqual(files["custom_voice/model.safetensors"], sha256_hex(b"stock cv"))
 
     def test_a_base_checkpoint_loads_even_when_only_custom_voice_is_configured(self):
         ckpt = _write_model(self.root / "clone-ft", tts_model_type="base")
@@ -245,7 +243,7 @@ class AdminLoadTests(CheckpointTestCase):
         self.assertIn("loading state_dict", r.json()["error"])
         self.assertIsNone(self.mgr.base_model)  # loaded before the failure, then freed
         self.assertIsNone(self.mgr.custom_model)
-        self.assertEqual(self.mgr.state, TTSState.ERROR)
+        self.assertEqual(self.mgr.state, ModelState.ERROR)
         self.assertEqual(self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None})
 
     def test_a_lazy_reload_that_fails_falls_back_to_stock(self):
@@ -264,7 +262,7 @@ class AdminLoadTests(CheckpointTestCase):
         with mock.patch.object(fake, "from_pretrained", from_pretrained):
             with self.assertRaisesRegex(RuntimeError, "unexpected EOF"):
                 self.lease_once()
-            self.assertEqual(self.mgr.state, TTSState.ERROR)
+            self.assertEqual(self.mgr.state, ModelState.ERROR)
             self.assertEqual(
                 self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None}
             )
@@ -284,7 +282,7 @@ class AdminLoadTests(CheckpointTestCase):
         with mock.patch.object(self.mgr, "_move_to_device", broken), mock.patch.object(tts_server, "DEVICE", "cuda:0"):
             with self.assertRaises(RuntimeError):
                 asyncio.run(self.mgr.demote_to_cpu())
-        self.assertEqual(self.mgr.state, TTSState.ERROR)
+        self.assertEqual(self.mgr.state, ModelState.ERROR)
         self.assertIsNone(self.mgr.base_model)
         self.assertEqual(self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None})
 
@@ -533,9 +531,9 @@ class FingerprintTests(CheckpointTestCase):
         with mock.patch.object(tts_server, "DEVICE", "cuda:0"), \
                 mock.patch.object(tts_server, "_sha256", lambda p: hashed.append(p) or real(p)):
             asyncio.run(self.mgr.demote_to_cpu())
-            self.assertEqual(self.mgr.state, TTSState.CPU)
+            self.assertEqual(self.mgr.state, ModelState.CPU)
             self.lease_once()  # promotes the same models back
-            self.assertEqual(self.mgr.state, TTSState.GPU)
+            self.assertEqual(self.mgr.state, ModelState.GPU)
             self.assertEqual(self.mgr.weights, loaded)
             self.assertEqual(hashed, [])  # moved, not reloaded
             self.assertEqual(len(self.loads), 2)

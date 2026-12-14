@@ -34,11 +34,22 @@ def check(
         False, "--transcribe", help="stt engines: transcribe a bundled clip. Loads the model if it is not loaded."
     ),
     clip: Path | None = typer.Option(None, "--clip", help="With --transcribe: a WAV or FLAC file to send instead."),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        envvar="ARGUS_ECHO_TOKEN",
+        help="Bearer token for --speak, for an engine whose synthesis needs one (Grok). Prefer the environment.",
+    ),
     timeout: float = typer.Option(30.0, help="Seconds per read-only request."),
 ) -> None:
     """Check a running engine against the contracts it advertises. Exits 1 if any check fails."""
     report = run_check(
-        url, speak=speak, speaker=speaker, transcribe=(clip or True) if transcribe else False, timeout=timeout
+        url,
+        speak=speak,
+        speaker=speaker,
+        transcribe=(clip or True) if transcribe else False,
+        token=token,
+        timeout=timeout,
     )
     for f in report.findings:
         mark = typer.style("ok  ", fg="green") if f.ok else typer.style("FAIL", fg="red")

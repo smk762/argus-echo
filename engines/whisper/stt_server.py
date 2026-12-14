@@ -68,17 +68,21 @@ import contextlib
 import functools
 import gc
 import json
+import math
 import os
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
-from enum import Enum
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import structlog
-from argus_cortex.auth import bearer
+from argus_cortex import ModelState
+from argus_cortex import settings as suite_settings
+from argus_cortex.auth import admin_bearer, admin_insecure_refusal
+from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.limits import (
     DEFAULT_SAMPLE_RATES,
     BadInput,
@@ -89,20 +93,35 @@ from argus_cortex.limits import (
     read_upload,
 )
 from argus_cortex.net import UrlRefused, afetch
+from argus_cortex.service import DependencyCheck, install_health
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
-from starlette.requests import HTTPConnection, Request
+from starlette.requests import Request
 
 logger = structlog.get_logger()
 
+# Values the suite's services share (HF_TOKEN, the S3 credentials, ARGUS_ADMIN_TOKEN) may live in argus-cortex's suite
+# file (/etc/argus/suite.env in a container). Copy the ones this process was not given into the environment before
+# anything below, or a library, reads it. What the environment already sets wins; no file, nothing happens.
+suite_settings.apply()
+
 
 def _env_float(name: str, default: float) -> float:
-    return float(os.getenv(name, str(default)))
-
-
-def _env_int(name: str, default: int) -> int:
-    return int(os.getenv(name, str(default)))
+    """The setting *name* as a finite float, read as ``suite_settings.get_int`` reads an int: *default* when it is
+    unset or blank (``STT_KEEP_ALIVE_GPU=`` in an env file), and *default* with a warning naming the variable (never the
+    value) when it is not a finite number, instead of crashing the import."""
+    raw = suite_settings.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning("setting_not_a_number", setting=name, default=default)
+        return default
+    return value
 
 
 # The weights: the CTranslate2 conversion of openai/whisper-large-v3-turbo that faster-whisper's own
@@ -110,29 +129,33 @@ def _env_int(name: str, default: int) -> int:
 MODEL_REPO = os.getenv("STT_MODEL", "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
 MODEL_REVISION = os.getenv("STT_MODEL_REVISION", "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf")
 # The image's identity, baked in at build time (release.yml); None for a local build.
-ECHO_VERSION: Optional[str] = os.getenv("ECHO_VERSION", "").strip() or None
-ECHO_REVISION: Optional[str] = os.getenv("ECHO_REVISION", "").strip() or None
+ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
+ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 MODEL_PATH = os.getenv("STT_MODEL_PATH", "")
 DEVICE = os.getenv("STT_DEVICE", "cuda")
 COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "float16" if DEVICE.startswith("cuda") else "int8")
-BEAM_SIZE = _env_int("STT_BEAM_SIZE", 5)
+BEAM_SIZE = suite_settings.get_int("STT_BEAM_SIZE", 5)
 PRELOAD = os.getenv("STT_PRELOAD", "0") == "1"
 KEEP_ALIVE_GPU = _env_float("STT_KEEP_ALIVE_GPU", 300)
 KEEP_ALIVE_CPU = _env_float("STT_KEEP_ALIVE_CPU", 600)
-CONCURRENCY = max(1, _env_int("STT_CONCURRENCY", 1))
+CONCURRENCY = max(1, suite_settings.get_int("STT_CONCURRENCY", 1))
 QUEUE_TIMEOUT_S = _env_float("STT_QUEUE_TIMEOUT_S", 30)
-MAX_DECODES = max(1, _env_int("STT_MAX_DECODES", 2))
+#: How long a forced unload (shutdown) waits for held leases to drop before giving up without freeing the model.
+FORCE_UNLOAD_WAIT_S = 30.0
+MAX_DECODES = max(1, suite_settings.get_int("STT_MAX_DECODES", 2))
 MAX_UPLOAD_BYTES = int(_env_float("STT_MAX_UPLOAD_MB", 50) * 1024 * 1024)
 MAX_SECONDS = _env_float("STT_MAX_SECONDS", 600)
-STREAM_MAX_SESSIONS = max(1, _env_int("STT_STREAM_MAX_SESSIONS", 4))
-STREAM_MIN_SILENCE_MS = _env_int("STT_STREAM_MIN_SILENCE_MS", 600)
+STREAM_MAX_SESSIONS = max(1, suite_settings.get_int("STT_STREAM_MAX_SESSIONS", 4))
+STREAM_MIN_SILENCE_MS = suite_settings.get_int("STT_STREAM_MIN_SILENCE_MS", 600)
 STREAM_MAX_UTTERANCE_S = _env_float("STT_STREAM_MAX_UTTERANCE_S", 30)
 STREAM_PARTIAL_S = _env_float("STT_STREAM_PARTIAL_S", 1.0)
 VAD_THRESHOLD = _env_float("STT_VAD_THRESHOLD", 0.5)
 # /transcriptions (agent-composer's route). Its byte and duration caps are MAX_UPLOAD_BYTES and MAX_SECONDS.
 VAD_FILTER = os.getenv("STT_VAD_FILTER", "1") == "1"
-AUDIO_URL_ALLOWED_HOSTS = tuple(h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip())
-AUDIO_URL_MAX_REDIRECTS = max(0, _env_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
+AUDIO_URL_ALLOWED_HOSTS = tuple(
+    h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip()
+)
+AUDIO_URL_MAX_REDIRECTS = max(0, suite_settings.get_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
 DOWNLOAD_TIMEOUT = _env_float("STT_DOWNLOAD_TIMEOUT", 30)
 DECODE_TIMEOUT = _env_float("STT_DECODE_TIMEOUT", 120)
 # Demuxers ffmpeg may pick (it probes the content, whatever the URL says). Plain audio/AV containers only: a playlist
@@ -148,7 +171,7 @@ CAPABILITIES = ["stt"]
 
 # Whisper's languages (faster_whisper.tokenizer._LANGUAGE_CODES), so a bad code is a 422 before the model loads.
 LANGUAGES = frozenset(
-    "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy "
+    "af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl gu ha haw he hi hr ht hu hy "  # noqa: SIM905
     "id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru "
     "sa sd si sk sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue".split()
 )
@@ -158,7 +181,7 @@ class LanguageError(ValueError):
     pass
 
 
-def normalise_language(raw: Optional[str]) -> Optional[str]:
+def normalise_language(raw: str | None) -> str | None:
     """``None``/blank -> None (detect); ``en-US`` -> ``en``. Raises LanguageError for a code Whisper lacks."""
     if raw is None or not raw.strip():
         return None
@@ -181,7 +204,12 @@ class Backend(Protocol):
     def to_device(self) -> None: ...
     def free(self) -> None: ...
     def transcribe(
-        self, samples: np.ndarray, sample_rate: int, language: Optional[str], word_timestamps: bool, vad_filter: bool = False
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        language: str | None,
+        word_timestamps: bool,
+        vad_filter: bool = False,
     ) -> dict: ...
 
 
@@ -191,7 +219,9 @@ def resample(samples: np.ndarray, rate: int, target: int = SAMPLE_RATE) -> np.nd
         return np.ascontiguousarray(samples, dtype=np.float32)
     import av
 
-    frame = av.AudioFrame.from_ndarray(np.ascontiguousarray(samples, dtype=np.float32)[None, :], format="flt", layout="mono")
+    frame = av.AudioFrame.from_ndarray(
+        np.ascontiguousarray(samples, dtype=np.float32)[None, :], format="flt", layout="mono"
+    )
     frame.sample_rate = rate
     resampler = av.AudioResampler(format="flt", layout="mono", rate=target)
     out = [f.to_ndarray().reshape(-1) for f in [*resampler.resample(frame), *resampler.resample(None)]]
@@ -229,7 +259,12 @@ class WhisperBackend:
         gc.collect()
 
     def transcribe(
-        self, samples: np.ndarray, sample_rate: int, language: Optional[str], word_timestamps: bool, vad_filter: bool = False
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        language: str | None,
+        word_timestamps: bool,
+        vad_filter: bool = False,
     ) -> dict:
         audio = resample(samples, sample_rate)
         segments, info = self._model.transcribe(
@@ -245,7 +280,12 @@ class WhisperBackend:
             seg: dict[str, Any] = {"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
             if word_timestamps:
                 seg["words"] = [
-                    {"start": round(w.start, 3), "end": round(w.end, 3), "word": w.word, "probability": round(w.probability, 4)}
+                    {
+                        "start": round(w.start, 3),
+                        "end": round(w.end, 3),
+                        "word": w.word,
+                        "probability": round(w.probability, 4),
+                    }
                     for w in (s.words or [])
                 ]
             out.append(seg)
@@ -262,41 +302,33 @@ class WhisperBackend:
 backend_factory: Callable[[], Backend] = WhisperBackend
 
 
-class State(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
-
-
 class ModelManager:
     """unloaded -> gpu <-> cpu -> unloaded, with leases and keep-alive timers (as the TTS engines)."""
 
     def __init__(self) -> None:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
-        self.state = State.UNLOADED
-        self.error: Optional[str] = None
-        self.backend: Optional[Backend] = None
+        self.state = ModelState.UNLOADED
+        self.error: str | None = None
+        self.backend: Backend | None = None
         self.last_used = 0.0
         self.active = 0
         self._lock = asyncio.Lock()
-        self._evict_task: Optional[asyncio.Task] = None
-        self._transition: Optional[asyncio.Task] = None
+        self._evict_task: asyncio.Task | None = None
+        self._transition: asyncio.Task | None = None
 
     @property
     def resident_device(self) -> bool:
         return DEVICE.startswith("cuda")
 
-    async def _shielded(self, fn: Callable[[], None], ok: State) -> None:
+    async def _shielded(self, fn: Callable[[], None], ok: ModelState) -> None:
         """Run a load or move in a thread as its own task: a cancelled caller can't strand LOADING."""
 
         async def run() -> None:
             try:
                 await asyncio.to_thread(fn)
             except BaseException as exc:
-                self.state = State.ERROR
+                self.state = ModelState.ERROR
                 self.error = str(exc) or type(exc).__name__
                 logger.error("stt_transition_failed", error=self.error)
                 raise
@@ -318,15 +350,22 @@ class ModelManager:
 
     async def _ensure_locked(self) -> None:
         await self._await_transition()
-        if self.state == State.GPU and self.backend is not None:
+        if self.state == ModelState.GPU and self.backend is not None:
             return
-        if self.state in (State.UNLOADED, State.ERROR) or self.backend is None:
-            self.state = State.LOADING
+        if self.state in (ModelState.UNLOADED, ModelState.ERROR) or self.backend is None:
+            # A failed load or move leaves its backend partly on the GPU or in RAM: free it before building another.
+            stale, self.backend = self.backend, None
+            if stale is not None:
+                try:
+                    await asyncio.to_thread(stale.free)
+                except Exception as exc:
+                    logger.warning("stt_free_failed", error=str(exc) or type(exc).__name__)
+            self.state = ModelState.LOADING
             self.backend = backend_factory()
-            await self._shielded(self.backend.load, State.GPU)
-        elif self.state == State.CPU:
-            await self._shielded(self.backend.to_device, State.GPU)
-        if self.state != State.GPU or self.backend is None:
+            await self._shielded(self.backend.load, ModelState.GPU)
+        elif self.state == ModelState.CPU:
+            await self._shielded(self.backend.to_device, ModelState.GPU)
+        if self.state != ModelState.GPU or self.backend is None:
             raise RuntimeError(f"stt model not ready (state {self.state.value})")
 
     async def ensure_loaded(self) -> None:
@@ -365,23 +404,42 @@ class ModelManager:
             if self.active > 0:
                 return False
             await self._await_transition()
-            if self.state != State.GPU or not self.resident_device or self.backend is None:
+            if self.state != ModelState.GPU or not self.resident_device or self.backend is None:
                 return False
-            await self._shielded(self.backend.to_cpu, State.CPU)
-        if self.active == 0:
+            await self._shielded(self.backend.to_cpu, ModelState.CPU)
+        # The eviction loop goes on to its CPU phase itself; arming here would start a second, untracked loop.
+        if self.active == 0 and asyncio.current_task() is not self._evict_task:
             self._arm_evict()
         return True
 
     async def unload(self, force: bool = False) -> bool:
+        """Free the model. False while a lease is held; force waits (up to FORCE_UNLOAD_WAIT_S) for leases to drop.
+
+        A lease holder still runs on its backend, so even a forced unload never frees it under them. The lock stays
+        held while it waits, so no new lease or load starts in the meantime.
+        """
         async with self._lock:
             if self.active > 0 and not force:
                 return False
+            deadline = time.monotonic() + FORCE_UNLOAD_WAIT_S
+            while self.active > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            if self.active > 0:
+                logger.warning("stt_unload_leased", active=self.active)
+                return False
             await self._await_transition()
             self._cancel_evict()
-            if self.backend is not None:
-                await asyncio.to_thread(self.backend.free)
-            self.backend = None
-            self.state = State.UNLOADED
+            # Detach first: a free() that fails must not leave a half-freed backend marked GPU or CPU for the next
+            # lease. ERROR (backend None) makes the next _ensure_locked build a fresh one, as after a failed load.
+            backend, self.backend = self.backend, None
+            try:
+                if backend is not None:
+                    await asyncio.to_thread(backend.free)
+            except Exception as exc:
+                self.state, self.error = ModelState.ERROR, str(exc) or type(exc).__name__
+                logger.warning("stt_free_failed", error=self.error)
+                return True
+            self.state = ModelState.UNLOADED
             logger.info("stt_unloaded")
             return True
 
@@ -396,18 +454,18 @@ class ModelManager:
 
     async def _eviction_loop(self) -> None:
         try:
-            if self.state == State.GPU:
+            if self.state == ModelState.GPU:
                 if self.keep_alive_gpu < 0:
                     return
                 if self.keep_alive_gpu > 0:
                     await asyncio.sleep(self.keep_alive_gpu)
                     if time.time() - self.last_used < self.keep_alive_gpu:
                         return
-                if self.state == State.GPU and self.resident_device and not await self.evict():
+                if self.state == ModelState.GPU and self.resident_device and not await self.evict():
                     return
-            elif self.state != State.CPU:
+            elif self.state != ModelState.CPU:
                 return
-            if self.active > 0 or self.state not in (State.CPU, State.GPU):
+            if self.active > 0 or self.state not in (ModelState.CPU, ModelState.GPU):
                 return
             if self.keep_alive_cpu < 0:
                 return
@@ -419,6 +477,12 @@ class ModelManager:
             await self.unload()
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            # A failed move leaves the backend (maybe still on the GPU) in ERROR: free it rather than let this task
+            # die with its exception unretrieved and nothing left to release the memory.
+            logger.error("stt_eviction_failed", error=str(exc) or type(exc).__name__)
+            with contextlib.suppress(Exception):
+                await self.unload()
 
 
 mgr = ModelManager()
@@ -433,7 +497,7 @@ async def take_intake() -> bool:
     """Wait (up to QUEUE_TIMEOUT_S) for an _intake permit. False when none came: answer 503."""
     try:
         await asyncio.wait_for(_intake.acquire(), timeout=QUEUE_TIMEOUT_S)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return False
     return True
 
@@ -442,17 +506,36 @@ class Busy(Exception):
     pass
 
 
+async def to_thread_to_the_end(fn: Callable[..., Any], *args: Any) -> Any:
+    """``asyncio.to_thread``, except that a cancelled caller still waits for the thread to end before it re-raises.
+
+    A thread can't be stopped, so a caller holding a permit for the work (an _intake or _slots permit, a lease) must
+    not give it back while the thread still runs: repeated cancellations would run more threads than the permit
+    bounds, or put another request (or an unload) on the backend beside it."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled():
+            work.exception()  # retrieved: the caller was cancelled and has no use for it
+        raise
+
+
 async def run_transcription(
-    samples: np.ndarray, rate: int, language: Optional[str], word_timestamps: bool, *, vad_filter: bool = False
+    samples: np.ndarray, rate: int, language: str | None, word_timestamps: bool, *, vad_filter: bool = False
 ) -> dict:
     """Wait (bounded) for a slot, take a lease and transcribe in a thread."""
     try:
         await asyncio.wait_for(_slots.acquire(), timeout=QUEUE_TIMEOUT_S)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         raise Busy() from None
     try:
         async with mgr.lease() as backend:
-            return await asyncio.to_thread(backend.transcribe, samples, rate, language, word_timestamps, vad_filter)
+            # The slot and the lease are kept until the thread really ends, even when this request is cancelled.
+            return await to_thread_to_the_end(backend.transcribe, samples, rate, language, word_timestamps, vad_filter)
     finally:
         _slots.release()
 
@@ -462,21 +545,24 @@ async def run_transcription(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if PRELOAD:
-        await mgr.ensure_loaded()
-    yield
-    await mgr.unload(force=True)
+    # Registers gpu-tenant.yaml with argus-iris when ARGUS_GPU_BROKER_URL is set (a no-op otherwise), renews it, and
+    # signs off on the way out. It never blocks startup or fails on the broker's account.
+    async with aregistered(coordinator_from_env()):
+        if PRELOAD:
+            await mgr.ensure_loaded()
+        yield
+        await mgr.unload(force=True)
 
 
 app = FastAPI(title="argus-echo — Whisper STT", version="1.0.0", lifespan=lifespan)
 
 
-def _error(status: int, message: str, retry_after: Optional[int] = None) -> JSONResponse:
+def _error(status: int, message: str, retry_after: int | None = None) -> JSONResponse:
     headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
     return JSONResponse(status_code=status, content={"error": message}, headers=headers)
 
 
-def _model_failure(exc: RuntimeError) -> Optional[JSONResponse]:
+def _model_failure(exc: RuntimeError) -> JSONResponse | None:
     text = str(exc).lower()
     if "out of memory" in text or "cuda" in text or "not ready" in text:
         logger.error("stt_model_error", error=str(exc))
@@ -487,9 +573,9 @@ def _model_failure(exc: RuntimeError) -> Optional[JSONResponse]:
 @app.post("/transcribe")
 async def transcribe(
     audio: UploadFile = File(...),
-    language: Optional[str] = Form(None),
+    language: str | None = Form(None),
     word_timestamps: bool = Form(False),
-    language_query: Optional[str] = Query(None, alias="language"),
+    language_query: str | None = Query(None, alias="language"),
 ):
     # `language` as a form field, or as a query parameter (agent-composer's sidecar took it there, and rag-chat sends
     # it so); the form field wins when both are given.
@@ -497,22 +583,20 @@ async def transcribe(
         lang = normalise_language(language if language else language_query)
     except LanguageError as exc:
         return _error(422, str(exc))
-    if mgr.state == State.LOADING:
+    if mgr.state == ModelState.LOADING:
         return _error(503, "model loading", retry_after=10)
-    try:
-        data = await read_upload(audio, MAX_UPLOAD_BYTES, what="audio")
-    except TooLarge as exc:
-        return _error(413, str(exc))
-    except BadInput as exc:
-        return _error(400, str(exc))
-    # At most MAX_DECODES decodes at once, across both routes (see _intake).
+    # At most MAX_DECODES requests hold their audio in memory and decode at once, across both routes (see _intake).
+    # Taken before the upload is read: read_upload copies up to MAX_UPLOAD_BYTES into memory, and any number of
+    # requests could do that at once if only the decode were bounded. (The multipart parser has already spooled the
+    # body to disk, so a slow sender holds no permit.)
     if not await take_intake():
         return _error(503, DECODE_BUSY, retry_after=5)
     try:
+        data = await read_upload(audio, MAX_UPLOAD_BYTES, what="audio")
         # WAV/FLAC through open_audio; anything else (a browser's webm/opus recording, mp3, ...) through ffmpeg,
         # reading only the audio (a pipe, or a private temp file for MP4) and only with a demuxer in
         # STT_INPUT_FORMATS, as /transcriptions does.
-        samples, rate = await asyncio.to_thread(decode_audio_bytes, data)
+        samples, rate = await to_thread_to_the_end(decode_audio_bytes, data)
     except TooLarge as exc:
         return _error(413, str(exc))
     except BadInput as exc:
@@ -536,7 +620,7 @@ async def transcribe(
 AUDIO_URL_REJECTED = "audio_url is not an allowed http(s) URL"
 AUDIO_URL_FAILED = "Could not download audio_url"
 #: Tests replace these: a resolver (host, port) -> addresses for afetch, and an httpx transport.
-audio_url_resolver: Optional[Callable[[str, int], list[str]]] = None
+audio_url_resolver: Callable[[str, int], list[str]] | None = None
 audio_url_transport: Any = None
 # argus_cortex.net's UrlRefused reasons for a fetch that was allowed but failed (502); every other refusal is a 400.
 # cortex gives no structured reason, so these match its messages: test_transcriptions.py's
@@ -555,9 +639,9 @@ _UPSTREAM_FAILURES = (
 class TranscriptionsRequest(BaseModel):
     """composer's body; unknown fields are ignored, as composer did."""
 
-    audio_url: Optional[str] = None
-    audio_base64: Optional[str] = None
-    language: Optional[str] = None
+    audio_url: str | None = None
+    audio_base64: str | None = None
+    language: str | None = None
 
 
 class AudioURLError(Exception):
@@ -703,7 +787,7 @@ async def transcriptions(request: Request):
         lang = normalise_language(req.language)
     except LanguageError as exc:
         return _error(422, str(exc))
-    if mgr.state == State.LOADING:
+    if mgr.state == ModelState.LOADING:
         return _error(503, "model loading", retry_after=10)
 
     # At most MAX_DECODES requests fetch and decode at once (each holds its audio, its samples and maybe an ffmpeg
@@ -714,9 +798,11 @@ async def transcriptions(request: Request):
         if req.audio_url:
             data = await fetch_audio_url(req.audio_url)
         else:
-            data = await asyncio.to_thread(decode_base64, req.audio_base64, MAX_UPLOAD_BYTES, what="audio_base64")
+            data = await to_thread_to_the_end(
+                functools.partial(decode_base64, req.audio_base64, MAX_UPLOAD_BYTES, what="audio_base64")
+            )
         req = None  # drop the base64 text before decoding
-        samples, rate = await asyncio.to_thread(decode_audio_bytes, data)
+        samples, rate = await to_thread_to_the_end(decode_audio_bytes, data)
     except AudioURLError as exc:
         return _error(exc.status, exc.message)
     except TooLarge as exc:
@@ -767,7 +853,7 @@ class Endpointer:
         self._silence_run = 0
         self._frames = 0
 
-    def feed(self, prob: float) -> Optional[str]:
+    def feed(self, prob: float) -> str | None:
         if not self.in_speech:
             self._speech_run = self._speech_run + 1 if prob >= self.threshold else 0
             if self._speech_run >= self.min_speech:
@@ -852,7 +938,7 @@ async def _stream(ws: WebSocket) -> None:
     # The frames that confirmed the onset, plus 200 ms before it, so the first word is not clipped.
     preroll_frames = endpointer.min_speech + round(0.2 / frame_s)
     vad = vad_factory()
-    language: Optional[str] = None
+    language: str | None = None
     word_timestamps = False
     started = False
     pending = b""
@@ -877,10 +963,14 @@ async def _stream(ws: WebSocket) -> None:
         await ws.send_json({"type": "error", "error": message})
         await ws.close(code=1011)
 
-    async def run(samples: list[np.ndarray]) -> Optional[dict]:
+    async def run(samples: list[np.ndarray], *, partial: bool = False) -> dict | None:
+        """A transcript, or None once the stream is closed with an error. A partial that finds no slot raises Busy
+        instead: it is best effort, so the caller skips it and the stream, with its utterance, goes on."""
         try:
             return await run_transcription(np.concatenate(samples), SAMPLE_RATE, language, word_timestamps)
         except Busy:
+            if partial:
+                raise
             await send_error("busy: every transcription slot is taken")
         except RuntimeError as exc:
             if _model_failure(exc) is None:
@@ -952,23 +1042,28 @@ async def _stream(ws: WebSocket) -> None:
                 if len(recent) > preroll_frames:
                     recent.pop(0)
             frames_seen += 1
-            if event == "end":
-                if not await finish():
-                    return
+            if event == "end" and not await finish():
+                return
         if endpointer.in_speech and STREAM_PARTIAL_S > 0 and utterance:
             frames_in = len(utterance)
             if (frames_in - last_partial_frames) * frame_s >= STREAM_PARTIAL_S:
                 last_partial_frames = frames_in
-                result = await run(utterance)
+                try:
+                    result = await run(utterance, partial=True)
+                except Busy:
+                    logger.info("stream_partial_skipped_busy", frames=frames_in)
+                    continue  # the next partial, or the final, tries again
                 if result is None:
                     return
-                await ws.send_json({"type": "partial", "start": round(utt_start_frame * frame_s, 3), "text": result["text"]})
+                await ws.send_json(
+                    {"type": "partial", "start": round(utt_start_frame * frame_s, 3), "text": result["text"]}
+                )
 
 
 # ── Health and admin (argus-cortex resident contract) ────────────────────────
 
 
-def _idle_s() -> Optional[float]:
+def _idle_s() -> float | None:
     if not mgr.last_used or mgr.active:
         return None
     return round(time.time() - mgr.last_used, 1)
@@ -982,7 +1077,7 @@ def _gpu_block() -> dict:
 
             free = free_vram_mb()
     return {
-        "loaded": mgr.state in (State.CPU, State.GPU),
+        "loaded": mgr.state in (ModelState.CPU, ModelState.GPU),
         "model_state": mgr.state.value,
         "idle_s": _idle_s(),
         "free_vram_mb": free,
@@ -1009,18 +1104,15 @@ def _runtime() -> dict:
     return out
 
 
-@app.get("/health")
-async def health():
-    if mgr.state == State.LOADING:
-        return JSONResponse(status_code=503, content={"status": "loading"})
+def _health_fields() -> dict:
+    """Whisper's own ``/health`` fields, beside ServiceHealth's."""
     body = {
-        "status": "ok",
         "engine": "whisper",
+        "languages": sorted(LANGUAGES),  # what `language` may be; absent, the language is detected
         "model": MODEL_REPO,
         "revision": MODEL_REVISION,
         "device": DEVICE,
         "compute_type": COMPUTE_TYPE,
-        "capabilities": CAPABILITIES,
         "model_state": mgr.state.value,
         "busy": mgr.active > 0,
         "idle_s": _idle_s(),
@@ -1032,46 +1124,100 @@ async def health():
         # image digest.
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},
     }
-    if mgr.state == State.ERROR:
+    if mgr.state == ModelState.ERROR:
         body["error"] = mgr.error
     return body
 
 
-def _admin_insecure() -> bool:
-    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+async def _health_unready() -> dict | None:
+    """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
+    model loads, the body Whisper has always sent then (not ServiceHealth)."""
+    return {"status": "loading"} if mgr.state == ModelState.LOADING else None
 
 
-_admin_closed = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=False)
-_admin_open = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
+async def _model_check() -> DependencyCheck:
+    """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
+    failed = mgr.state == ModelState.ERROR
+    return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
-async def _require_admin(conn: HTTPConnection) -> None:
-    await (_admin_open if _admin_insecure() else _admin_closed)(conn)
+class _UnreadyHealth:
+    """Answers ``GET /health`` with the engine's own ``503`` while it cannot serve (``_health_unready``); every
+    other request, and ``/health`` while it serves, goes on to the app. Pure ASGI, so streams are not buffered."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/health":
+            body = await _health_unready()
+            if body is not None:
+                response = JSONResponse(body, status_code=503, headers={"Cache-Control": "no-store"})
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# GET /health is argus-cortex's ServiceHealth (service, version, status, started_at, capabilities, checks, build,
+# peer) with ResidentHealth's fields and the engine's own beside it. No readiness=: the 503s stay the ones above,
+# which the container healthcheck reads. The check only reads state, so it is not cached.
+app.add_middleware(_UnreadyHealth)
+install_health(
+    app,
+    service="argus-echo",
+    version=ECHO_VERSION,
+    build=ECHO_REVISION,
+    capabilities=CAPABILITIES,  # the echo contracts this engine serves (docs/api.md)
+    checks={"model": _model_check},
+    extra=_health_fields,
+    check_ttl_s=0,
+)
+
+
+# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's admin_bearer). With the token unset the
+# routes are closed (503) unless the suite's one dev opt-out applies: ARGUS_ADMIN_INSECURE is exactly 1, the server
+# listens on loopback (UVICORN_HOST; unset counts as every interface, which is what the image sets) and
+# ARGUS_PUBLISHED_BIND is set and loopback. It never applies in a container. A set token always wins. All of it is
+# read per request, so rotating the token needs no restart. The same rule holds on every argus-echo engine.
+def _listen_host() -> str:
+    return os.environ.get("UVICORN_HOST", "0.0.0.0")
+
+
+_require_admin = admin_bearer(listen_host=_listen_host)
 
 
 if not os.environ.get("ARGUS_ADMIN_TOKEN", "").strip():
     logger.warning(
         "admin_token_unset",
-        admin_routes="open (ARGUS_ADMIN_INSECURE)" if _admin_insecure() else "refused with 503",
+        admin_routes="open (ARGUS_ADMIN_INSECURE)"
+        if admin_insecure_refusal(_listen_host()) is None
+        else "refused with 503",
         hint="set ARGUS_ADMIN_TOKEN to the suite's shared value",
     )
 
 
 def _busy() -> JSONResponse:
-    return JSONResponse(status_code=409, content={"status": "busy", "active": mgr.active, "model_state": mgr.state.value})
+    return JSONResponse(
+        status_code=409, content={"status": "busy", "active": mgr.active, "model_state": mgr.state.value}
+    )
 
 
 @app.post("/admin/evict", dependencies=[Depends(_require_admin)])
 async def admin_evict():
-    was_gpu = mgr.state == State.GPU
+    was_gpu = mgr.state == ModelState.GPU
     if not await mgr.evict() and mgr.active:
         return _busy()
-    return {"status": "evicted", "unloaded": was_gpu and mgr.state == State.CPU, "model_state": mgr.state.value, "gpu": _gpu_block()}
+    return {
+        "status": "evicted",
+        "unloaded": was_gpu and mgr.state == ModelState.CPU,
+        "model_state": mgr.state.value,
+        "gpu": _gpu_block(),
+    }
 
 
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
-    was_loaded = mgr.state in (State.CPU, State.GPU)
+    was_loaded = mgr.state in (ModelState.CPU, ModelState.GPU)
     if not await mgr.unload():
         return _busy()
     return {"status": "unloaded", "unloaded": was_loaded, "model_state": mgr.state.value, "gpu": _gpu_block()}

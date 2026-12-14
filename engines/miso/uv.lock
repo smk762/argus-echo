@@ -10,6 +10,13 @@ resolution-markers = [
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[options]
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer-span = "P7D"
+
+[options.exclude-newer-package]
+argus-cortex = false
+
 [manifest]
 overrides = [{ name = "aiohttp", specifier = ">=3.14.4" }]
 
@@ -120,19 +127,26 @@ wheels = [
 
 [[package]]
 name = "argus-cortex"
-version = "0.8.0"
+version = "0.22.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f2/3a/31193a0d5ea43aae655d52c803597ef60c5f94dd3934d65b84c1f636650a/argus_cortex-0.8.0.tar.gz", hash = "sha256:85c82d50219f3bf00e0d7dfe9838f4da86ceeefe2b0eca479a7b2a53a0003d9b", size = 183014, upload-time = "2026-11-16T15:38:05.96Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/74/02332ccfc985e208c75fd5302a7abc42808f2c265e2e7ec38ef426519611/argus_cortex-0.22.0.tar.gz", hash = "sha256:3173aa450811ed32c8bd24992126879a9fcf3415751a8eb1d43e9cfbfea4c0a4", size = 584496, upload-time = "2026-12-14T02:49:30.706Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/44/17/5c985db1566aba4a9f0b3a9d1704123e5c78a1377f6ec3e15f51e7fd3306/argus_cortex-0.8.0-py3-none-any.whl", hash = "sha256:d981ac7de96c5985f5b032dbc85981e4fcd54d1e3e227fc7ea3b15d540543d57", size = 107214, upload-time = "2026-11-16T15:38:04.604Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/47/d1c5ac6145fbf24865144e5f47097ecaeed041c0e72672bac92e4a1a2314/argus_cortex-0.22.0-py3-none-any.whl", hash = "sha256:cfcbd42c09d09ce4bab7363edb7825a8bbbff803bc45c3d631f1e30fce2dbf26", size = 228507, upload-time = "2026-12-14T02:49:29.374Z" },
 ]
 
 [package.optional-dependencies]
+remote = [
+    { name = "certifi" },
+    { name = "httpx" },
+]
 server = [
     { name = "starlette" },
+]
+yaml = [
+    { name = "pyyaml" },
 ]
 
 [[package]]
@@ -352,11 +366,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.12"
+version = "4.3.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/52/aa/8ccff8da9a27e089727fcffd3c5b61708383217e47eb1e1b8af37b1dd166/filelock-4.2.12.tar.gz", hash = "sha256:7e7da24d3ac39268b0f156e56870001de44886318f092f9d851e692f7114d6dd", size = 680837, upload-time = "2026-11-18T01:20:03.951Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/40/b8/a74f3f881abc18a1c5a79db682eeaef2913703dc9c1b7abb39b880285f5b/filelock-4.3.3.tar.gz", hash = "sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f", size = 746439, upload-time = "2026-12-04T18:20:48.789Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8a/c9/eb6b6528c7edb958d4c24ac47a8b94113d9de36e4cfc6eecd599b1a4f349/filelock-4.2.12-py3-none-any.whl", hash = "sha256:21decfec02f116ed4c954433cdb31f28c3b346b784543177b6d7059da2702ee9", size = 222442, upload-time = "2026-11-18T01:20:02.439Z" },
+    { url = "https://files.pythonhosted.org/packages/89/27/26e0ff3ad56081f0b33527ca308ff7ca75bbb6783013f63ba4f1f6cfa894/filelock-4.3.3-py3-none-any.whl", hash = "sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3", size = 245561, upload-time = "2026-12-04T18:20:47.249Z" },
 ]
 
 [[package]]
@@ -734,7 +748,7 @@ name = "miso-tts"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "argus-cortex", extra = ["server"] },
+    { name = "argus-cortex", extra = ["remote", "server", "yaml"] },
     { name = "bitsandbytes", marker = "sys_platform == 'linux'" },
     { name = "httpx" },
     { name = "huggingface-hub" },
@@ -752,7 +766,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "argus-cortex", extras = ["server"], specifier = ">=0.8,<0.9" },
+    { name = "argus-cortex", extras = ["server", "remote", "yaml"], specifier = ">=0.22,<0.23" },
     { name = "bitsandbytes", marker = "sys_platform == 'linux'", specifier = "==0.49.2" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "huggingface-hub", specifier = ">=0.34,<1.0" },

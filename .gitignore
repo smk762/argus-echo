@@ -5,6 +5,7 @@ dist/
 build/
 *.egg-info/
 .pytest_cache/
+.hypothesis/
 .ruff_cache/
 # hatch-vcs writes this at build time (version derived from git tags)
 src/argus_echo/_version.py
@@ -14,4 +15,6 @@ src/argus_echo/_version.py
 cache/
 data/
 checkpoints/
+# Tool output written beside the code (argus-ci's suite-rules cache, the guard hook's history): never commit it
+reports/
 .env.bak*

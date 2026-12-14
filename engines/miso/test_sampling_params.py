@@ -41,10 +41,17 @@ class _Generator:
 
 class SamplingParamsTest(unittest.TestCase):
     def test_request_overrides_meta_and_clamps(self):
-        req = srv.SynthesiseRequest(text="hello", temperature=5, topk=0)
+        req = srv.SynthesiseRequest(text="hello", temperature=5, topk=999)
         temperature, topk = srv._sampling_params(req, {"temperature": 0.4, "topk": 20})
         self.assertEqual(temperature, srv.TEMPERATURE_MAX)
-        self.assertEqual(topk, srv.TOPK_MIN)
+        self.assertEqual(topk, srv.TOPK_MAX)
+
+    def test_topk_below_one_is_rejected(self):
+        for bad in (0, -1, -50):
+            with self.assertRaises(ValidationError):
+                srv.SynthesiseRequest(text="hello", topk=bad)
+        self.assertIsNone(srv.SynthesiseRequest(text="hello").topk)
+        self.assertEqual(srv.SynthesiseRequest(text="hello", topk=1).topk, 1)
 
     def test_meta_overrides_env_when_request_omits_fields(self):
         req = srv.SynthesiseRequest(text="hello")

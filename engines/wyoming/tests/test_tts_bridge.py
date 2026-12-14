@@ -5,6 +5,7 @@ Run from engines/wyoming/: python -m pytest tests -q
 """
 
 import asyncio
+import json
 import os
 import sys
 import unittest
@@ -97,6 +98,16 @@ class CloneKeyTests(_CacheCase):
         upstream.assert_not_called()
         self.assertEqual([c.args[0].type for c in handler.write_event.call_args_list], ["audio-start", "audio-stop"])
 
+    async def test_blank_text_gets_an_empty_clip_and_no_upstream_request(self):
+        for text in ("", "   \n\t"):
+            handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+            handler.write_event = mock.AsyncMock()
+            with mock.patch.object(tts_bridge.httpx, "AsyncClient") as upstream:
+                await handler._synthesize(Synthesize(text=text))
+            upstream.assert_not_called()
+            events = [c.args[0] for c in handler.write_event.call_args_list]
+            self.assertEqual([e.type for e in events], ["audio-start", "audio-stop"], msg=repr(text))
+
 
 class StreamRateTests(unittest.TestCase):
     def test_rate_comes_from_the_stream_header(self):
@@ -133,6 +144,41 @@ class SynthesizeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0].data["rate"], 16000)
         self.assertEqual(events[1].data["rate"], 16000)
 
+    async def _sent_authorization(self, url, token, allowed=""):
+        import httpx
+
+        seen = []
+
+        def engine(request):
+            seen.append(request.headers.get("authorization"))
+            return httpx.Response(200, content=b"", headers={"X-Sample-Rate": "24000"})
+
+        with (
+            mock.patch.object(tts_bridge, "XTTS_URL", url),
+            mock.patch.object(tts_bridge, "TTS_TOKEN", token),
+            mock.patch.object(tts_bridge, "_token_refusal_logged", False),
+            mock.patch.dict("os.environ", {"ARGUS_ENV_FILE": "off", "ARGUS_PLAIN_HTTP_KEY_HOSTS": allowed}),
+        ):
+            await self._synth(engine)
+        return seen
+
+    async def test_the_token_is_sent_as_a_bearer_and_nothing_is_sent_without_one(self):
+        self.assertEqual(
+            await self._sent_authorization("https://grok.test", "tok-0123456789abcdef"), ["Bearer tok-0123456789abcdef"]
+        )
+        self.assertEqual(
+            await self._sent_authorization("http://127.0.0.1:8145", "tok-0123456789abcdef"),
+            ["Bearer tok-0123456789abcdef"],
+        )
+        self.assertEqual(await self._sent_authorization("https://grok.test", ""), [None])
+
+    async def test_the_token_never_crosses_plain_http_to_a_host_nobody_allowed(self):
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(await self._sent_authorization("http://grok:8031", "tok-0123456789abcdef"), [None])
+        self.assertNotIn("tok-0123456789abcdef", "\n".join(logs.output))
+        sent = await self._sent_authorization("http://grok:8031", "tok-0123456789abcdef", allowed="grok:8031")
+        self.assertEqual(sent, ["Bearer tok-0123456789abcdef"])
+
     async def test_a_failed_request_still_answers_with_an_empty_clip(self):
         import httpx
 
@@ -145,10 +191,12 @@ class SynthesizeStreamTests(unittest.IsolatedAsyncioTestCase):
 class CloneCacheTests(_CacheCase):
     async def test_deleted_clone_leaves_the_key_cache(self):
         calls = []
-        both = {"clones": [
-            {"companion_id": "alice", "voice_clone_id": "voice_clones/alice/prompt.pt"},
-            {"companion_id": "bob", "voice_clone_id": "voice_clones/bob/prompt.pt"},
-        ]}
+        both = {
+            "clones": [
+                {"companion_id": "alice", "voice_clone_id": "voice_clones/alice/prompt.pt"},
+                {"companion_id": "bob", "voice_clone_id": "voice_clones/bob/prompt.pt"},
+            ]
+        }
         with _sidecar({"clones": both}, calls):
             await tts_bridge._fetch_clones()
         self.assertEqual(set(tts_bridge._CLONE_KEYS), {"alice", "bob"})
@@ -165,11 +213,48 @@ class CloneCacheTests(_CacheCase):
         self.assertEqual(tts_bridge._CLONE_KEYS, {"alice": "voice_clones/alice/prompt.pt"})
 
     async def test_malformed_entries_are_skipped(self):
-        body = {"clones": ["junk", None, {"companion_id": 7, "voice_clone_id": None}, {"companion_id": "a", "voice_clone_id": "k"}]}
+        body = {
+            "clones": [
+                "junk",
+                None,
+                {"companion_id": 7, "voice_clone_id": None},
+                {"companion_id": "a", "voice_clone_id": "k"},
+            ]
+        }
         with _sidecar({"clones": body}, []):
             listed = await tts_bridge._fetch_clones()
         self.assertEqual(len(listed), 2)
         self.assertEqual(tts_bridge._CLONE_KEYS, {"a": "k"})
+
+
+class UnknownCloneTests(_CacheCase):
+    async def test_an_unlisted_clone_is_looked_up_before_its_key_is_guessed(self):
+        # After a restart HA can send Synthesize for a clone with no Describe first. Grok's key is its own voice id,
+        # not voice_clones/<id>/prompt.pt, so the bridge asks the engine before falling back to that layout.
+        import httpx
+        import numpy as np
+
+        sent = []
+        listing = {"clones": [{"companion_id": "abcd1234", "voice_clone_id": "nlbqfwie"}]}
+        body = np.zeros(160, dtype="<f4").tobytes()
+
+        def engine(request):
+            if request.url.path.endswith("/clones"):
+                return httpx.Response(200, json=listing)
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, content=body, headers={"X-Sample-Rate": "24000"})
+
+        real = httpx.AsyncClient
+
+        def client(**kwargs):
+            kwargs["transport"] = httpx.MockTransport(engine)
+            return real(**kwargs)
+
+        handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+        handler.write_event = mock.AsyncMock()
+        with mock.patch.object(tts_bridge.httpx, "AsyncClient", client):
+            await handler._synthesize(Synthesize(text="hello", voice=SynthesizeVoice(name="clone:abcd1234")))
+        self.assertEqual([b.get("voice_clone_id") for b in sent], ["nlbqfwie"])
 
 
 class SpeakerCacheTests(_CacheCase):
@@ -186,6 +271,40 @@ class SpeakerCacheTests(_CacheCase):
         with _sidecar({"speakers": RuntimeError("loading")}, []):
             self.assertEqual(await tts_bridge._fetch_speakers(), [])
         self.assertEqual(tts_bridge._SPEAKER_CACHE, [])
+
+
+class LanguageTests(unittest.IsolatedAsyncioTestCase):
+    """Advertised languages: WYOMING_TTS_LANGUAGES, else the engine's /health list, else XTTS-v2's."""
+
+    def setUp(self):
+        for name, value in (("_ENV_LANGS", []), ("SUPPORTED_LANGS", tts_bridge._XTTS_LANGS), ("_HEALTH_LANGS", [])):
+            p = mock.patch.object(tts_bridge, name, list(value))
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def _describe(self, health):
+        with _sidecar({"health": health, "clones": {"clones": [{"companion_id": "a", "voice_clone_id": "k"}]}}, []):
+            info = await tts_bridge._build_info()
+        return [voice.languages for voice in info.tts[0].voices]
+
+    async def test_the_engines_health_list_is_advertised_on_every_voice(self):
+        voices = await self._describe({"status": "ok", "languages": ["en"]})
+        self.assertEqual(voices, [["en"], ["en"]])  # the default speaker and the clone
+
+    async def test_an_engine_without_the_field_gets_the_xtts_list(self):
+        self.assertEqual(await self._describe({"status": "ok"}), [tts_bridge._XTTS_LANGS] * 2)
+        for bad in ([], "en", [""], [3]):
+            self.assertEqual(await self._describe({"languages": bad}), [tts_bridge._XTTS_LANGS] * 2, bad)
+
+    async def test_a_failed_read_keeps_the_last_list(self):
+        await self._describe({"languages": ["en", "de"]})
+        self.assertEqual(await self._describe(RuntimeError("503 loading")), [["en", "de"]] * 2)
+
+    async def test_the_environment_wins_and_health_is_not_read(self):
+        calls = []
+        with mock.patch.object(tts_bridge, "_ENV_LANGS", ["en", "fr"]), _sidecar({}, calls):
+            self.assertEqual(await tts_bridge._fetch_languages(), ["en", "fr"])
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

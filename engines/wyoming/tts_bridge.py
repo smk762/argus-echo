@@ -10,6 +10,7 @@ The bridge is engine-agnostic: it targets whatever sidecar ``TTS_URL`` (or the
 legacy ``XTTS_URL``) points at, and the advertised program name/attribution are
 configurable, so one module powers the `wyoming-xtts`, `wyoming-miso` and `wyoming-qwen`
 services. Every engine streams float32 PCM; the rate is read from X-Sample-Rate.
+``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token (Grok needs one).
 
 Voices advertised in the Wyoming `info` response:
   * one built-in studio speaker (``XTTS_DEFAULT_SPEAKER``)
@@ -27,10 +28,11 @@ import logging
 import os
 import re
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 import numpy as np
+from argus_cortex.net import plaintext_credential_host
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
@@ -40,9 +42,7 @@ from wyoming.tts import Synthesize
 # Engine identity (advertised to Home Assistant). Defaults describe XTTS; the
 # compose wyoming-miso service overrides them via env.
 PROGRAM_NAME = os.getenv("WYOMING_TTS_PROGRAM_NAME", "xtts").strip() or "xtts"
-PROGRAM_DESC = os.getenv(
-    "WYOMING_TTS_PROGRAM_DESC", "XTTS-v2 (zero-shot voice cloning + streaming)"
-)
+PROGRAM_DESC = os.getenv("WYOMING_TTS_PROGRAM_DESC", "XTTS-v2 (zero-shot voice cloning + streaming)")
 ATTRIBUTION_NAME = os.getenv("WYOMING_TTS_ATTRIBUTION_NAME", "Coqui XTTS-v2")
 ATTRIBUTION_URL = os.getenv("WYOMING_TTS_ATTRIBUTION_URL", "https://github.com/coqui-ai/TTS")
 
@@ -51,6 +51,9 @@ _LOGGER = logging.getLogger(f"wyoming_{PROGRAM_NAME}")
 # Upstream sidecar URL. Prefer the engine-neutral TTS_URL; fall back to the
 # legacy XTTS_URL for back-compat with the original wyoming-xtts config.
 XTTS_URL = (os.getenv("TTS_URL") or os.getenv("XTTS_URL") or "http://xtts:8031").rstrip("/")
+# Bearer token for the engine's synthesis route, for an engine that asks for one (Grok: one of its consumers'
+# ECHO_CLONE_TOKENS tokens). Unset: no header is sent.
+TTS_TOKEN = os.getenv("TTS_TOKEN", "").strip()
 DEFAULT_SPEAKER = os.getenv("XTTS_DEFAULT_SPEAKER", "Claribel Dervla")
 DEFAULT_VOICE = os.getenv("WYOMING_TTS_DEFAULT_VOICE", "").strip()
 DEFAULT_LANGUAGE = os.getenv("WYOMING_TTS_LANGUAGE", "en").strip() or "en"
@@ -58,7 +61,10 @@ REQUEST_TIMEOUT = float(os.getenv("WYOMING_TTS_TIMEOUT", "300"))
 # Advertise all built-in studio speakers (off by default — fetching them wakes
 # the XTTS GPU; clones + the default speaker are always advertised regardless).
 LIST_SPEAKERS = os.getenv("WYOMING_TTS_LIST_SPEAKERS", "0").strip().lower() in (
-    "1", "true", "yes", "on",
+    "1",
+    "true",
+    "yes",
+    "on",
 )
 
 # XTTS native stream output is 24 kHz mono float32; Wyoming wants signed 16-bit.
@@ -66,31 +72,66 @@ SAMPLE_RATE = 24000
 SAMPLE_WIDTH = 2
 CHANNELS = 1
 
-# Languages advertised per voice. Defaults to XTTS-v2's (ISO codes accepted by the
-# sidecar's normaliser); WYOMING_TTS_LANGUAGES (comma-separated) overrides it for an
-# engine with another list (compose sets Qwen's ten and Miso's English).
+# Languages advertised per voice: WYOMING_TTS_LANGUAGES (comma-separated) when set,
+# else the engine's own list from GET /health `languages`, else (an engine from before
+# /health listed them, or one that can't be reached yet) XTTS-v2's.
 _XTTS_LANGS = [
-    "en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl",
-    "cs", "ar", "zh-cn", "ja", "hu", "ko", "hi",
+    "en",
+    "es",
+    "fr",
+    "de",
+    "it",
+    "pt",
+    "pl",
+    "tr",
+    "ru",
+    "nl",
+    "cs",
+    "ar",
+    "zh-cn",
+    "ja",
+    "hu",
+    "ko",
+    "hi",
 ]
-SUPPORTED_LANGS = [
-    code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").split(",") if code.strip()
-] or _XTTS_LANGS
+_ENV_LANGS = [code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").split(",") if code.strip()]
+SUPPORTED_LANGS = _ENV_LANGS or _XTTS_LANGS
+# The last list the engine's /health gave; kept when a later read fails (a 503 while loading).
+_HEALTH_LANGS: list[str] = []
 
 
 def _attribution() -> Attribution:
     return Attribution(name=ATTRIBUTION_NAME, url=ATTRIBUTION_URL)
 
 
-def _voice(name: str, description: str) -> TtsVoice:
+def _voice(name: str, description: str, languages: list[str] | None = None) -> TtsVoice:
     return TtsVoice(
         name=name,
         description=description,
         attribution=_attribution(),
         installed=True,
         version=None,
-        languages=list(SUPPORTED_LANGS),
+        languages=list(languages or SUPPORTED_LANGS),
     )
+
+
+async def _fetch_languages() -> list[str]:
+    """The languages to advertise (see SUPPORTED_LANGS). /health loads no model, so
+    reading it on every Describe is cheap."""
+    if _ENV_LANGS:
+        return list(_ENV_LANGS)
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{XTTS_URL}/health")
+            resp.raise_for_status()
+            body = resp.json()
+    except Exception as exc:  # noqa: BLE001 — loading (503) or down: keep what we had
+        _LOGGER.warning("could not read languages from %s/health: %s", XTTS_URL, exc)
+        body = None
+    languages = body.get("languages") if isinstance(body, dict) else None
+    if isinstance(languages, list) and languages and all(isinstance(c, str) and c.strip() for c in languages):
+        _HEALTH_LANGS[:] = [c.strip() for c in languages]
+    return list(_HEALTH_LANGS or SUPPORTED_LANGS)
 
 
 # companion_id → full S3 key (the value XTTS expects as `voice_clone_id`, e.g.
@@ -186,15 +227,14 @@ async def _build_info() -> Info:
     if DEFAULT_SPEAKER not in names:
         names = [DEFAULT_SPEAKER, *names]
 
-    voices: list[TtsVoice] = [
-        _voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})") for name in names
-    ]
+    languages = await _fetch_languages()
+    voices: list[TtsVoice] = [_voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})", languages) for name in names]
     for clone in await _fetch_clones():
         cid = (clone.get("companion_id") or "").strip()
         if not cid:
             continue
         label = clone.get("name") or cid
-        voices.append(_voice(f"clone:{cid}", f"Cloned voice: {label}"))
+        voices.append(_voice(f"clone:{cid}", f"Cloned voice: {label}", languages))
 
     return Info(
         tts=[
@@ -232,7 +272,7 @@ class XttsEventHandler(AsyncEventHandler):
         return True
 
     def _resolve_payload(self, synth: Synthesize) -> dict[str, Any]:
-        voice_name: Optional[str] = None
+        voice_name: str | None = None
         language = DEFAULT_LANGUAGE
         if synth.voice is not None:
             voice_name = synth.voice.name
@@ -249,7 +289,17 @@ class XttsEventHandler(AsyncEventHandler):
 
     async def _synthesize(self, synth: Synthesize) -> None:
         if not (synth.text or "").strip():
+            # Nothing to say: still an (empty) clip, since a client waits for AudioStop to end the synthesis.
+            await self.write_event(AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event())
+            await self.write_event(AudioStop(timestamp=0).event())
             return
+
+        voice = (synth.voice.name if synth.voice is not None else None) or DEFAULT_VOICE or DEFAULT_SPEAKER
+        cid = voice.strip().split(":", 1)[1].strip() if voice.strip().startswith("clone:") else None
+        if cid and "/" not in cid and cid not in _CLONE_KEYS:
+            # Not listed since this process started (a Synthesize with no Describe before it): learn the engine's
+            # own key before falling back to the voice_clones/<id>/prompt.pt layout, which Grok's ids don't use.
+            await _fetch_clones()
 
         try:
             payload = self._resolve_payload(synth)
@@ -263,46 +313,62 @@ class XttsEventHandler(AsyncEventHandler):
 
         # AudioStart waits for the response headers: the stream's X-Sample-Rate is the
         # engine's (24 kHz on XTTS and Miso, the model's rate on Qwen).
-        rate: Optional[int] = None
+        rate: int | None = None
         leftover = b""
         timestamp = 0
         try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-                async with client.stream(
-                    "POST", f"{XTTS_URL}/synthesise/stream", json=payload
-                ) as resp:
-                    resp.raise_for_status()
-                    rate = _stream_rate(resp.headers)
-                    await self.write_event(
-                        AudioStart(rate=rate, width=SAMPLE_WIDTH, channels=CHANNELS).event()
+            async with (
+                httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client,
+                client.stream("POST", f"{XTTS_URL}/synthesise/stream", json=payload, headers=_auth_headers()) as resp,
+            ):
+                resp.raise_for_status()
+                rate = _stream_rate(resp.headers)
+                await self.write_event(AudioStart(rate=rate, width=SAMPLE_WIDTH, channels=CHANNELS).event())
+                async for raw in resp.aiter_bytes():
+                    if not raw:
+                        continue
+                    buf = leftover + raw
+                    # float32 = 4 bytes; keep any trailing partial sample.
+                    usable = len(buf) - (len(buf) % 4)
+                    leftover = buf[usable:]
+                    if usable == 0:
+                        continue
+                    f32 = np.frombuffer(buf[:usable], dtype="<f4")
+                    chunk = AudioChunk(
+                        rate=rate,
+                        width=SAMPLE_WIDTH,
+                        channels=CHANNELS,
+                        audio=_float_to_pcm16(f32),
+                        timestamp=timestamp,
                     )
-                    async for raw in resp.aiter_bytes():
-                        if not raw:
-                            continue
-                        buf = leftover + raw
-                        # float32 = 4 bytes; keep any trailing partial sample.
-                        usable = len(buf) - (len(buf) % 4)
-                        leftover = buf[usable:]
-                        if usable == 0:
-                            continue
-                        f32 = np.frombuffer(buf[:usable], dtype="<f4")
-                        chunk = AudioChunk(
-                            rate=rate,
-                            width=SAMPLE_WIDTH,
-                            channels=CHANNELS,
-                            audio=_float_to_pcm16(f32),
-                            timestamp=timestamp,
-                        )
-                        await self.write_event(chunk.event())
-                        timestamp += chunk.milliseconds
+                    await self.write_event(chunk.event())
+                    timestamp += chunk.milliseconds
         except Exception as exc:  # noqa: BLE001 — always close the stream cleanly
             _LOGGER.error("synthesis failed: %s", exc)
         finally:
             if rate is None:  # failed before the headers: still answer with an (empty) clip
-                await self.write_event(
-                    AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event()
-                )
+                await self.write_event(AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event())
             await self.write_event(AudioStop(timestamp=timestamp).event())
+
+
+_token_refusal_logged = False
+
+
+def _auth_headers() -> dict[str, str]:
+    """The synthesis request's ``Authorization`` header, or nothing. The token never crosses plain http to a host that
+    is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401."""
+    global _token_refusal_logged
+    if not TTS_TOKEN:
+        return {}
+    if host := plaintext_credential_host(XTTS_URL):
+        if not _token_refusal_logged:
+            _token_refusal_logged = True
+            _LOGGER.error(
+                "not sending TTS_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
+                host,
+            )
+        return {}
+    return {"Authorization": f"Bearer {TTS_TOKEN}"}
 
 
 def _stream_rate(headers: Any) -> int:

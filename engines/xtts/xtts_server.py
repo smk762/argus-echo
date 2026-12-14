@@ -36,6 +36,8 @@ under the same `voice_clones/{companion_id}/prompt.pt` key the Qwen path used.
 
 Env vars:
   XTTS_MODEL           — Coqui model id (default tts_models/multilingual/multi-dataset/xtts_v2)
+  XTTS_WEIGHTS_DIR     — pinned stock weights (config.json, model.pth, …). The image sets this to the
+                         files checked at build against xtts_v2.sha256. Empty, download XTTS_MODEL
   XTTS_DEVICE          — "cuda:0" (default) or "cpu"
   XTTS_PRELOAD         — "1" to load to GPU at startup, "0" (default) lazy
   XTTS_USE_DEEPSPEED   — "1" to enable DeepSpeed inference (default "0")
@@ -87,20 +89,29 @@ import contextlib
 import hashlib
 import random
 from contextlib import asynccontextmanager
-from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import quote, urlsplit
 
 import structlog
-from argus_cortex.auth import bearer
+from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
+from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
+from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex import ModelState, clamp01
+from argus_cortex import settings as suite_settings
 from starlette.requests import HTTPConnection, Request
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 logger = structlog.get_logger(__name__)
+
+# Values the suite's services share (HF_TOKEN, the S3 credentials, ARGUS_ADMIN_TOKEN) may live in argus-cortex's suite
+# file (/etc/argus/suite.env in a container). Copy the ones this process was not given into the environment before
+# anything below, or a library, reads it. What the environment already sets wins; no file, nothing happens.
+suite_settings.apply()
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
@@ -157,7 +168,8 @@ S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
 S3_ACCESS_KEY_ID = os.getenv("S3_ACCESS_KEY_ID", "").strip()
 S3_SECRET_ACCESS_KEY = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
 S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "voice")
-S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "http://localhost:9000/voice")
+# Empty (unset, or compose passing an empty one) means the endpoint and bucket: see _s3_public_url().
+S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "").strip()
 
 SAMPLE_RATE = 24000  # XTTS-v2 output sample rate
 
@@ -174,20 +186,16 @@ ISO_TO_XTTS: dict[str, str] = {
     "korean": "ko", "chinese": "zh-cn",
 }
 
+# The optional /synthesise fields XTTS applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (voice_description, instruction, emotion).
+HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "speed", "device", "seed"]
+
 _CLONE_CACHE_MAX = 50
 _STREAM_QUEUE_MAX = 64      # buffered PCM chunks per stream (backpressure bound)
 _STREAM_PUT_POLL_S = 0.5    # producer/consumer poll slice for disconnect checks
 _STREAM_STALL_TIMEOUT_S = 300.0  # give up on a consumer that takes nothing this long
 
 # ── GPU memory lifecycle ─────────────────────────────────────────────────────
-
-
-class TTSState(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
 
 
 class GpuUnavailable(RuntimeError):
@@ -279,7 +287,8 @@ def _resolve_checkpoint(name: str) -> Path:
 
 
 # sha256 by (resolved path, size, mtime): a reload of unchanged files (after an idle unload) is not hashed again.
-_hash_cache: dict[tuple[str, int, int], str] = {}
+_HASH_CACHE_MAX = 256
+_hash_cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 _hash_cache_lock = threading.Lock()
 
 
@@ -288,6 +297,7 @@ def _sha256(path: Path) -> str:
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
     with _hash_cache_lock:
         if key in _hash_cache:
+            _hash_cache.move_to_end(key)
             return _hash_cache[key]
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -296,6 +306,9 @@ def _sha256(path: Path) -> str:
     value = digest.hexdigest()
     with _hash_cache_lock:
         _hash_cache[key] = value
+        _hash_cache.move_to_end(key)
+        while len(_hash_cache) > _HASH_CACHE_MAX:
+            _hash_cache.popitem(last=False)
     return value
 
 
@@ -320,6 +333,16 @@ def _fingerprint(files: Optional[list[dict]]) -> Optional[str]:
 # ── Seeded generation ────────────────────────────────────────────────────────
 
 SEED_MAX = 2**32 - 1  # numpy's legacy seed range, and every engine's contract bound
+# The contract's speed range is xAI's (Grok's): unset, non-positive or non-finite means 1.0, and anything else
+# outside 0.7 to 1.5 is clamped to it. XTTS passes the result to inference as its speaking rate.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
+
+
+def _effective_speed(speed) -> float:
+    """The speaking-rate multiplier a request's ``speed`` asks for, within the contract's range."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
 
 
 class RngBusy(Exception):
@@ -397,6 +420,16 @@ def _rng_timeout() -> Optional[float]:
     return RNG_WAIT_S if RNG_WAIT_S > 0 else None
 
 
+def _stream_stall_timeout(seed: Optional[int]) -> float:
+    """Seconds a stream waits for its client to take a chunk. A seeded stream holds the sampler, so a client that
+    takes nothing for the sampler wait (``_rng_timeout``) ends it rather than keeping every other generation waiting
+    for the full stall timeout. Capped by the value checked, not by RNG_WAIT_S read a second time."""
+    rng_timeout = _rng_timeout()
+    if seed is not None and rng_timeout is not None:
+        return min(_STREAM_STALL_TIMEOUT_S, rng_timeout)
+    return _STREAM_STALL_TIMEOUT_S
+
+
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
     generator and every CUDA device's)."""
@@ -435,11 +468,39 @@ def _sampling(seed: Optional[int]):
         leave()
 
 
+async def _to_the_end(fut):
+    """Await a thread's future; a caller cancelled meanwhile still waits for the thread before the cancellation goes on.
+
+    Cancelling an await on a thread doesn't stop the thread. Under a model lease that would release the lease, and
+    unlink the request's temp files, while the thread still reads them on the GPU: another request could then move,
+    unload or reload the model under it. So the lease and the files outlive the work, and a failure of work nobody
+    waits for any more is logged rather than lost."""
+    fut = asyncio.ensure_future(fut)
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        while not fut.done():
+            try:
+                await asyncio.wait({fut})
+            except asyncio.CancelledError:
+                pass  # cancelled again: the thread still holds the model and the files
+        if not fut.cancelled() and fut.exception() is not None:
+            exc = fut.exception()
+            logger.warning("xtts_cancelled_work_failed", error=str(exc), exc_info=exc)
+        raise
+
+
+async def _thread(fn, *args):
+    """asyncio.to_thread for work done under a model lease: see _to_the_end."""
+    return await _to_the_end(asyncio.to_thread(fn, *args))
+
+
 async def _in_generation_thread(fn, *args):
-    """``fn(*args)`` on a generation thread (as asyncio.to_thread, context included, but not the shared pool)."""
+    """``fn(*args)`` on a generation thread (as asyncio.to_thread, context included, but not the shared pool).
+    A cancelled caller waits for the thread (see _to_the_end): it runs under the caller's lease."""
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
-    return await loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args))
+    return await _to_the_end(loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args)))
 
 
 async def _enter_sampling_async(seed: Optional[int]):
@@ -471,7 +532,7 @@ class XTTSModelManager:
     def __init__(self) -> None:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
-        self._state = TTSState.UNLOADED
+        self._state = ModelState.UNLOADED
         self._error: Optional[str] = None
         self._model = None
         self._config = None
@@ -503,7 +564,7 @@ class XTTSModelManager:
         self._weights_fingerprint = _fingerprint(files)
 
     @property
-    def state(self) -> TTSState:
+    def state(self) -> ModelState:
         return self._state
 
     @property
@@ -530,10 +591,21 @@ class XTTSModelManager:
 
     @property
     def is_ready(self) -> bool:
-        return self._state in (TTSState.CPU, TTSState.GPU)
+        return self._state in (ModelState.CPU, ModelState.GPU)
 
     def _stock_paths(self) -> tuple[str, Optional[str], str]:
         """``(checkpoint_dir, checkpoint_path, config_path)`` of the stock model, downloaded if it isn't cached."""
+        # The image sets this to the directory it checked against xtts_v2.sha256. Loading those files
+        # skips the registry download, which fetches whatever is currently served under XTTS_MODEL.
+        baked = os.getenv("XTTS_WEIGHTS_DIR", "").strip()
+        if baked:
+            checkpoint_dir = os.fspath(baked)
+            config_path = os.path.join(checkpoint_dir, "config.json")
+            model_file = os.path.join(checkpoint_dir, "model.pth")
+            if not (os.path.isfile(config_path) and os.path.isfile(model_file)):
+                raise RuntimeError(f"XTTS_WEIGHTS_DIR ({checkpoint_dir}) is missing config.json or model.pth")
+            return checkpoint_dir, model_file, config_path
+
         from TTS.utils.manage import ModelManager
 
         # Download (no-op if cached). coqui-tts may return the checkpoint
@@ -623,7 +695,7 @@ class XTTSModelManager:
         try:
             await asyncio.to_thread(self._load_to_cpu)
         except BaseException as exc:
-            self._state = TTSState.ERROR
+            self._state = ModelState.ERROR
             self._error = str(exc) or type(exc).__name__
             if self._checkpoint is not None:
                 logger.error(
@@ -634,10 +706,10 @@ class XTTSModelManager:
                 self._set_weight_files(None)
             logger.error("xtts_load_failed", error=self._error)
             raise
-        self._state = TTSState.CPU
+        self._state = ModelState.CPU
         self._error = None
 
-    async def _do_move(self, device: str, state: TTSState) -> None:
+    async def _do_move(self, device: str, state: ModelState) -> None:
         await asyncio.to_thread(self._move_to_device, device)
         self._state = state
 
@@ -670,20 +742,20 @@ class XTTSModelManager:
         Raises unless the model is then resident, so a lease never gets None. Within ``XTTS_OOM_RETRY_AFTER_S`` of
         a promotion that ran out of memory it raises GpuUnavailable without trying, unless *retry_now*."""
         await self._await_transition()
-        if self._state == TTSState.GPU and self._model is not None:
+        if self._state == ModelState.GPU and self._model is not None:
             return
 
-        if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-            self._state = TTSState.LOADING
+        if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+            self._state = ModelState.LOADING
             await self._run_transition(self._do_load())
 
-        if self._state == TTSState.CPU:
+        if self._state == ModelState.CPU:
             if DEVICE.startswith("cuda"):
                 if not retry_now and time.monotonic() < self._gpu_refused_until:
                     raise GpuUnavailable(f"{self._gpu_refused_reason} (not retried for {OOM_RETRY_AFTER_S}s)")
                 logger.info("xtts_promoting_to_gpu", device=DEVICE)
                 try:
-                    await self._run_transition(self._do_move(DEVICE, TTSState.GPU))
+                    await self._run_transition(self._do_move(DEVICE, ModelState.GPU))
                 except GpuUnavailable as exc:
                     self._gpu_refused_until = time.monotonic() + OOM_RETRY_AFTER_S
                     self._gpu_refused_reason = str(exc)
@@ -691,24 +763,24 @@ class XTTSModelManager:
                 self._gpu_refused_until = 0.0
                 logger.info("xtts_on_gpu")
             else:
-                self._state = TTSState.GPU  # CPU-only: treat as ready
+                self._state = ModelState.GPU  # CPU-only: treat as ready
 
-        if self._state != TTSState.GPU or self._model is None:
+        if self._state != ModelState.GPU or self._model is None:
             raise RuntimeError(f"xtts model not ready (state {self._state.value})")
 
     async def _ensure_loaded_locked(self) -> None:
         """Load to CPU if nothing is resident; a model already on the GPU stays there.
         Caller holds ``_lock``."""
         await self._await_transition()
-        if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-            self._state = TTSState.LOADING
+        if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+            self._state = ModelState.LOADING
             await self._run_transition(self._do_load())
-        if self._state not in (TTSState.CPU, TTSState.GPU) or self._model is None:
+        if self._state not in (ModelState.CPU, ModelState.GPU) or self._model is None:
             raise RuntimeError(f"xtts model not ready (state {self._state.value})")
 
     def _cpu_work_in_flight(self) -> bool:
         """Leases are held on a model on the CPU of a GPU deployment: moving it would break that work."""
-        return DEVICE.startswith("cuda") and self._state == TTSState.CPU and self._active > 0
+        return DEVICE.startswith("cuda") and self._state == ModelState.CPU and self._active > 0
 
     def _arm_evict_if_unleased(self) -> None:
         """After a failed acquire or promotion: a model left loaded with nothing in flight still gets its idle
@@ -775,7 +847,7 @@ class XTTSModelManager:
             self._active += 1
             self._last_used = time.time()
             self._cancel_evict()
-            return "cpu" if DEVICE.startswith("cuda") and self._state == TTSState.CPU else DEVICE
+            return "cpu" if DEVICE.startswith("cuda") and self._state == ModelState.CPU else DEVICE
 
     def release(self) -> None:
         """Drop a lease (event-loop thread only). The idle timer starts from
@@ -784,6 +856,12 @@ class XTTSModelManager:
         self._last_used = time.time()
         if self._active == 0:
             self._arm_evict()
+
+    def release_loop_closed(self) -> None:
+        """Drop a lease from a thread when the event loop is closed (shutdown). The loop can't
+        run ``release``, and there is no loop to arm eviction on, so only the count changes."""
+        self._active = max(0, self._active - 1)
+        self._last_used = time.time()
 
     @asynccontextmanager
     async def lease(self, device: Optional[str] = None):
@@ -801,12 +879,12 @@ class XTTSModelManager:
                 logger.info("xtts_demote_deferred", active=self._active)
                 return False
             await self._await_transition()
-            if self._state != TTSState.GPU:
+            if self._state != ModelState.GPU:
                 return False
             if DEVICE == "cpu":
                 return False
             logger.info("xtts_demoting_to_cpu")
-            await self._run_transition(self._do_move("cpu", TTSState.CPU))
+            await self._run_transition(self._do_move("cpu", ModelState.CPU))
             logger.info("xtts_on_cpu")
             return True
 
@@ -837,7 +915,7 @@ class XTTSModelManager:
                 logger.info("xtts_checkpoint_dropped", checkpoint=self._checkpoint[0])
                 self._checkpoint = None
                 self._set_weight_files(None)
-            self._state = TTSState.UNLOADED
+            self._state = ModelState.UNLOADED
             logger.info("xtts_fully_unloaded")
             return True
 
@@ -865,7 +943,7 @@ class XTTSModelManager:
             self._free_locked()
             self._checkpoint = checkpoint
             self._set_weight_files(None)
-            self._state = TTSState.LOADING
+            self._state = ModelState.LOADING
             await self._run_transition(self._do_load())
             self._last_used = time.time()
             if self._active == 0:
@@ -885,7 +963,7 @@ class XTTSModelManager:
         try:
             # On a CPU-only device "GPU" is the resident state: it gets this
             # keep-alive, then unloads from it.
-            if self._state == TTSState.GPU:
+            if self._state == ModelState.GPU:
                 # A negative keep-alive pins the resident model. It skips only
                 # this step: a model evicted to the CPU still gets the CPU stage (#52).
                 if self.keep_alive_gpu < 0:
@@ -894,13 +972,13 @@ class XTTSModelManager:
                     await asyncio.sleep(self.keep_alive_gpu)
                     if time.time() - self._last_used < self.keep_alive_gpu:
                         return
-                if self._state == TTSState.GPU and DEVICE != "cpu":
+                if self._state == ModelState.GPU and DEVICE != "cpu":
                     # A held lease defers this; release() re-arms the timer.
                     if not await self.demote_to_cpu():
                         return
-            elif self._state != TTSState.CPU:
+            elif self._state != ModelState.CPU:
                 return
-            if self._active > 0 or self._state not in (TTSState.CPU, TTSState.GPU):
+            if self._active > 0 or self._state not in (ModelState.CPU, ModelState.GPU):
                 return
 
             if self.keep_alive_cpu < 0:
@@ -921,6 +999,15 @@ _mgr = XTTSModelManager()
 _s3_client = None
 _clone_cache: OrderedDict = OrderedDict()
 _clone_cache_lock = threading.Lock()
+# Held across a stored clone's check and writes (prompt.pt, meta.json, cache entry), so concurrent imports, clones and
+# deletes of one id can't overwrite or mix. Striped by id: a fixed number of locks, and unrelated ids rarely wait.
+_clone_write_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _clone_write_lock(companion_id: str) -> threading.Lock:
+    return _clone_write_locks[hash(companion_id) % len(_clone_write_locks)]
+
+
 _vad_model = None
 _vad_lock = threading.Lock()
 
@@ -947,6 +1034,17 @@ def _require_s3_credentials() -> None:
         raise RuntimeError(f"S3_ENDPOINT_URL must be an http(s) URL, got {S3_ENDPOINT_URL!r}")
     if not S3_BUCKET_NAME.strip():
         raise RuntimeError("S3_BUCKET_NAME must be set")
+    public = urlsplit(_s3_public_url())
+    if public.scheme not in ("http", "https") or not public.netloc:
+        raise RuntimeError(f"S3_PUBLIC_URL must be an http(s) URL, got {S3_PUBLIC_URL!r}")
+
+
+def _s3_public_url() -> str:
+    """The public base of returned URLs: S3_PUBLIC_URL, or the endpoint and bucket the objects went to (path-style)
+    when it is unset or empty. It used to default to http://localhost:9000/voice whatever those two were, and to
+    nothing under compose, so the URLs resolved to no stored object."""
+    explicit = S3_PUBLIC_URL.strip().rstrip("/")
+    return explicit or f"{S3_ENDPOINT_URL.strip().rstrip('/')}/{S3_BUCKET_NAME.strip()}"
 
 
 def _get_s3_client():
@@ -967,7 +1065,7 @@ def _get_s3_client():
 def _upload_to_s3(data: bytes, key: str, content_type: str = "audio/wav") -> str:
     client = _get_s3_client()
     client.put_object(Bucket=S3_BUCKET_NAME, Key=key, Body=data, ContentType=content_type)
-    return f"{S3_PUBLIC_URL}/{key}"
+    return f"{_s3_public_url()}/{key}"
 
 
 def _s3_object_exists(key: str) -> bool:
@@ -1167,18 +1265,91 @@ def _list_speakers() -> list[str]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _require_s3_credentials()  # fail at startup, not on the first upload
-    if PRELOAD:
-        try:
-            await _mgr.ensure_gpu()
-        except GpuUnavailable as exc:
-            # No room on the GPU now is no reason to crash-loop: the model is on the CPU and the
-            # first request promotes it (or runs there, per XTTS_CPU_FALLBACK).
-            logger.warning("xtts_preload_gpu_unavailable", reason=str(exc))
-    yield
-    await _mgr.unload(force=True)
+    # Registers gpu-tenant.yaml with argus-iris when ARGUS_GPU_BROKER_URL is set (a no-op otherwise), renews it, and
+    # signs off on the way out. It never blocks startup or fails on the broker's account.
+    async with aregistered(coordinator_from_env()):
+        if PRELOAD:
+            try:
+                await _mgr.ensure_gpu()
+            except GpuUnavailable as exc:
+                # No room on the GPU now is no reason to crash-loop: the model is on the CPU and the
+                # first request promotes it (or runs there, per XTTS_CPU_FALLBACK).
+                logger.warning("xtts_preload_gpu_unavailable", reason=str(exc))
+        yield
+        await _mgr.unload(force=True)
 
 
 app = FastAPI(title="Voice Stack — XTTS-v2", version="1.0.0", lifespan=lifespan)
+
+# Request body caps per upload route: FastAPI parses a body (multipart spooled to
+# disk) before any dependency runs, so without this a caller with no token can
+# send an unlimited body before the 401. Same guard as Miso's _UploadBodyCap.
+_FORM_SLACK = 1024 * 1024
+_UPLOAD_BODY_CAPS = {
+    "/analyze-clips": lambda: MAX_CLIPS * CLIP_MAX_BYTES + _FORM_SLACK,
+    "/clone-voice": lambda: MAX_CLIPS * CLIP_MAX_BYTES + _FORM_SLACK,
+    "/clones/import": lambda: _MAX_ARCHIVE_BYTES + _FORM_SLACK,
+}
+
+
+class _BodyOverCap(Exception):
+    pass
+
+
+class _UploadBodyCap:
+    """Pure ASGI: 413 for a POST body over its route's cap (``_UPLOAD_BODY_CAPS``), 400 for a malformed Content-Length.
+
+    A declared Content-Length over the cap is refused before the body is read; a
+    chunked body is counted as it streams, so at most the cap reaches the parser."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        cap_for = _UPLOAD_BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
+        if cap_for is None or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        cap = cap_for()
+        raw = dict(scope["headers"]).get(b"content-length")
+        if raw is not None:
+            raw = raw.strip()
+            if not raw.isdigit():
+                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+            if int(raw) > cap:
+                return await self._refuse(scope, receive, send, cap)
+        seen = 0
+        over = False
+
+        async def counted():
+            nonlocal seen, over
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > cap:
+                    over = True
+                    raise _BodyOverCap()
+            return message
+
+        async def guarded(message):
+            if not over:
+                await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except _BodyOverCap:
+            pass
+        if over:
+            await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _refuse(scope, receive, send, cap):
+        logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
+        body = {"error": f"upload is larger than {cap} bytes"}
+        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
+
+
+app.add_middleware(_UploadBodyCap)
+
 
 
 @app.exception_handler(GpuUnavailable)
@@ -1235,7 +1406,7 @@ def _run_inference(text: str, language: str, gpt, spk, speed: float, seed: Optio
 @app.post("/synthesise")
 async def synthesise(req: SynthesiseRequest):
     """Generate speech, upload WAV to S3, return the public URL."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     t_req = time.monotonic()
@@ -1249,12 +1420,12 @@ async def synthesise(req: SynthesiseRequest):
 
         try:
             language = _normalise_language(req.language)
-            gpt, spk = await asyncio.to_thread(_resolve_latents, req)
+            gpt, spk = await _thread(_resolve_latents, req)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
 
         job_id = str(uuid.uuid4())
-        speed = req.speed if req.speed and req.speed > 0 else 1.0
+        speed = _effective_speed(req.speed)
 
         t_gen0 = time.monotonic()
         try:
@@ -1316,15 +1487,40 @@ async def synthesise(req: SynthesiseRequest):
 # ── POST /synthesise/stream ───────────────────────────────────────────────────
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
+class _PCMStreamResponse(StreamingResponse):
+    """A stream that sets *stop* however the response ends: finished, failed, cancelled, or before its body was
+    iterated at all (the client gone while the headers went out). The body generator's own ``finally`` never runs
+    in that last case, and without *stop* the producer would hold the lease and the sampler for the stall timeout."""
+
+    def __init__(self, content, stop: threading.Event, **kwargs):
+        super().__init__(content, **kwargs)
+        self._stop = stop
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stop.set()
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM as it is generated (XTTS
-    inference_stream). The client concatenates chunks; the trailing
-    `X-Sample-Rate`/`X-Audio-Format` headers describe the byte layout."""
-    if _mgr.state == TTSState.LOADING:
+    inference_stream). The client concatenates chunks; the
+    `X-Sample-Rate`/`X-Audio-Format` headers describe the byte layout.
+
+    A stream that fails after the 200 headers (a generation error, or a client
+    that took nothing for the stall timeout) is aborted, as Miso's is: the
+    connection closes without the chunked body's terminator, so a client sees an
+    incomplete response, never a clean end of truncated audio."""
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
-    speed = req.speed if req.speed and req.speed > 0 else 1.0
+    speed = _effective_speed(req.speed)
     loop = asyncio.get_running_loop()
 
     # One lease spans validation and the whole generation: the model can't be
@@ -1340,7 +1536,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # not a truncated 200 stream.
         try:
             language = _normalise_language(req.language)
-            gpt, spk = await asyncio.to_thread(_resolve_latents, req)
+            gpt, spk = await _thread(_resolve_latents, req)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
         device = next(_mgr.model.parameters()).device
@@ -1357,11 +1553,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             # Gone while it waited: don't take the sampler (and the GPU) for nobody.
             logger.info("xtts_stream_client_gone_before_start")
             return Response(status_code=499)
-        # A seeded stream holds the sampler: a client that takes nothing for XTTS_RNG_WAIT_S ends it, so it can't
-        # keep every other generation waiting for the full stall timeout.
-        stall_timeout = _STREAM_STALL_TIMEOUT_S
-        if req.seed is not None and _rng_timeout() is not None:
-            stall_timeout = min(stall_timeout, RNG_WAIT_S)
+        stall_timeout = _stream_stall_timeout(req.seed)
 
         # Chunks travel on an asyncio.Queue (filled via call_soon_threadsafe), so
         # the consumer awaits without holding an executor thread; ``slots`` bounds
@@ -1399,9 +1591,11 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             import torch
 
             stream = None
+            aborted = None  # why the stream ended early; None once every chunk was delivered
             try:
                 if stop.is_set():
-                    return  # the client left before generation started
+                    aborted = "client left before generation started"
+                    return
                 stream = _mgr.model.inference_stream(
                     req.text,
                     language,
@@ -1416,8 +1610,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                     if isinstance(chunk, torch.Tensor):
                         chunk = chunk.detach().cpu().to(torch.float32).numpy()
                     if not _put(chunk.tobytes()):
-                        break  # client went away: stop generating
+                        aborted = "client stopped taking chunks"  # gone or stalled: stop generating
+                        break
             except Exception as exc:  # surface as stream termination
+                aborted = f"generation failed: {exc}"
                 logger.error("xtts_stream_failed", error=str(exc), exc_info=True)
                 if isinstance(exc, RuntimeError) and not _is_oom(exc) and "cuda" in str(exc).lower():
                     global _gpu_fault
@@ -1428,13 +1624,14 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                     with contextlib.suppress(Exception):  # closing an abandoned stream generator is best-effort
                         close()
                 leave_gate()
-                # The end-of-stream sentinel bypasses ``slots``: it is always
-                # delivered, so a consumer can never wait forever.
-                _deliver(None)
+                # The end-of-stream item bypasses ``slots``: it is always
+                # delivered, so a consumer can never wait forever. None is a
+                # complete stream; a StreamAborted makes the consumer abort.
+                _deliver(None if aborted is None else StreamAborted(aborted))
                 try:
                     loop.call_soon_threadsafe(_mgr.release)
-                except RuntimeError:  # loop already closed (shutdown)
-                    pass
+                except RuntimeError:  # loop already closed (shutdown): don't leak the lease
+                    _mgr.release_loop_closed()
 
         threading.Thread(target=_produce, name="xtts-stream", daemon=True).start()
         handed_off = True
@@ -1450,13 +1647,18 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 item = await chunks.get()
                 if item is None:
                     break
+                if isinstance(item, StreamAborted):
+                    # Raising after the headers aborts the response: the client sees an
+                    # incomplete chunked body, not a clean end of truncated audio.
+                    raise item
                 slots.release()
                 yield item
         finally:
             stop.set()
 
-    return StreamingResponse(
+    return _PCMStreamResponse(
         event_stream(),
+        stop,
         media_type="application/octet-stream",
         headers={
             "X-Sample-Rate": str(SAMPLE_RATE),
@@ -1513,14 +1715,15 @@ def _normalise_loudness(audio_np, sr: int, report: dict):
             report["lufs_out"] = round(float(PREPROCESS_TARGET_LUFS + limited_db), 1)
             report["gain_db"] = round(float(PREPROCESS_TARGET_LUFS - loud_in + limited_db), 1)
             report["applied"].append("lufs_norm")
-        else:
-            report["warnings"].append("lufs_unmeasurable")
+            return audio_np
+        # -inf: every block is under pyloudnorm's -70 LUFS gate (a very quiet clip)
+        report["warnings"].append("lufs_unmeasurable")
     except Exception as exc:
         report["warnings"].append(f"lufs_failed:{exc}")
-        peak = float(np.max(np.abs(audio_np))) if audio_np.size else 0.0
-        if peak > 0:
-            audio_np = (audio_np * (0.97 / peak)).astype(np.float32)
-            report["applied"].append("peak_norm")
+    peak = float(np.max(np.abs(audio_np))) if audio_np.size else 0.0
+    if peak > 0:
+        audio_np = (audio_np * (0.97 / peak)).astype(np.float32)
+        report["applied"].append("peak_norm")
     return audio_np
 
 
@@ -1627,11 +1830,9 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
                 report["applied"].append(f"denoise(seeded,{PREPROCESS_DENOISE_PROP})")
             else:
                 # No clean gap to seed from: self-estimate, but be more conservative.
-                den = nr.reduce_noise(
-                    y=sp, sr=sr, stationary=True,
-                    prop_decrease=min(PREPROCESS_DENOISE_PROP, 0.6),
-                )
-                report["applied"].append("denoise(self,0.6)")
+                prop = min(PREPROCESS_DENOISE_PROP, 0.6)
+                den = nr.reduce_noise(y=sp, sr=sr, stationary=True, prop_decrease=prop)
+                report["applied"].append(f"denoise(self,{prop})")
             speech = torch.from_numpy(np.ascontiguousarray(den, dtype=np.float32))
         except Exception as exc:
             report["warnings"].append(f"denoise_failed:{exc}")
@@ -1650,7 +1851,15 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
 
     out = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     out.close()
-    sf.write(out.name, audio_np, sr, subtype="PCM_16")
+    try:
+        sf.write(out.name, audio_np, sr, subtype="PCM_16")
+    except BaseException:
+        # The caller never gets this path, so a failed write must not leave the file behind.
+        try:
+            os.unlink(out.name)
+        except OSError:
+            pass
+        raise
     report["sample_rate"] = sr
     return out.name, report
 
@@ -1666,10 +1875,6 @@ def _conditioning_latents(paths: list[str]):
 
 
 # ── Clip scoring / ranking ────────────────────────────────────────────────────
-
-
-def _clamp01(x: float) -> float:
-    return max(0.0, min(1.0, x))
 
 
 def _quick_clip_metrics(path: str) -> dict:
@@ -1823,28 +2028,29 @@ def _score_clips(items: list[dict]) -> None:
             item["flags"] = sorted(set(item["flags"]))
             continue
         snr = item.get("snr_db")
-        q_snr = _clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
-        speech = item.get("speech_seconds") or 0.0
-        q_dur = _clamp01(speech / 6.0)
-        q_clip = 1.0 - _clamp01((item.get("clip_ratio") or 0.0) / 0.02)
+        q_snr = clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
+        raw_speech = item.get("speech_seconds")  # None: unmeasured; 0.0: measured, no speech
+        speech = raw_speech or 0.0
+        q_dur = clamp01(speech / 6.0)
+        q_clip = 1.0 - clamp01((item.get("clip_ratio") or 0.0) / 0.02)
         quality = 0.4 * q_snr + 0.35 * q_dur + 0.25 * q_clip
 
         cons = item.get("consistency")
-        cons_norm = _clamp01((cons - 0.5) / 0.45) if cons is not None else 0.0
+        cons_norm = clamp01((cons - 0.5) / 0.45) if cons is not None else 0.0
 
         score = round((0.65 * quality + 0.35 * cons_norm) * 100)
         item["score"] = score
-        item["_anchor"] = 0.45 * quality + 0.3 * cons_norm + 0.25 * _clamp01(speech / float(GPT_COND_LEN))
+        item["_anchor"] = 0.45 * quality + 0.3 * cons_norm + 0.25 * clamp01(speech / float(GPT_COND_LEN))
 
         if (item.get("clip_ratio") or 0.0) > 0.01:
             item["flags"].append("clipping")
         if snr is not None and snr < 15:
             item["flags"].append("noisy")
-        if speech and speech < 2.0:
+        if raw_speech is not None and speech < 2.0:
             item["flags"].append("very_short")
         if cons_norm < 0.3:
             item["flags"].append("outlier")
-        item["recommended"] = score >= ANALYZE_SCORE_THRESHOLD
+        item["recommended"] = score >= ANALYZE_SCORE_THRESHOLD and raw_speech != 0
         item["flags"] = sorted(set(item["flags"]))
 
 
@@ -1874,7 +2080,7 @@ async def _save_clips(clips: list[UploadFile], raw_paths: list[str]) -> None:
 @app.post("/analyze-clips")
 async def analyze_clips(audio: list[UploadFile] = File(...)):
     """Score candidate clips and recommend a subset + ordering (no clone made)."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     clips = audio if isinstance(audio, list) else [audio]
@@ -1892,7 +2098,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
             return JSONResponse(status_code=413, content={"error": str(exc)})
         names = [clip.filename or f"clip-{i + 1}" for i, clip in enumerate(clips)]
         async with _mgr.lease():
-            result = await asyncio.to_thread(_analyze_clips, raw_paths, names)
+            result = await _thread(_analyze_clips, raw_paths, names)
     except GpuUnavailable:
         raise  # the app's handler: 503 with Retry-After
     except RuntimeError as exc:
@@ -1918,13 +2124,135 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
 _COMPANION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _COMPANION_ID_ERROR = "companion_id must be 1-64 characters of A-Z, a-z, 0-9, '_' or '-'"
 
+# A preprocessed clip with less speech than this is left out of the clone.
+_MIN_CLIP_SPEECH_S = 0.5
 
-@app.post("/clone-voice")
+
+def _no_usable_speech(report: dict) -> bool:
+    """Whether a preprocessed clip should be left out of the conditioning. When the VAD finds no speech,
+    ``_preprocess_clip`` keeps the whole clip, so its ``kept_seconds`` is then noise, not speech."""
+    kept = report.get("kept_seconds")
+    return "vad_no_speech" in report.get("warnings", ()) or (kept is not None and kept < _MIN_CLIP_SPEECH_S)
+
+
+def _store_clone(companion_id: str, prompt: dict, meta: dict) -> None:
+    """Write a clone's prompt.pt and meta.json and cache its latents. Hold ``_clone_write_lock(companion_id)``."""
+    import torch
+
+    buf = io.BytesIO()
+    torch.save(prompt, buf)
+    s3_key = f"voice_clones/{companion_id}/prompt.pt"
+    _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
+    _upload_to_s3(json.dumps(meta).encode("utf-8"), f"voice_clones/{companion_id}/meta.json", "application/json")
+    with _clone_cache_lock:
+        _clone_cache[s3_key] = prompt
+        _clone_cache.move_to_end(s3_key)  # a re-clone keeps its old place otherwise, and is evicted first
+        if len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
+
+
+def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
+    """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
+    answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
+    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
+    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
+    when the caller acts on it."""
+    from botocore.exceptions import ClientError
+
+    buf = io.BytesIO()
+    try:
+        _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise  # S3 failing is not "no owner": the route answers 500
+    try:
+        meta = json.loads(buf.getvalue().decode("utf-8"))
+    except ValueError:
+        return False
+    owner = meta.get("owner") if isinstance(meta, dict) else None
+    return owner is not None and owner != consumer
+
+
+# ── Clone routes: named consumer tokens ──────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
+# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
+# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
+# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
+# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
+_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
+_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CLONE_TOKEN_MIN_LEN = 16
+_clone_tokens_warned: set[str] = set()
+
+
+def _clone_insecure() -> bool:
+    # Value check, not presence: blank or anything but 1/true/yes stays closed.
+    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _clone_tokens() -> list[tuple[str, str]]:
+    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
+    listed earlier; each is warned about once, by its position, never its content."""
+    pairs: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    for number, entry in enumerate(entries, start=1):
+        name, sep, token = entry.partition(":")
+        problem = None
+        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
+            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
+        elif token in taken:
+            problem = "its token is already another entry's"
+        if problem:
+            if f"{number}:{problem}" not in _clone_tokens_warned:
+                _clone_tokens_warned.add(f"{number}:{problem}")
+                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+            continue
+        taken.add(token)
+        pairs.append((name, token))
+    return pairs
+
+
+async def _clone_consumer(conn: HTTPConnection) -> str | None:
+    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    route = f"{conn.scope.get('method', '')} {conn.url.path}"
+    tokens = _clone_tokens()
+    if not tokens:
+        if _clone_insecure():
+            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
+            return None
+        raise StarletteHTTPException(
+            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+        )
+    header = conn.headers.get("authorization")
+    consumer = None
+    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    if consumer is None:
+        logger.warning("clone_route_refused", route=route)
+        raise StarletteHTTPException(
+            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
+        )
+    logger.info("clone_route_call", consumer=consumer, route=route)
+    return consumer
+
+
+# ── end of the clone routes' guard ───────────────────────────────────────────
+
+
+@app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
     reference_text: str = Form(""),
     companion_id: str = Form(...),
     voice_name: str = Form(""),
+    consumer: str | None = Depends(_clone_consumer),
 ):
     """Compute XTTS conditioning latents from one or more reference clips.
 
@@ -1946,7 +2274,7 @@ async def clone_voice(
     """
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     clips = audio if isinstance(audio, list) else [audio]
@@ -1956,6 +2284,7 @@ async def clone_voice(
         return JSONResponse(status_code=413, content={"error": f"At most {MAX_CLIPS} clips per request"})
 
     raw_paths: list[str] = []
+    proc_paths: list[str] = []
     latent_paths: list[str] = []  # what we feed to XTTS (preprocessed when enabled)
     reports: list[dict] = []
     try:
@@ -1963,40 +2292,62 @@ async def clone_voice(
             await _save_clips(clips, raw_paths)
         except _ClipTooLarge as exc:
             return JSONResponse(status_code=413, content={"error": str(exc)})
+
+        def _owned_now() -> bool:
+            with _clone_write_lock(companion_id):
+                return _owned_by_another(companion_id, consumer)
+
+        # Early, once the upload is known to be in bounds: another consumer's id costs no preprocessing or GPU
+        # time. _store checks again under the lock.
+        if await asyncio.to_thread(_owned_now):
+            return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
         total_duration = 0.0
-        measured = False  # some clip's duration is known (even if it is 0 s of speech)
+        unmeasured = False  # some clip going to the model has no known duration
         for clip, raw_path in zip(clips, raw_paths):
             if PREPROCESS:
                 try:
                     proc_path, report = await asyncio.to_thread(_preprocess_clip, raw_path)
+                    proc_paths.append(proc_path)
                     report["name"] = clip.filename
-                    latent_paths.append(proc_path)
                     reports.append(report)
+                    if _no_usable_speech(report):
+                        # Its embedding would be averaged into the clone's, and its length is not speech.
+                        report["warnings"].append("skipped_no_speech")
+                        logger.warning("clip_skipped_no_speech", name=clip.filename)
+                        continue
+                    latent_paths.append(proc_path)
                     total_duration += report.get("kept_seconds") or 0.0
-                    measured = measured or report.get("kept_seconds") is not None
+                    unmeasured = unmeasured or report.get("kept_seconds") is None
                     continue
                 except Exception as exc:
                     logger.warning("clip_preprocess_failed", name=clip.filename, error=str(exc))
-                    reports.append({"name": clip.filename, "warnings": [f"preprocess_failed:{exc}"], "applied": []})
-                    # fall through to use the raw clip
+                    # Fall through to use the raw clip, as with XTTS_PREPROCESS=0, and say so: it was neither
+                    # standardised nor checked for speech.
+                    warnings = [f"preprocess_failed:{exc}", "used_unprocessed"]
+                    reports.append({"name": clip.filename, "warnings": warnings, "applied": []})
 
             latent_paths.append(raw_path)
             dur = await asyncio.to_thread(_audio_duration, raw_path)
             total_duration += dur or 0.0
-            measured = measured or dur is not None
+            unmeasured = unmeasured or dur is None
 
-        # Nothing measured means no clip could be probed (e.g. exotic container);
-        # let get_conditioning_latents be the real arbiter then. A measured total
-        # of 0 is different: preprocessing found no speech in any clip.
-        if measured and total_duration < 3.0:
+        # A clip that could not be probed (e.g. an exotic container) may hold any
+        # amount of speech, so the minimum applies only when every clip going to
+        # the model was measured; otherwise get_conditioning_latents is the real
+        # arbiter. No clips left is different: preprocessing found no speech in
+        # any of them.
+        if not latent_paths or (not unmeasured and total_duration < 3.0):
             return JSONResponse(
                 status_code=422,
-                content={"error": "Usable speech totals under 3 seconds after preprocessing (6+ recommended)"},
+                content={
+                    "error": "Usable speech totals under 3 seconds after preprocessing (6+ recommended)",
+                    "clips": reports,
+                },
             )
 
         try:
             async with _mgr.lease():
-                gpt_cond_latent, speaker_embedding = await asyncio.to_thread(
+                gpt_cond_latent, speaker_embedding = await _thread(
                     _conditioning_latents, latent_paths
                 )
         except GpuUnavailable:
@@ -2007,48 +2358,42 @@ async def clone_voice(
                 return refused
             raise
     finally:
-        for path in set(raw_paths + latent_paths):
+        for path in raw_paths + proc_paths:
             try:
                 os.unlink(path)
             except OSError:
                 pass
 
-    import torch
-
     prompt = {
         "gpt_cond_latent": gpt_cond_latent.detach().cpu(),
         "speaker_embedding": speaker_embedding.detach().cpu(),
     }
-    buf = io.BytesIO()
-    torch.save(prompt, buf)
-    prompt_bytes = buf.getvalue()
-
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    await asyncio.to_thread(_upload_to_s3, prompt_bytes, s3_key, "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
         "name": voice_name or companion_id,
-        "num_clips": len(clips),
+        "num_clips": len(latent_paths),  # the clips used
         "total_seconds": round(total_duration, 2),
         "preprocessed": PREPROCESS,
+        "owner": consumer,
         "created_at": time.time(),
     }
-    meta_key = f"voice_clones/{companion_id}/meta.json"
-    await asyncio.to_thread(
-        _upload_to_s3, json.dumps(meta).encode("utf-8"), meta_key, "application/json"
-    )
 
-    with _clone_cache_lock:
-        _clone_cache[s3_key] = prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+    def _store() -> bool:
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                return False  # another consumer's clone: never overwritten, never taken over
+            _store_clone(companion_id, prompt, meta)
+            return True
+
+    if not await asyncio.to_thread(_store):
+        return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
 
     logger.info(
         "voice_cloned",
         companion_id=companion_id,
-        clips=len(clips),
+        clips=len(latent_paths),
         duration=round(total_duration, 2),
         s3_key=s3_key,
     )
@@ -2115,6 +2460,9 @@ _LEGACY_ARCHIVE_PROMPT = "prompt.pt"
 _ARCHIVE_FORMAT = "xtts-clone"
 _ARCHIVE_FORMAT_VERSION = "1"
 _LATENT_KEYS = ("gpt_cond_latent", "speaker_embedding")
+_GPT_LATENT_DIM = 1024
+_SPEAKER_EMBEDDING_DIM = 512
+_MAX_GPT_LATENT_LEN = 1024  # the perceiver resampler makes 32
 
 
 def _to_array(tensor):
@@ -2149,7 +2497,7 @@ def _safetensors_metadata(data: bytes) -> dict:
         raise ValueError("prompt.safetensors has a malformed header")
     try:
         header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"prompt.safetensors has a malformed header: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError("prompt.safetensors has a malformed header")
@@ -2175,11 +2523,27 @@ def _prompt_from_safetensors(data: bytes) -> dict:
         raise ValueError(f"Invalid prompt.safetensors: {exc}") from exc
     if not all(k in arrays for k in _LATENT_KEYS):
         raise ValueError("prompt.safetensors must contain gpt_cond_latent and speaker_embedding")
+    latents = {}
     for k in _LATENT_KEYS:
         a = arrays[k]
-        if not (a.dtype.kind == "f" and a.size > 0 and np.isfinite(a).all()):
+        if not (a.dtype.kind == "f" and a.size > 0):
             raise ValueError("prompt.safetensors latents must be non-empty, finite float tensors")
-    return {k: _from_array(arrays[k].astype(np.float32)) for k in _LATENT_KEYS}
+        # Finite as stored (float32), not as uploaded: a float64 past float32's range becomes infinity in the cast.
+        with np.errstate(over="ignore"):
+            latents[k] = a.astype(np.float32)
+        if not np.isfinite(latents[k]).all():
+            raise ValueError("prompt.safetensors latents must be non-empty, finite float tensors")
+    # XTTS-v2's shapes, so a broken clone fails here rather than in inference() on every request.
+    gpt, spk = latents["gpt_cond_latent"], latents["speaker_embedding"]
+    if spk.shape != (1, _SPEAKER_EMBEDDING_DIM, 1):
+        raise ValueError(f"prompt.safetensors speaker_embedding must be shaped (1, {_SPEAKER_EMBEDDING_DIM}, 1)")
+    if not (gpt.ndim == 3 and gpt.shape[0] == 1 and gpt.shape[2] == _GPT_LATENT_DIM
+            and gpt.shape[1] <= _MAX_GPT_LATENT_LEN):
+        raise ValueError(
+            f"prompt.safetensors gpt_cond_latent must be shaped (1, T, {_GPT_LATENT_DIM}) "
+            f"with T at most {_MAX_GPT_LATENT_LEN}"
+        )
+    return {k: _from_array(latents[k]) for k in _LATENT_KEYS}
 
 
 def _build_clone_zip(companion_id: str) -> bytes:
@@ -2214,13 +2578,20 @@ def _build_clone_zip(companion_id: str) -> bytes:
     return zip_buf.getvalue()
 
 
-@app.get("/clones/{companion_id}/download")
-async def download_clone(companion_id: str):
-    """Download a clone's latents + metadata sidecar as a zip."""
+@app.get("/clones/{companion_id}/download", dependencies=[Depends(_clone_consumer)])
+async def download_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Download a clone's latents + metadata sidecar as a zip. Another consumer's clone is a 404."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
+
+    def _download() -> bytes:
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            return _build_clone_zip(companion_id)
+
     try:
-        data = await asyncio.to_thread(_build_clone_zip, companion_id)
+        data = await asyncio.to_thread(_download)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2268,14 +2639,20 @@ def _delete_clone(companion_id: str) -> int:
     return deleted
 
 
-@app.delete("/clones/{companion_id}")
-async def delete_clone(companion_id: str):
-    """Permanently delete a stored voice clone (prompt.pt + meta.json) from S3.
+@app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
+async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Permanently delete a stored voice clone (prompt.pt + meta.json) from S3. Another consumer's clone is a 404.
     A partial delete (some objects refused by S3) is a 500, never ``deleted``."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     try:
-        objects = await asyncio.to_thread(_delete_clone, companion_id)
+        def _delete() -> int:
+            with _clone_write_lock(companion_id):
+                if _owned_by_another(companion_id, consumer):
+                    raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+                return _delete_clone(companion_id)
+
+        objects = await asyncio.to_thread(_delete)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2308,16 +2685,33 @@ class CloneExistsError(Exception):
 def _read_member(z, name: str, limit: int) -> bytes:
     """Read one archive member, refusing it past ``limit`` bytes by its declared
     size and by what decompression actually yields (a header can lie)."""
-    if z.getinfo(name).file_size > limit:
+    import zipfile
+
+    info = z.getinfo(name)
+    if info.file_size > limit:
         raise ValueError(f"{name} is unexpectedly large")
-    with z.open(name) as f:
-        data = f.read(limit + 1)
+    # zipfile reads a deflated member only as far as it is asked to (limit + 1 below), but it can't bound reading a
+    # bzip2, LZMA or zstd one, so the cap would not hold for those. This engine's own archives are deflated.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError(
+            f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+            "(only stored and deflated members are read)"
+        )
+    try:
+        with z.open(name) as f:
+            data = f.read(limit + 1)
+    except Exception as exc:
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
+        raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
     if len(data) > limit:
         raise ValueError(f"{name} is unexpectedly large")
     return data
 
 
-def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False) -> dict:
+def _import_clone(
+    zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False, owner: str | None = None
+) -> dict:
     """Validate and store a clone archive (prompt.safetensors [+ meta.json]).
 
     The uploaded prompt is parsed by safetensors only and re-serialised from the validated tensors, so the stored
@@ -2327,15 +2721,14 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
 
     The target id comes from the override, else the archive's metadata, so an
     existing clone under it is never replaced unless ``replace`` is true
-    (``CloneExistsError`` otherwise).
+    (``CloneExistsError`` otherwise), and never when another consumer owns it
+    (``FileNotFoundError``, whatever ``replace`` says).
     """
     import zipfile
 
-    import torch
-
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    except zipfile.BadZipFile as exc:
+    except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
         raise ValueError(f"Not a valid zip archive: {exc}") from exc
 
     names = z.namelist()
@@ -2362,66 +2755,72 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
         meta_raw = _read_member(z, meta_name, _MAX_META_BYTES)  # oversized: ValueError → 422
         try:
             src_meta = json.loads(meta_raw.decode("utf-8"))
-        except (ValueError, json.JSONDecodeError):
+        except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
             src_meta = {}
         if not isinstance(src_meta, dict):
             src_meta = {}
 
     def _text(value) -> str:
-        return value.strip() if isinstance(value, str) else ""
+        # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
+        return value.encode("utf-8", "ignore").decode("utf-8").strip() if isinstance(value, str) else ""
+
+    def _number(value, high: int):
+        # Compared, not converted: a JSON integer can be too large for a float, and NaN fails the comparison.
+        valid = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= high
+        return value if valid else 0
+
+    num_clips = _number(src_meta.get("num_clips"), 1000)
 
     companion_id = _text(companion_override) or _text(src_meta.get("companion_id"))
     companion_id = _slug_id(companion_id or _text(name_override) or _text(src_meta.get("name")) or "imported-voice")
     if not _COMPANION_ID_RE.fullmatch(companion_id):  # _slug_id guarantees it; belt and braces
         raise ValueError(_COMPANION_ID_ERROR)
-    if not replace and _s3_object_exists(f"voice_clones/{companion_id}/prompt.pt"):
-        raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
 
-    buf = io.BytesIO()
-    torch.save(prompt, buf)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
-        "name": name_override or src_meta.get("name") or companion_id,
-        "num_clips": src_meta.get("num_clips", 0),
-        "total_seconds": src_meta.get("total_seconds", 0),
+        "name": _text(name_override) or _text(src_meta.get("name")) or companion_id,
+        "num_clips": num_clips if isinstance(num_clips, int) else 0,
+        "total_seconds": float(_number(src_meta.get("total_seconds"), 86400)),
         "imported": True,
+        "owner": owner,
         "created_at": time.time(),
     }
-    _upload_to_s3(json.dumps(meta).encode("utf-8"), f"voice_clones/{companion_id}/meta.json", "application/json")
-
-    with _clone_cache_lock:
-        _clone_cache[s3_key] = prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+    with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, owner):
+            raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+        if not replace and _s3_object_exists(s3_key):
+            raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
+        _store_clone(companion_id, prompt, meta)
 
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}
 
 
-@app.post("/clones/import")
+@app.post("/clones/import", dependencies=[Depends(_clone_consumer)])
 async def import_clone(
     archive: UploadFile = File(...),
     voice_name: str = Form(""),
     companion_id: str = Form(""),
     replace: bool = Form(False),
+    consumer: str | None = Depends(_clone_consumer),
 ):
     """Import a previously downloaded voice archive (prompt.safetensors + meta.json zip).
 
-    409 when the target id already has a clone, unless ``replace`` is true; 413
-    for an archive over ``_MAX_ARCHIVE_BYTES``."""
+    409 when the target id already has a clone, unless ``replace`` is true; 404 when another consumer owns it,
+    whatever ``replace`` says; 413 for an archive over ``_MAX_ARCHIVE_BYTES``."""
     if archive.size is not None and archive.size > _MAX_ARCHIVE_BYTES:
         return JSONResponse(status_code=413, content={"error": f"Archive is larger than {_MAX_ARCHIVE_BYTES} bytes"})
     data = await archive.read(_MAX_ARCHIVE_BYTES + 1)
     if len(data) > _MAX_ARCHIVE_BYTES:
         return JSONResponse(status_code=413, content={"error": f"Archive is larger than {_MAX_ARCHIVE_BYTES} bytes"})
     try:
-        meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace)
+        meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
+    except FileNotFoundError as exc:  # another consumer's clone
+        return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
@@ -2436,7 +2835,7 @@ async def import_clone(
 @app.get("/speakers")
 async def list_speakers():
     """List built-in XTTS studio speakers."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     async with _mgr.lease():
@@ -2452,14 +2851,12 @@ async def list_speakers():
 # ── GET /health ───────────────────────────────────────────────────────────────
 
 
-@app.get("/health")
-async def health():
-    if _mgr.state == TTSState.LOADING:
-        return JSONResponse(status_code=503, content={"status": "loading"})
-    body = {
-        "status": "ok",
+async def _health_fields() -> dict:
+    """XTTS's own ``/health`` fields, beside ServiceHealth's."""
+    return {
         "engine": "xtts-v2",
-        "capabilities": ["tts"],  # the echo contracts this engine serves (docs/api.md)
+        "languages": sorted(set(ISO_TO_XTTS.values())),
+        "honoured_fields": list(HONOURED_FIELDS),
         "model": XTTS_MODEL,
         "device": DEVICE,
         "model_state": _mgr.state.value,
@@ -2471,42 +2868,96 @@ async def health():
         "weights": _mgr.weights,
         "image": await asyncio.to_thread(_image),
     }
+
+
+async def _health_unready() -> Optional[dict]:
+    """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
+    model loads, and the engine's fields with ``"status": "gpu_error"`` after a fatal CUDA error (that fails the
+    container healthcheck, so the worker is recycled; argus-proof reads it as "needs a restart"). These are the
+    bodies XTTS has always sent, not ServiceHealth. A fault is never cleared, so it wins over a later load: a worker
+    whose GPU died must read as "needs a restart", not as one to wait for."""
     if _gpu_fault is not None:
-        # A fatal CUDA error: fail the container healthcheck so the worker is recycled.
-        body["status"] = "gpu_error"
-        body["error"] = _gpu_fault
-        return JSONResponse(status_code=503, content=body)
-    return body
+        try:
+            fields = await _health_fields()
+        except Exception as exc:
+            # The fields read the device the fault broke. A failure there must not turn this 503 into a bodiless
+            # 500: argus-proof reads "gpu_error" and the fault. What needs no device is still sent.
+            logger.warning("xtts_health_fields_failed", error=str(exc))
+            fields = {
+                "engine": "xtts-v2",
+                "languages": sorted(set(ISO_TO_XTTS.values())),
+                "honoured_fields": list(HONOURED_FIELDS),
+                "model": XTTS_MODEL,
+                "device": DEVICE,
+            }
+        return {"status": "gpu_error", "capabilities": ["tts"], **fields, "error": _gpu_fault}
+    if _mgr.state == ModelState.LOADING:
+        return {"status": "loading"}
+    return None
+
+
+async def _model_check() -> DependencyCheck:
+    """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
+    failed = _mgr.state == ModelState.ERROR
+    return DependencyCheck(ok=not failed, detail="error" if failed else None)
+
+
+class _UnreadyHealth:
+    """Answers ``GET /health`` with the engine's own ``503`` while it cannot serve (``_health_unready``); every
+    other request, and ``/health`` while it serves, goes on to the app. Pure ASGI, so streams are not buffered."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/health":
+            body = await _health_unready()
+            if body is not None:
+                response = JSONResponse(body, status_code=503, headers={"Cache-Control": "no-store"})
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# GET /health is argus-cortex's ServiceHealth (service, version, status, started_at, capabilities, checks, build,
+# peer) with ResidentHealth's fields and the engine's own beside it. No readiness=: the 503s stay the ones above,
+# which argus-proof and the container healthcheck read. The check only reads state, so it is not cached.
+app.add_middleware(_UnreadyHealth)
+install_health(
+    app,
+    service="argus-echo",
+    version=ECHO_VERSION,
+    build=ECHO_REVISION,
+    capabilities=["tts"],  # the echo contracts this engine serves (docs/api.md)
+    checks={"model": _model_check},
+    extra=_health_fields,
+    check_ttl_s=0,
+)
 
 
 # ── Resident contract (argus-iris argus-http adapter) ─────────────────────────
 # /health carries a ``gpu`` block (loaded, model_state, idle_s, free_vram_mb),
 # POST /admin/evict demotes to CPU, /admin/unload frees the model, /admin/wake
 # preloads it. The admin routes need ``Authorization: Bearer <ARGUS_ADMIN_TOKEN>``.
-# They fail closed: with the token unset they answer 503, unless
-# ARGUS_ADMIN_INSECURE=1 explicitly opens them (local dev only). Same rule as tts_server.
+# They fail closed: with the token unset they answer 503 (see _require_admin below).
 
 
-# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's bearer). With the
-# token unset the routes are closed (503), unless ARGUS_ADMIN_INSECURE=1 opens them for local
-# development. The same rule holds on every argus-echo engine. Read per request, so rotating
-# the token needs no restart.
-def _admin_insecure() -> bool:
-    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's admin_bearer). With the token unset the
+# routes are closed (503) unless the suite's one dev opt-out applies: ARGUS_ADMIN_INSECURE is exactly 1, the server
+# listens on loopback (UVICORN_HOST; unset counts as every interface, which is what the image sets) and
+# ARGUS_PUBLISHED_BIND is set and loopback. It never applies in a container. A set token always wins. All of it is
+# read per request, so rotating the token needs no restart. The same rule holds on every argus-echo engine.
+def _listen_host() -> str:
+    return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 
-_admin_closed = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=False)
-_admin_open = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
-
-
-async def _require_admin(conn: HTTPConnection) -> None:
-    await (_admin_open if _admin_insecure() else _admin_closed)(conn)
+_require_admin = admin_bearer(listen_host=_listen_host)
 
 
 if not os.environ.get("ARGUS_ADMIN_TOKEN", "").strip():
     logger.warning(
         "admin_token_unset",
-        admin_routes="open (ARGUS_ADMIN_INSECURE)" if _admin_insecure() else "refused with 503",
+        admin_routes="open (ARGUS_ADMIN_INSECURE)" if admin_insecure_refusal(_listen_host()) is None else "refused with 503",
         hint="set ARGUS_ADMIN_TOKEN to the suite's shared value",
     )
 
@@ -2534,7 +2985,7 @@ def _resident_gpu() -> dict:
         # The process holds a CUDA context (a few hundred MB that torch can't see or free; only a restart returns it).
         # With the model off the GPU, reserved_mb is ~0 and the context is what iris measures as left (#22).
         "cuda_context": context,
-        "loaded": _mgr.state in (TTSState.CPU, TTSState.GPU),
+        "loaded": _mgr.state in (ModelState.CPU, ModelState.GPU),
         "model_state": _mgr.state.value,
         "idle_s": _idle_s(),
         "free_vram_mb": _free_vram_mb(),
@@ -2565,7 +3016,7 @@ async def admin_evict():
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
     """Fully unload the model from memory (GPU + CPU). A loaded checkpoint is dropped too: the next load is stock."""
-    was_loaded = _mgr.state in (TTSState.CPU, TTSState.GPU)
+    was_loaded = _mgr.state in (ModelState.CPU, ModelState.GPU)
     if not await _mgr.unload(to_stock=True):
         return JSONResponse(
             status_code=409,

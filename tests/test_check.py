@@ -12,11 +12,14 @@ from argus_echo.check import check
 from argus_echo.cli import app
 from argus_echo.contract import (
     SEED_MAX,
+    SPEED_MAX,
+    SPEED_MIN,
     LoadCheckpointRequest,
     StreamFormat,
     SynthesiseRequest,
     SynthesiseResponse,
     Weights,
+    effective_speed,
     stream_identity,
     weights_fingerprint,
 )
@@ -63,6 +66,74 @@ def test_health_that_is_not_resident_health_fails() -> None:
     report = check("http://e", transport=engine(health={"status": "ok"}))
     assert not report.ok
     assert "ResidentHealth" in report.findings[0].detail
+
+
+# What an engine on argus-cortex 0.16 adds to /health: ServiceHealth's fields beside the ones above.
+SERVICE = {
+    "service_version": "1.1",
+    "service": "argus-echo",
+    "version": "0.4.0",
+    "status": "ok",
+    "started_at": "2026-11-23T10:00:00Z",
+    "wire": {},
+    "capabilities": ["tts"],
+    "checks": {"model": {"ok": True, "detail": None, "latency_ms": 0.1, "required": True}},
+    "read_only": False,
+    "build": "abc123",
+    "peer": "miso",
+}
+
+
+def _finding(report, name: str):
+    return next((f for f in report.findings if f.name == name), None)
+
+
+def test_a_service_health_body_passes_and_names_the_service() -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, **SERVICE}))
+    assert report.ok, report.findings
+    assert _finding(report, "service").detail == "argus-echo 0.4.0 status=ok peer=miso"
+    assert "capabilities=tts" in _finding(report, "GET /health").detail
+
+
+def test_a_degraded_engine_passes_and_names_the_failed_check() -> None:
+    failed = {"model": {"ok": False, "detail": "error", "required": True}}
+    health = {**HEALTH, **SERVICE, "status": "degraded", "model_state": "error", "checks": failed}
+    report = check("http://e", transport=engine(health=health))
+    assert report.ok, report.findings  # the contract is served; whether the model loaded is not a contract check
+    assert _finding(report, "service").detail.endswith("status=degraded peer=miso; failed checks: model")
+
+
+def test_an_engine_from_before_service_health_is_not_failed_for_it() -> None:
+    report = check("http://e", transport=engine())
+    assert report.ok and _finding(report, "service") is None
+
+
+def test_a_malformed_service_health_fails() -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, **SERVICE, "status": "loading"}))
+    assert not report.ok
+    assert _finding(report, "service").detail.startswith("not argus-cortex ServiceHealth: status")
+
+
+def test_languages_and_honoured_fields_are_reported() -> None:
+    support = {"languages": ["en"], "honoured_fields": ["voice_clone_id", "seed"]}
+    report = check("http://e", transport=engine(health={**HEALTH, **support}))
+    assert report.ok, report.findings
+    assert _finding(report, "support").detail == "languages=en; honoured_fields=voice_clone_id,seed"
+
+
+def test_an_engine_from_before_languages_is_not_failed_for_it() -> None:
+    report = check("http://e", transport=engine())
+    assert report.ok and _finding(report, "support") is None
+
+
+@pytest.mark.parametrize(
+    "support",
+    [{"languages": "en"}, {"languages": []}, {"languages": ["en", ""]}, {"honoured_fields": [1]}],
+)
+def test_malformed_languages_or_honoured_fields_fail(support) -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, **support}))
+    assert not report.ok
+    assert not _finding(report, "support").ok
 
 
 def test_engine_without_clone_list_is_not_a_failure() -> None:
@@ -171,6 +242,13 @@ def test_seed_is_optional_and_bounded() -> None:
             SynthesiseRequest(text="hi", seed=bad)
 
 
+def test_speed_range_is_groks_and_clamped() -> None:
+    assert (SPEED_MIN, SPEED_MAX) == (0.7, 1.5)
+    for value, want in ((None, 1.0), (0, 1.0), (-1, 1.0), (float("nan"), 1.0), (1.2, 1.2), (0.1, 0.7), (9, 1.5)):
+        assert effective_speed(value) == want, value
+    assert SynthesiseRequest(text="hi", speed=3).speed == 3  # accepted; the engine clamps it
+
+
 def test_load_and_weights_models() -> None:
     assert LoadCheckpointRequest(checkpoint=None).checkpoint is None
     with pytest.raises(ValidationError):
@@ -260,3 +338,57 @@ def test_speak_reports_the_streams_weights() -> None:
 def test_synthesise_response_model() -> None:
     body = {"audio_url": "u", "seed": 1, "model": "base", "checkpoint": None, "weights_fingerprint": BASE_FP, "x": 1}
     assert SynthesiseResponse.model_validate(body).weights_fingerprint == BASE_FP
+
+
+def _token_gated_engine(seen: dict[str, str | None]) -> httpx.MockTransport:
+    """An engine whose synthesis needs a bearer token (Grok); records the Authorization header each path was sent."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen[path] = request.headers.get("authorization")
+        if path == "/health":
+            return httpx.Response(200, json=HEALTH)
+        if path == "/speakers":
+            return httpx.Response(200, json={"speakers": []})
+        if path == "/clones":
+            return httpx.Response(200, json={"clones": []})
+        if seen[path] != "Bearer consumer-token-0123456789":
+            return httpx.Response(401, json={"detail": "a consumer's bearer token is required"})
+        return httpx.Response(200, headers=STREAM_HEADERS, content=PCM)
+
+    return httpx.MockTransport(handler)
+
+
+def test_speak_sends_the_token_to_the_stream_and_to_nothing_else() -> None:
+    seen: dict[str, str | None] = {}
+    report = check("https://e", speak="Hello.", token="consumer-token-0123456789", transport=_token_gated_engine(seen))
+    assert report.ok, report.findings
+    assert seen.pop("/synthesise/stream") == "Bearer consumer-token-0123456789"
+    assert set(seen.values()) == {None}, seen
+
+
+def test_speak_without_a_token_says_one_is_needed() -> None:
+    report = check("http://e", speak="Hello.", transport=_token_gated_engine({}))
+    stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
+    assert not stream.ok and "HTTP 401" in stream.detail and "--token" in stream.detail
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed", "sent"),
+    [
+        ("http://grok.lan:8145", "", False),
+        ("http://grok.lan:8145", "grok.lan:8145", True),
+        ("http://127.0.0.1:8145", "", True),
+        ("https://grok.example", "", True),
+    ],
+)
+def test_the_token_never_crosses_plain_http_to_a_host_nobody_allowed(monkeypatch, url, allowed, sent) -> None:
+    monkeypatch.setenv("ARGUS_ENV_FILE", "off")
+    monkeypatch.setenv("ARGUS_PLAIN_HTTP_KEY_HOSTS", allowed)
+    seen: dict[str, str | None] = {}
+    report = check(url, speak="Hello.", token="consumer-token-0123456789", transport=_token_gated_engine(seen))
+    stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
+    assert stream.ok is sent, stream.detail
+    assert ("/synthesise/stream" in seen) is sent
+    if not sent:
+        assert "plain http" in stream.detail and "consumer-token" not in stream.detail

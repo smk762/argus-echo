@@ -1,13 +1,18 @@
 """The Whisper engine with a fake model and a fake VAD: no weights, no GPU, no faster-whisper."""
 
+import ast
 import asyncio
 import io
 import json
 import os
-import sys
+import secrets
 import shutil
 import subprocess
+import sys
+import threading
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -15,11 +20,11 @@ import soundfile as sf
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import stt_server  # noqa: E402
 from argus_cortex.gpu_wire import ResidentHealth  # noqa: E402
+from argus_cortex.service import ServiceHealth  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
-
-import stt_server  # noqa: E402
 
 
 class FakeBackend:
@@ -188,8 +193,9 @@ class TranscribeTest(EngineTest):
         self.assertEqual(r.status_code, 413)
 
     def test_busy_is_503_with_retry_after(self):
-        with mock.patch.object(stt_server, "_slots", asyncio.Semaphore(0)), mock.patch.object(
-            stt_server, "QUEUE_TIMEOUT_S", 0.01
+        with (
+            mock.patch.object(stt_server, "_slots", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
         ):
             r = self.post()
         self.assertEqual(r.status_code, 503)
@@ -197,9 +203,11 @@ class TranscribeTest(EngineTest):
 
     def test_a_full_decode_intake_is_503_and_decodes_nothing(self):
         # Shared with /transcriptions: at most STT_MAX_DECODES decodes (maybe ffmpeg processes) at once.
-        with mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)), mock.patch.object(
-            stt_server, "QUEUE_TIMEOUT_S", 0.01
-        ), mock.patch.object(stt_server, "decode_audio_bytes") as dec:
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
+            mock.patch.object(stt_server, "decode_audio_bytes") as dec,
+        ):
             r = self.post()
         self.assertEqual(r.status_code, 503)
         self.assertIn("Retry-After", r.headers)
@@ -207,9 +215,25 @@ class TranscribeTest(EngineTest):
         dec.assert_not_called()
         self.assertEqual(FakeBackend.instances, [])
 
+    def test_a_full_decode_intake_is_503_before_the_upload_is_read_into_memory(self):
+        # read_upload holds up to STT_MAX_UPLOAD_BYTES per request: it is bounded by the same permits as the decode.
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(0)),
+            mock.patch.object(stt_server, "QUEUE_TIMEOUT_S", 0.01),
+            mock.patch.object(stt_server, "read_upload") as read,
+        ):
+            r = self.post()
+        self.assertEqual(r.status_code, 503)
+        self.assertIn("decode", r.json()["error"])
+        read.assert_not_called()
+
     def test_the_decode_slot_is_given_back(self):
-        with mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)):
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)),
+            mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 40_000),
+        ):
             self.assertEqual(self.post(b"not audio at all").status_code, 400)
+            self.assertEqual(self.post(wav(seconds=2.0)).status_code, 413)  # refused by read_upload, slot returned
             self.assertEqual(self.post().status_code, 200)
 
     def test_model_load_failure_is_503(self):
@@ -220,7 +244,21 @@ class TranscribeTest(EngineTest):
         with mock.patch.object(stt_server, "backend_factory", Broken):
             r = self.post()
         self.assertEqual(r.status_code, 503)
-        self.assertEqual(stt_server.mgr.state, stt_server.State.ERROR)
+        self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
+
+    def test_a_failed_load_is_freed_before_the_retry(self):
+        class BrokenOnce(FakeBackend):
+            def load(self):
+                super().load()
+                if len(FakeBackend.instances) == 1:
+                    raise RuntimeError("CUDA failed with error out of memory")
+
+        with mock.patch.object(stt_server, "backend_factory", BrokenOnce):
+            self.assertEqual(self.post().status_code, 503)
+            self.assertEqual(self.post().status_code, 200, "the retry loads a fresh backend")
+        failed, fresh = FakeBackend.instances
+        self.assertEqual(failed.events, ["load", "free"])
+        self.assertEqual(fresh.events, ["load"])
 
 
 class HealthTest(EngineTest):
@@ -232,16 +270,71 @@ class HealthTest(EngineTest):
         self.assertEqual(body["model_state"], "unloaded")
         self.assertEqual(FakeBackend.instances, [])  # health loads nothing
 
+    def test_health_is_service_health_and_keeps_every_earlier_field(self):
+        body = self.client.get("/health").json()
+        health = ServiceHealth.model_validate(body)
+        self.assertEqual((health.service, health.status, health.capability_names), ("argus-echo", "ok", ("stt",)))
+        self.assertIs(body["checks"]["model"]["ok"], True)
+        before = {
+            "status",
+            "engine",
+            "model",
+            "revision",
+            "device",
+            "compute_type",
+            "capabilities",
+            "model_state",
+            "busy",
+            "idle_s",
+            "keep_alive_gpu",
+            "keep_alive_cpu",
+            "streams",
+            "gpu",
+            "image",
+        }
+        self.assertLessEqual(before, set(body))  # what clients read before it was a ServiceHealth
+        self.assertIs(body["busy"], False)  # ResidentHealth's fields stay top-level
+
+    def test_health_lists_the_languages_whisper_accepts(self):
+        languages = self.client.get("/health").json()["languages"]
+        self.assertEqual(languages, sorted(languages))
+        self.assertLessEqual({"en", "de", "zh", "yue"}, set(languages))
+        for code in languages:
+            self.assertEqual(stt_server.normalise_language(code), code)
+
+    def test_loading_is_still_503_with_the_body_it_always_had(self):
+        with mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.LOADING):
+            r = self.client.get("/health")
+        self.assertEqual((r.status_code, r.json()), (503, {"status": "loading"}))
+
+    def test_a_failed_load_is_degraded_and_still_200_with_its_error(self):
+        with (
+            mock.patch.object(stt_server.mgr, "state", stt_server.ModelState.ERROR),
+            mock.patch.object(stt_server.mgr, "error", "load failed"),
+        ):
+            r = self.client.get("/health")
+        self.assertEqual(r.status_code, 200)  # argus-iris raises on anything else
+        body = r.json()
+        self.assertEqual((body["status"], body["model_state"], body["error"]), ("degraded", "error", "load failed"))
+        self.assertIs(body["checks"]["model"]["ok"], False)
+
     def test_health_reports_the_image_and_runtime_libraries(self):
         import importlib.metadata
 
-        versions = {"faster-whisper": "1.2.1", "ctranslate2": "4.9.0", "nvidia-cublas-cu12": "12.4.5.8",
-                    "nvidia-cudnn-cu12": "9.1.0.70", "numpy": "2.4.6"}
+        versions = {
+            "faster-whisper": "1.2.1",
+            "ctranslate2": "4.9.0",
+            "nvidia-cublas-cu12": "12.4.5.8",
+            "nvidia-cudnn-cu12": "9.1.0.70",
+            "numpy": "2.4.6",
+        }
         stt_server._runtime.cache_clear()
         self.addCleanup(stt_server._runtime.cache_clear)
-        with mock.patch.object(importlib.metadata, "version", lambda name: versions[name]), \
-                mock.patch.object(stt_server, "ECHO_VERSION", "0.3.0"), \
-                mock.patch.object(stt_server, "ECHO_REVISION", "abc"):
+        with (
+            mock.patch.object(importlib.metadata, "version", lambda name: versions[name]),
+            mock.patch.object(stt_server, "ECHO_VERSION", "0.3.0"),
+            mock.patch.object(stt_server, "ECHO_REVISION", "abc"),
+        ):
             image = self.client.get("/health").json()["image"]
         self.assertEqual((image["version"], image["revision"]), ("0.3.0", "abc"))
         self.assertEqual(image["runtime"], {"python": image["runtime"]["python"], **versions})
@@ -254,16 +347,52 @@ class LifecycleTest(EngineTest):
             m.keep_alive_gpu = m.keep_alive_cpu = -1  # no timers
             with mock.patch.object(stt_server, "DEVICE", "cuda"):
                 async with m.lease():
-                    self.assertEqual(m.state, stt_server.State.GPU)
+                    self.assertEqual(m.state, stt_server.ModelState.GPU)
                     self.assertFalse(await m.evict())  # a held lease defers it
                     self.assertFalse(await m.unload())
                 self.assertTrue(await m.evict())
-                self.assertEqual(m.state, stt_server.State.CPU)
+                self.assertEqual(m.state, stt_server.ModelState.CPU)
                 await m.ensure_loaded()
-                self.assertEqual(m.state, stt_server.State.GPU)
+                self.assertEqual(m.state, stt_server.ModelState.GPU)
                 self.assertTrue(await m.unload())
             self.assertEqual(self.backend.events, ["load", "to_cpu", "to_device", "free"])
-            self.assertEqual(m.state, stt_server.State.UNLOADED)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
+
+        asyncio.run(go())
+
+    def test_forced_unload_waits_for_leases_before_freeing(self):
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1  # no timers
+            backend = await m.acquire()
+            unload = asyncio.create_task(m.unload(force=True))
+            await asyncio.sleep(0.05)
+            # The lease still holds the backend: nothing is freed and no second backend can be built meanwhile.
+            self.assertEqual(backend.events, ["load"])
+            self.assertFalse(unload.done())
+            second = asyncio.create_task(m.acquire())
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(FakeBackend.instances), 1)
+            m.release()
+            self.assertTrue(await unload)
+            self.assertEqual(backend.events, ["load", "free"])
+            await second
+            self.assertEqual(len(FakeBackend.instances), 2)
+            m.release()
+
+        asyncio.run(go())
+
+    def test_forced_unload_frees_nothing_while_a_lease_outlives_the_wait(self):
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            backend = await m.acquire()
+            with mock.patch.object(stt_server, "FORCE_UNLOAD_WAIT_S", 0.05):
+                self.assertFalse(await m.unload(force=True))
+            self.assertEqual(backend.events, ["load"])
+            self.assertEqual(m.state, stt_server.ModelState.GPU)
+            self.assertEqual(m.active, 1)
+            m.release()
 
         asyncio.run(go())
 
@@ -275,13 +404,153 @@ class LifecycleTest(EngineTest):
                 async with m.lease():
                     pass
                 for _ in range(100):
-                    if m.state == stt_server.State.UNLOADED:
+                    if m.state == stt_server.ModelState.UNLOADED:
                         break
                     await asyncio.sleep(0.01)
-            self.assertEqual(m.state, stt_server.State.UNLOADED)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
             self.assertEqual(self.backend.events, ["load", "to_cpu", "free"])
 
         asyncio.run(go())
+
+    def test_the_eviction_loop_does_not_start_a_second_one(self):
+        def loops():
+            return [t for t in asyncio.all_tasks() if t.get_coro().__name__ == "_eviction_loop" and not t.done()]
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu, m.keep_alive_cpu = 0.01, 60  # the loop then waits out its CPU phase
+            with mock.patch.object(stt_server, "DEVICE", "cuda"):
+                async with m.lease():
+                    pass
+                for _ in range(100):
+                    if m.state == stt_server.ModelState.CPU:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.01)
+                self.assertEqual(m.state, stt_server.ModelState.CPU)
+                self.assertEqual(loops(), [m._evict_task])
+                await m.unload()
+                await asyncio.sleep(0)
+                self.assertEqual(loops(), [])
+
+        asyncio.run(go())
+
+    def test_a_cancelled_request_keeps_its_slot_and_lease_until_the_thread_ends(self):
+        started, finish = threading.Event(), threading.Event()
+
+        class Slow(FakeBackend):
+            def transcribe(self, *args, **kwargs):
+                started.set()
+                finish.wait(5)
+                return super().transcribe(*args, **kwargs)
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            request = asyncio.create_task(stt_server.run_transcription(np.zeros(1600, np.float32), 16000, None, False))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                await asyncio.sleep(0.05)
+                # The thread still runs on the backend: its slot and lease are still held, so nothing can unload it.
+                self.assertEqual(m.active, 1)
+                self.assertTrue(stt_server._slots.locked())
+                self.assertFalse(await m.unload())
+                self.assertFalse(request.done())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertEqual(m.active, 0)
+            self.assertFalse(stt_server._slots.locked())
+            self.assertEqual(len(self.backend.calls), 1)
+
+        with mock.patch.object(stt_server, "backend_factory", Slow):
+            asyncio.run(go())
+
+    def test_a_cancelled_upload_keeps_its_decode_slot_until_the_decode_thread_ends(self):
+        # Otherwise clients that hang up mid-decode run more than STT_MAX_DECODES decodes (and ffmpegs) at once.
+        from starlette.datastructures import UploadFile
+
+        started, finish = threading.Event(), threading.Event()
+        real_decode = stt_server.decode_audio_bytes
+
+        def slow_decode(data):
+            started.set()
+            finish.wait(5)
+            return real_decode(data)
+
+        async def go():
+            upload = UploadFile(io.BytesIO(wav()), filename="clip.wav")
+            request = asyncio.create_task(stt_server.transcribe(upload, None, False, None))
+            try:
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                request.cancel()
+                await asyncio.sleep(0.05)
+                self.assertTrue(stt_server._intake.locked())  # the decode still runs: its slot is still taken
+                self.assertFalse(request.done())
+            finally:
+                finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertFalse(stt_server._intake.locked())
+
+        with (
+            mock.patch.object(stt_server, "_intake", asyncio.Semaphore(1)),
+            mock.patch.object(stt_server, "decode_audio_bytes", slow_decode),
+        ):
+            asyncio.run(go())
+
+    def test_a_failing_free_still_detaches_the_backend_and_the_next_lease_builds_a_fresh_one(self):
+        class BadFree(FakeBackend):
+            def free(self):
+                super().free()
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu = m.keep_alive_cpu = -1
+            await m.ensure_loaded()
+            broken = self.backend
+            await m.unload()
+            self.assertIsNone(m.backend)
+            self.assertNotIn(m.state, (stt_server.ModelState.GPU, stt_server.ModelState.CPU))
+            async with m.lease() as backend:
+                self.assertIsNot(backend, broken)
+            self.assertEqual(len(FakeBackend.instances), 2)
+
+        with mock.patch.object(stt_server, "backend_factory", BadFree):
+            asyncio.run(go())
+
+    def test_a_failed_move_to_ram_frees_the_backend_and_the_eviction_loop_ends_cleanly(self):
+        class BadMove(FakeBackend):
+            def to_cpu(self):
+                raise RuntimeError("CUDA error: out of memory")
+
+        async def go():
+            m = stt_server.mgr
+            m.keep_alive_gpu, m.keep_alive_cpu = 0.01, 60
+            with mock.patch.object(stt_server, "DEVICE", "cuda"):
+                async with m.lease():
+                    pass
+                for _ in range(100):
+                    if "free" in self.backend.events:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.backend.events, ["load", "free"])
+            self.assertIsNone(m.backend)
+            self.assertTrue(m._evict_task.done())
+            self.assertIsNone(m._evict_task.exception())
+
+        with mock.patch.object(stt_server, "backend_factory", BadMove):
+            asyncio.run(go())
+
+
+#: The suite's dev opt-out for /admin/* (argus-cortex admin_bearer): the flag, a loopback listener, a loopback publish.
+DEV_OPT_OUT = {"ARGUS_ADMIN_INSECURE": "1", "UVICORN_HOST": "127.0.0.1", "ARGUS_PUBLISHED_BIND": "127.0.0.1"}
 
 
 class AdminAuthTest(EngineTest):
@@ -292,17 +561,120 @@ class AdminAuthTest(EngineTest):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 503, route)
 
-    def test_insecure_opens_when_token_unset(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}):
+    def test_the_dev_opt_out_opens_only_on_a_loopback_listener_published_on_loopback(self):
+        # argus-cortex's admin_bearer: the flag alone opens nothing (the image listens on every interface).
+        flag = {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1", "UVICORN_HOST": "", "ARGUS_PUBLISHED_BIND": ""}
+        loopback = {"UVICORN_HOST": "127.0.0.1", "ARGUS_PUBLISHED_BIND": "127.0.0.1"}
+        closed = (
+            flag,
+            {**flag, "UVICORN_HOST": "0.0.0.0", "ARGUS_PUBLISHED_BIND": "127.0.0.1"},
+            {**flag, "UVICORN_HOST": "127.0.0.1"},
+            {**flag, **loopback, "ARGUS_ADMIN_INSECURE": "true"},
+        )
+        for env in closed:
+            with mock.patch.dict("os.environ", env):
+                for route in self.ROUTES:
+                    self.assertEqual(self.client.post(route).status_code, 503, (route, env))
+        with mock.patch.dict("os.environ", {**flag, **loopback}):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 200, route)
 
     def test_token_required_when_set(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "s3cret"}):
+        # A fresh token each run: no credential-shaped literal in the repo for a scanner (or a person) to reuse.
+        # ARGUS_ADMIN_INSECURE is cleared too: an ambient "1" would take the open dependency instead of the
+        # fail-closed one this test is about.
+        token = secrets.token_urlsafe(16)
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token, "ARGUS_ADMIN_INSECURE": ""}):
             for route in self.ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 401, route)
-                ok = {"Authorization": "Bearer s3cret"}
+                wrong = {"Authorization": f"Bearer {token}x"}
+                self.assertEqual(self.client.post(route, headers=wrong).status_code, 401, route)
+                ok = {"Authorization": f"Bearer {token}"}
                 self.assertEqual(self.client.post(route, headers=ok).status_code, 200, route)
+
+    def test_token_wins_over_insecure(self):
+        token = secrets.token_urlsafe(16)
+        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": token, "ARGUS_ADMIN_INSECURE": "1"}):
+            for route in self.ROUTES:
+                self.assertEqual(self.client.post(route).status_code, 401, route)
+
+    def test_no_fail_open_admin_bearer(self):
+        # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
+        hits = _fail_open_admin_lines(Path(stt_server.__file__).read_text())
+        self.assertEqual(hits, [])
+
+
+def _fail_open_admin_lines(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if _binds_admin_open(node) or (isinstance(node, ast.Call) and _is_fail_open_bearer(node))
+    )
+
+
+def _binds_admin_open(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(_names_admin_open(target) for target in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return _names_admin_open(node.target)
+    return False
+
+
+def _names_admin_open(target: ast.AST) -> bool:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_names_admin_open(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _names_admin_open(target.value)
+    if isinstance(target, ast.Attribute):  # app.state._admin_open = ...
+        return target.attr == "_admin_open"
+    if isinstance(target, ast.Subscript):  # globals()["_admin_open"] = ...
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "_admin_open"
+    return isinstance(target, ast.Name) and target.id == "_admin_open"
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name == "bearer" and any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
+#: Sources the guard must flag: a fail-open bearer anywhere (a call made per request opens /admin just the same),
+#: and every way to bind `_admin_open`.
+_FAIL_OPEN = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
+    "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
+    "async def x():\n    pass\n",
+    "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "kw-only default": "async def x(*, _=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "return annotation": "def x() -> bearer('K', open_when_unset=True):\n    pass\n",
+    "lambda default": "f = lambda _=bearer('K', open_when_unset=True): None\n",
+    "tuple": "_admin_open, other = bearer('K'), None\n",
+    "list": "[other, _admin_open] = None, bearer('K')\n",
+    "starred": "*_admin_open, other = bearer('K'), None\n",
+    "augmented": "_admin_open |= True\n",
+    "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+    "attribute": "app.state._admin_open = bearer('K')\n",
+    "subscript": "globals()['_admin_open'] = bearer('K')\n",
+}
+
+#: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
+_CLOSED = {
+    "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+    "default closed bearer": "_admin_closed = bearer('K')\n",
+    "closed call in a function body": "async def _require_admin(conn):\n    await bearer('K')(conn)\n",
+}
+
+
+def test_the_fail_open_guard_sees_every_call_and_binding() -> None:
+    for case, source in _FAIL_OPEN.items():
+        assert _fail_open_admin_lines(source), case
+    for case, source in _CLOSED.items():
+        assert _fail_open_admin_lines(source) == [], case
 
 
 class LanguageTest(unittest.TestCase):
@@ -378,7 +750,9 @@ class StreamTest(EngineTest):
     def test_speech_then_silence_gives_partials_then_a_final(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:
             ready = ws.receive_json()
-            self.assertEqual((ready["type"], ready["sample_rate"], ready["audio_format"]), ("ready", 16000, "pcm_s16le"))
+            self.assertEqual(
+                (ready["type"], ready["sample_rate"], ready["audio_format"]), ("ready", 16000, "pcm_s16le")
+            )
             ws.send_text(json.dumps({"type": "start", "language": "en", "word_timestamps": True}))
             ws.send_bytes(pcm(1.0, 0.0))
             for _ in range(10):  # 1.5 s of speech in 150 ms messages
@@ -394,6 +768,29 @@ class StreamTest(EngineTest):
         self.assertGreaterEqual(final["segments"][0]["start"], final["start"])  # stream-relative times
         self.assertIn("words", final["segments"][0])
         self.assertTrue(all(c["language"] == "en" and c["words"] for c in self.backend.calls))
+
+    def test_a_partial_that_finds_no_slot_is_skipped_and_the_utterance_still_ends_in_a_final(self):
+        real = stt_server.run_transcription
+        attempts = []
+
+        async def first_call_busy(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:  # the first call is a partial, made while speech goes on
+                raise stt_server.Busy()
+            return await real(*args, **kwargs)
+
+        with (
+            mock.patch.object(stt_server, "run_transcription", first_call_busy),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            ws.send_bytes(pcm(0.5, 0.0))
+            for _ in range(10):
+                ws.send_bytes(pcm(0.15, 0.5))
+            ws.send_bytes(pcm(0.6, 0.0))
+            msgs = self.collect(ws, {"final", "error"})
+        self.assertEqual(msgs[-1]["type"], "final", msgs)
+        self.assertGreater(len(attempts), 1)
 
     def test_end_flushes_the_open_utterance_and_closes(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:
@@ -420,18 +817,94 @@ class StreamTest(EngineTest):
                 self.assertEqual(ws.receive_json()["type"], "error")
 
     def test_oversized_frame_is_refused(self):
-        with mock.patch.object(stt_server, "STREAM_MAX_MESSAGE_BYTES", 1024):
-            with self.client.websocket_connect("/transcribe/stream") as ws:
-                ws.receive_json()
-                ws.send_bytes(b"\x00" * 2048)
-                self.assertEqual(ws.receive_json()["type"], "error")
+        with (
+            mock.patch.object(stt_server, "STREAM_MAX_MESSAGE_BYTES", 1024),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            ws.send_bytes(b"\x00" * 2048)
+            self.assertEqual(ws.receive_json()["type"], "error")
 
     def test_session_limit(self):
-        with mock.patch.object(stt_server, "STREAM_MAX_SESSIONS", 1):
-            with self.client.websocket_connect("/transcribe/stream") as ws:
-                ws.receive_json()
-                with self.client.websocket_connect("/transcribe/stream") as ws2:
-                    self.assertEqual(ws2.receive_json()["type"], "error")
+        with (
+            mock.patch.object(stt_server, "STREAM_MAX_SESSIONS", 1),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            with self.client.websocket_connect("/transcribe/stream") as ws2:
+                self.assertEqual(ws2.receive_json()["type"], "error")
+
+    def test_an_idle_open_stream_holds_no_lease_so_keep_alive_and_admin_can_unload(self):
+        """A stream takes the model lease only while it transcribes: between utterances, and inside one while it
+        waits for more audio, keep-alive may demote the model and /admin/unload may free it."""
+        frames = []
+        base_vad = loud_vad()
+
+        def counting_vad():
+            def vad(frame):
+                frames.append(1)
+                return base_vad(frame)
+
+            return vad
+
+        def wait_for(cond, what):
+            for _ in range(200):
+                if cond():
+                    return
+                time.sleep(0.01)
+            self.fail(f"timed out waiting for {what}")
+
+        m = stt_server.mgr
+        m.keep_alive_gpu, m.keep_alive_cpu = 0.05, -1  # demote soon after the last use; never free on a timer
+        frame_bytes = 2 * stt_server.VAD_FRAME
+        with (
+            mock.patch.object(stt_server, "vad_factory", counting_vad),
+            mock.patch.object(stt_server, "STREAM_PARTIAL_S", 0),  # no partials: no lease mid-utterance
+            mock.patch.object(stt_server, "DEVICE", "cuda"),
+            mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", **DEV_OPT_OUT}),
+            self.client.websocket_connect("/transcribe/stream") as ws,
+        ):
+            ws.receive_json()
+            ws.send_bytes(pcm(0.3, 0.0) + pcm(0.6, 0.5) + pcm(0.6, 0.0))
+            self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
+
+            # Between utterances: keep-alive moves the model to RAM while the stream stays open.
+            wait_for(lambda: m.state == stt_server.ModelState.CPU, "keep-alive to demote the model")
+            self.assertEqual(m.active, 0)
+
+            # Inside an utterance, waiting for the rest of it: still no lease, so /admin/unload frees the model.
+            speech = pcm(0.6, 0.5)
+            seen = len(frames) + len(speech) // frame_bytes
+            ws.send_bytes(speech)
+            wait_for(lambda: len(frames) >= seen, "the server to read the speech")
+            self.assertEqual(m.active, 0)
+            r = self.client.post("/admin/unload")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(m.state, stt_server.ModelState.UNLOADED)
+
+            # The stream goes on: the utterance ends, the model loads again and the final arrives.
+            ws.send_bytes(pcm(0.6, 0.0))
+            self.assertEqual(self.collect(ws, {"final", "error"})[-1]["type"], "final")
+        self.assertEqual(len(FakeBackend.instances), 2)
+        self.assertEqual(FakeBackend.instances[0].events, ["load", "to_cpu", "free"])
+
+
+class IntSettingTest(unittest.TestCase):
+    """The integer settings go through argus_cortex.settings.get_int: a value that is not an integer is the default
+    (logged by name, never by value) instead of a crash at import, and the max(1, ...) bounds still hold."""
+
+    def test_a_bad_integer_falls_back_to_the_default_and_the_bounds_hold(self):
+        env = {**os.environ, "ARGUS_ENV_FILE": "off", "STT_BEAM_SIZE": "five-ish", "STT_CONCURRENCY": "0",
+               "STT_MAX_DECODES": "-3"}  # fmt: skip
+        code = "import stt_server as s; print(s.BEAM_SIZE, s.CONCURRENCY, s.MAX_DECODES)"
+        engine = os.path.join(os.path.dirname(__file__), "..")
+        r = subprocess.run(
+            [sys.executable, "-c", code], cwd=engine, env=env, capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1].split(), ["5", "1", "1"])  # structlog's warnings go to stdout
+        self.assertIn("STT_BEAM_SIZE", r.stdout + r.stderr)
+        self.assertNotIn("five-ish", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

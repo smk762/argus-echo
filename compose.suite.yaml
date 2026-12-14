@@ -1,0 +1,32 @@
+# Optional: mount the suite settings directory from somewhere other than /etc/argus.
+#
+#   ARGUS_SUITE_DIR=/srv/argus                            # holds suite.env: root-owned, group 8120, mode 640
+#   COMPOSE_FILE=compose.yaml:compose.suite.yaml          # in .env, or pass both files with -f
+#
+# compose.yaml already mounts the host's /etc/argus read-only in every engine and gives it group 8120 (argus), which
+# is where argus_cortex.settings looks (/etc/argus/suite.env). `python -m argus_cortex.settings --container` prints
+# the host steps, and `--as 0:8120` checks a file against the engines' user (they run as root). Compose merges
+# volumes by target, so the mount below replaces that one; ARGUS_SUITE_DIR unset leaves it as it was.
+#
+# Mount the directory, not the file: a file mount pins the inode, so an editor's save-and-rename is never seen. A
+# suite file in your own ~/.config/argus is not read by a container: it must belong to root (or the image's user).
+#
+# The Wyoming bridges are left out: they read only the engine URL compose gives them.
+x-suite-dir: &suite-dir "${ARGUS_SUITE_DIR:-/etc/argus}:/etc/argus:ro"
+
+services:
+  miso:
+    volumes:
+      - *suite-dir
+  xtts:
+    volumes:
+      - *suite-dir
+  qwen:
+    volumes:
+      - *suite-dir
+  whisper:
+    volumes:
+      - *suite-dir
+  grok:
+    volumes:
+      - *suite-dir

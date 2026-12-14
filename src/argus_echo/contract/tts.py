@@ -6,10 +6,15 @@ with every route and status code, is ``docs/api.md``.
 
 - ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage).
 - ``POST /synthesise/stream`` takes the same body and streams raw PCM. The format is in the response headers
-  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today.
-- ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices.
+  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. Both synthesis routes are open
+  on Miso, XTTS and Qwen; on Grok, where each utterance is billed, they take the clone routes' consumer token.
+- ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. ``POST /clone-voice``,
+  ``POST /clones/import``, ``GET /clones/{id}/download`` and ``DELETE /clones/{id}`` take ``Authorization: Bearer``
+  with a named consumer's token from ``ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
+  ``ECHO_CLONE_INSECURE=1``); the consumer is the clone's ``owner`` in its metadata.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
-  (``engine``, ``model``, ``device``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines
+  (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
+  as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines
   that load checkpoints, the loaded weights (:class:`Weights`, as ``weights``). ``POST /admin/{unload,evict,wake}``
   and ``POST /admin/load`` (:class:`LoadCheckpointRequest`; XTTS and Qwen) take
   ``Authorization: Bearer $ARGUS_ADMIN_TOKEN`` and are closed (503) while it is unset.
@@ -18,6 +23,7 @@ with every route and status code, is ``docs/api.md``.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Iterable, Mapping
 from typing import Literal
 from urllib.parse import unquote
@@ -39,6 +45,10 @@ SAMPLE_WIDTH = {"pcm_f32le": 4, "pcm_s16le": 2}
 
 #: The largest ``seed`` (numpy's legacy seed range, so every engine can seed every RNG it uses).
 SEED_MAX = 2**32 - 1
+
+#: The contract's ``speed`` range (xAI's, which Grok relays to). Engines clamp a value outside it rather than refuse
+#: it, and treat an unset, non-positive or non-finite one as ``1.0``; see :func:`effective_speed`.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
 
 #: Loads a fine-tuned checkpoint (XTTS, Qwen); see :class:`LoadCheckpointRequest`.
 LOAD_PATH = "/admin/load"
@@ -62,7 +72,14 @@ class SynthesiseRequest(BaseModel):
     voice_description: str | None = Field(None, description="Qwen3-TTS: describe a voice to design.")
     instruction: str | None = Field(None, description="Qwen3-TTS: delivery instruction for a built-in speaker.")
     emotion: str = Field("neutral", description="Qwen3-TTS: delivery hint.")
-    speed: float | None = Field(None, description="Speaking-rate multiplier. XTTS applies it; Miso and Qwen ignore it.")
+    speed: float | None = Field(
+        None,
+        description=(
+            f"Speaking-rate multiplier, {SPEED_MIN} to {SPEED_MAX} (clamped, not refused; unset, non-positive or "
+            "non-finite is 1.0). XTTS applies it in inference, Grok passes it to xAI, and Miso and Qwen time-stretch "
+            "their output (pitch kept). 1.0 leaves the audio untouched."
+        ),
+    )
     device: Literal["cpu"] | None = Field(
         None,
         description=(
@@ -79,6 +96,14 @@ class SynthesiseRequest(BaseModel):
             "reproducible differs by engine and route: see docs/api.md."
         ),
     )
+
+
+def effective_speed(speed: float | None) -> float:
+    """The speaking rate an engine applies for a request's ``speed``: clamped to [:data:`SPEED_MIN`,
+    :data:`SPEED_MAX`], and ``1.0`` when unset, non-positive or non-finite."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
 
 
 class LoadCheckpointRequest(BaseModel):
@@ -169,6 +194,21 @@ class ImageIdentity(BaseModel):
     version: str | None = None
     revision: str | None = None
     runtime: dict[str, str | None] | None = None
+
+
+class EngineSupport(BaseModel):
+    """What an engine speaks and applies, from ``GET /health`` (beside ``capabilities``), so a client needn't keep a
+    per-engine table. Both are ``None`` on an engine from before they were added.
+
+    ``languages``: the ``language`` codes the engine accepts, as it names them (Grok's carry xAI's regions,
+    ``pt-BR``; XTTS's Chinese is ``zh-cn``, though it takes ``zh`` too). A TTS engine refuses any other with ``422``;
+    an STT engine (Whisper) also detects the language when none is given.
+
+    ``honoured_fields``: the optional :class:`SynthesiseRequest` fields (and engine-specific extras, such as Miso's
+    ``temperature``) that the engine applies. It accepts and ignores the contract's other fields. TTS engines only."""
+
+    languages: list[str] | None = None
+    honoured_fields: list[str] | None = None
 
 
 class StreamFormat(BaseModel):

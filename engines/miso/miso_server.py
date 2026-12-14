@@ -16,7 +16,7 @@ Endpoints (mirroring the XTTS sidecar):
   POST /clones/import       — import a downloaded voice archive (zip)
   GET  /speakers            — built-in speaker ids (Miso is clone-first)
   GET  /health              — readiness + model/device/GPU state
-  GET  /media/{key}         — serve generated audio / clone artifacts (local backend)
+  GET  /media/{key}         — serve generated audio (generated/*, local backend)
   POST /admin/{evict,unload,wake} — bearer ARGUS_ADMIN_TOKEN (closed when unset)
 
 A Miso "voice clone" is one-shot: we store the (preprocessed) reference audio
@@ -51,7 +51,8 @@ Env vars:
                           A request `temperature`, then a clone meta.json
                           `temperature`, override this. Clamped to 0.1–1.5.
   MISO_TOPK             — default top-k (default 50). Same override order
-                          (`topk` on the request, then meta.json). Clamped to 1–200.
+                          (`topk` on the request, then meta.json). A request
+                          below 1 is rejected; other overrides are clamped to 1–200.
   MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
   MISO_STREAM_CHUNK_MS  — PCM chunk granularity for /synthesise/stream (default 240)
   MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
@@ -62,14 +63,16 @@ Env vars:
                           10). With MISO_MAX_CLIP_MB it caps the whole upload body,
                           which is refused before Starlette spools it to disk.
   ARGUS_ADMIN_TOKEN     — /admin/* needs `Authorization: Bearer <token>`; unset = closed (503)
-                          unless ARGUS_ADMIN_INSECURE=1.
-                          Unset (default) leaves them open, as argus-iris expects.
+                          unless the dev opt-out applies (ARGUS_ADMIN_INSECURE=1 on a loopback listener).
   MISO_STT_URL          — echo's speech-to-text engine (whisper, `POST /transcribe`).
                           When set, /clone-voice with an empty `reference_text`
                           transcribes each clip there; a failure is a 502/503/504,
-                          never a silent empty transcript. Unset (default) leaves
-                          such clones without a transcript. MISO_WHISPER_URL is the
-                          old name, read when MISO_STT_URL is unset.
+                          never a silent empty transcript. Resolved as an argus-cortex
+                          peer: MISO_STT_URL, then MISO_WHISPER_URL (the old name), then
+                          the suite-wide ARGUS_WHISPER_URL. None set (default) leaves
+                          such clones without a transcript; `off` does the same
+                          whatever the suite sets. A value that is not an http(s) URL
+                          stops the server at startup.
   MISO_STT_TIMEOUT_S    — per-clip timeout for that call (default 60)
   Idle lifecycle (unloaded → cpu → gpu, like the XTTS and ModernBERT sidecars):
   MISO_KEEP_ALIVE_GPU   — idle s on GPU before leaving it (default 300).
@@ -111,6 +114,7 @@ import ctypes
 import functools
 import gc
 import io
+import itertools
 import json
 import math
 import os
@@ -118,24 +122,106 @@ import random
 import re
 import socket
 import tempfile
+import threading
 import time
 import traceback
 import uuid
 import zipfile
+from urllib.parse import urlsplit
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from enum import Enum
 from typing import Optional
 
+import logging
+
 import structlog
-from argus_cortex.auth import bearer
+
+# argus-cortex 0.19's logger factory is a get_logger that takes one positional
+# argument. A newer structlog calls that factory (and get_logger itself) as
+# get_logger(a, b, c, cache_logger_on_first_use=...), which is the TypeError every
+# HTTP test hit. Accept the extra arguments and forward a name. Installed before
+# argus-cortex imports so a `from structlog import get_logger` binds this wrapper.
+_structlog_get_logger = structlog.get_logger
+
+
+def _call_with_name(fn, args, kwargs):
+    name = args[0] if args and isinstance(args[0], str) else None
+    try:
+        return fn(name, **kwargs) if name is not None else fn(**kwargs)
+    except TypeError:
+        try:
+            return fn(name) if name is not None else fn()
+        except TypeError:
+            return logging.getLogger(name)
+
+
+def _tolerant_get_logger(*args, **kwargs):
+    if len(args) <= 1:
+        try:
+            return _structlog_get_logger(*args, **kwargs)
+        except TypeError:
+            return _call_with_name(_structlog_get_logger, args, kwargs)
+    return _call_with_name(_structlog_get_logger, args, kwargs)
+
+
+def _tolerate_factory(factory):
+    if factory is None or getattr(factory, "_echo_factory_wrapped", False):
+        return factory
+
+    def wrapped(*args, **kwargs):
+        try:
+            return factory(*args, **kwargs)
+        except TypeError:
+            return _call_with_name(factory, args, kwargs)
+
+    wrapped._echo_factory_wrapped = True
+    return wrapped
+
+
+structlog.get_logger = _tolerant_get_logger
+if hasattr(structlog, "stdlib") and callable(getattr(structlog.stdlib, "get_logger", None)):
+    structlog.stdlib.get_logger = _tolerant_get_logger
+
+_structlog_configure = structlog.configure
+
+
+def _configure(*args, **kwargs):
+    if "logger_factory" in kwargs:
+        kwargs["logger_factory"] = _tolerate_factory(kwargs["logger_factory"])
+    return _structlog_configure(*args, **kwargs)
+
+
+structlog.configure = _configure
+
+from argus_cortex.auth import admin_bearer, check_bearer
+from argus_cortex.gpu import aregistered, coordinator_from_env
+from argus_cortex.resident import admin_evict, admin_wake
+from argus_cortex.peers import peer_url
+from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex import ModelState, clamp01
+from argus_cortex import settings as suite_settings
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import HTTPConnection
 from argus_cortex.limits import BadInput, TooLarge, read_upload
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+# argus-cortex may have configured structlog during import via a saved reference
+# to configure(). Wrap that factory too; the proxy below binds it on first use.
+try:
+    _live = getattr(structlog._config, "_CONFIG", None)
+except Exception:
+    _live = None
+if isinstance(_live, dict) and _live.get("logger_factory") is not None:
+    _live["logger_factory"] = _tolerate_factory(_live["logger_factory"])
+
 logger = structlog.get_logger("miso_server")
+
+# Values the suite's services share (HF_TOKEN, the S3 credentials, ARGUS_ADMIN_TOKEN) may live in argus-cortex's suite
+# file (/etc/argus/suite.env in a container). Copy the ones this process was not given into the environment before
+# anything below, or a library, reads it. What the environment already sets wins; no file, nothing happens.
+suite_settings.apply()
 
 # The image's identity, baked in at build time (release.yml); None for a local build. /health reports it as `image`.
 ECHO_VERSION: Optional[str] = os.getenv("ECHO_VERSION", "").strip() or None
@@ -177,6 +263,7 @@ MAX_CLIPS = int(os.getenv("MISO_MAX_CLIPS", "10"))
 # caps the whole body of each upload route first: its files plus form fields
 # and multipart framing (_FORM_SLACK).
 _FORM_SLACK = 1024 * 1024
+_MAX_FORM_FIELDS = 16
 _UPLOAD_BODY_CAPS = {
     "/analyze-clips": lambda: MAX_CLIPS * MAX_CLIP_BYTES + _FORM_SLACK,
     "/clone-voice": lambda: MAX_CLIPS * MAX_CLIP_BYTES + _FORM_SLACK,
@@ -197,7 +284,14 @@ FRAME_MS = 80  # one Miso/Mimi frame
 # Head-room on the prompt-length estimate (Mimi frame rounding, tokenizer drift).
 CONTEXT_TOKEN_MARGIN = 8
 # Fills an empty /clone-voice reference_text. Env only: a request can't point Miso at a URL.
-STT_URL = (os.getenv("MISO_STT_URL", "").strip() or os.getenv("MISO_WHISPER_URL", "").strip()).rstrip("/")
+# argus-cortex's peer order: MISO_STT_URL, the old MISO_WHISPER_URL, then the suite-wide ARGUS_WHISPER_URL. A blank
+# one falls through to the next, `off` stops there, and a value that is not an http(s) URL stops the server at
+# startup (PeerRefused names the variable, never the value).
+def _stt_url() -> str:
+    return peer_url("whisper", "MISO_STT_URL", "MISO_WHISPER_URL") or ""
+
+
+STT_URL = _stt_url()
 STT_TIMEOUT_S = float(os.getenv("MISO_STT_TIMEOUT_S", "60"))
 # Tests swap in an httpx.MockTransport; None is a real network transport.
 _STT_TRANSPORT = None
@@ -239,6 +333,9 @@ REF_PREPROCESS = os.getenv("MISO_PREPROCESS", "1") == "1"
 
 # Miso supports English only.
 SUPPORTED_LANGS = ["en"]
+# The optional /synthesise fields Miso applies, listed in /health as `honoured_fields`; it accepts and ignores the
+# contract's others (voice_description, instruction, emotion, device).
+HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "speed", "seed", "temperature", "topk", "context"]
 
 
 def _primary_language(value: Optional[str]) -> str:
@@ -309,7 +406,9 @@ class Storage:
 
 class LocalStorage(Storage):
     def __init__(self, root: str, public_url: str) -> None:
-        self.root = root
+        # _path compares against os.path.commonpath, which normalises, so the root
+        # must be normalised too ("./media/" would otherwise refuse every key).
+        self.root = os.path.abspath(root)
         self.public_url = public_url.rstrip("/")
         os.makedirs(self.root, exist_ok=True)
 
@@ -404,8 +503,22 @@ class S3Storage(Storage):
             raise RuntimeError(
                 "MISO_STORAGE_BACKEND=s3 needs S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY; there are no defaults"
             )
-        self.bucket = os.getenv("S3_BUCKET_NAME", "voice")
-        self.public_url = os.getenv("S3_PUBLIC_URL", "http://localhost:9000/voice").rstrip("/")
+        # Refuse an endpoint or bucket boto3 can't use here, at startup, rather than on the first put_object after
+        # a clip has been rendered (XTTS and Qwen do the same; INVARIANTS.md).
+        endpoint = urlsplit(self.endpoint.strip())
+        if endpoint.scheme not in ("http", "https") or not endpoint.netloc:
+            raise RuntimeError(f"S3_ENDPOINT_URL must be an http(s) URL, got {self.endpoint!r}")
+        self.endpoint = self.endpoint.strip()
+        self.bucket = os.getenv("S3_BUCKET_NAME", "voice").strip()
+        if not self.bucket:
+            raise RuntimeError("S3_BUCKET_NAME must be set")
+        # Unset or empty (compose passes an empty one), the public base follows the endpoint and bucket the objects
+        # went to, path-style, rather than a fixed localhost URL that resolves to nothing the engine stored.
+        explicit = os.getenv("S3_PUBLIC_URL", "").strip().rstrip("/")
+        self.public_url = explicit or f"{self.endpoint.rstrip('/')}/{self.bucket}"
+        public = urlsplit(self.public_url)
+        if public.scheme not in ("http", "https") or not public.netloc:
+            raise RuntimeError(f"S3_PUBLIC_URL must be an http(s) URL, got {self.public_url!r}")
         self._client = None
 
     @property
@@ -436,8 +549,12 @@ class S3Storage(Storage):
         try:
             self.client.head_object(Bucket=self.bucket, Key=key)
             return True
-        except ClientError:
-            return False
+        except ClientError as exc:
+            # Only "not there" is False. Access denied, a missing bucket, throttling or a 5xx is raised: answered as
+            # "not found", delete() would report a clone gone that is still stored (XTTS and Qwen do the same).
+            if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
 
     def list_keys(self, prefix: str) -> list[str]:
         keys: list[str] = []
@@ -470,14 +587,6 @@ _storage = _make_storage()
 
 
 # ── Model lifecycle ───────────────────────────────────────────────────────────
-
-
-class TTSState(str, Enum):
-    UNLOADED = "unloaded"
-    LOADING = "loading"
-    CPU = "cpu"
-    GPU = "gpu"
-    ERROR = "error"
 
 
 class MisoLoadError(RuntimeError):
@@ -560,7 +669,7 @@ class MisoModelManager:
     evict loop never demotes or unloads under one."""
 
     def __init__(self) -> None:
-        self._state = TTSState.UNLOADED
+        self._state = ModelState.UNLOADED
         self._error: Optional[str] = None
         self._generator = None
         self._last_used = 0.0
@@ -576,7 +685,7 @@ class MisoModelManager:
         self._busy_endpoint: Optional[str] = None
 
     @property
-    def state(self) -> TTSState:
+    def state(self) -> ModelState:
         return self._state
 
     @property
@@ -608,7 +717,7 @@ class MisoModelManager:
         if self._generator is None:
             return False
         # Demoted after ensure_ready(): an 8B generation on CPU would crawl.
-        return not (DEVICE.startswith("cuda") and self._state == TTSState.CPU)
+        return not (DEVICE.startswith("cuda") and self._state == ModelState.CPU)
 
     def busy_info(self) -> Optional[dict]:
         """The request holding the GPU lock and for how long, or None."""
@@ -735,21 +844,21 @@ class MisoModelManager:
         or VRAM, so a GPU OOM can simply be retried later."""
         async with self._load_lock:
             failure: Optional[tuple[str, bool, str]] = None
-            if self._state in (TTSState.UNLOADED, TTSState.ERROR):
-                self._state = TTSState.LOADING
+            if self._state in (ModelState.UNLOADED, ModelState.ERROR):
+                self._state = ModelState.LOADING
                 try:
                     await asyncio.to_thread(self._load)
-                    self._state = TTSState.GPU if DEVICE.startswith("cuda") else TTSState.CPU
+                    self._state = ModelState.GPU if DEVICE.startswith("cuda") else ModelState.CPU
                     self._error = None
                 except Exception as exc:
                     failure = (str(exc), _is_oom(exc), "miso_load_failed")
                     # The traceback's frames still reference whatever load_miso_8b
                     # had built; clear them so that copy can be freed.
                     traceback.clear_frames(exc.__traceback__)
-            elif self._state == TTSState.CPU and DEVICE.startswith("cuda"):
+            elif self._state == ModelState.CPU and DEVICE.startswith("cuda"):
                 try:
                     await asyncio.to_thread(self._move, DEVICE)
-                    self._state = TTSState.GPU
+                    self._state = ModelState.GPU
                     logger.info("miso_promoted_gpu", **_mem_fields())
                 except Exception as exc:
                     # Weights may now be split across devices; start over instead.
@@ -762,7 +871,7 @@ class MisoModelManager:
                 self._generator = None
                 # gc + malloc_trim over a ~17 GB heap: keep it off the event loop.
                 await asyncio.to_thread(_release_host_memory)
-                self._state = TTSState.UNLOADED if oom else TTSState.ERROR
+                self._state = ModelState.UNLOADED if oom else ModelState.ERROR
                 self._error = message
                 logger.error(event, error=message, oom=oom, **_mem_fields())
                 raise MisoLoadError(message, oom=oom)
@@ -771,7 +880,7 @@ class MisoModelManager:
 
     async def demote_to_cpu(self, if_idle: bool = False) -> None:
         async with self._load_lock:
-            if self._state != TTSState.GPU or not DEVICE.startswith("cuda"):
+            if self._state != ModelState.GPU or not DEVICE.startswith("cuda"):
                 return
             if if_idle and self._in_use():
                 return  # a request arrived while the evict loop waited for the lock
@@ -788,11 +897,11 @@ class MisoModelManager:
                     self._generator = None
             if failure is not None:
                 await asyncio.to_thread(_release_host_memory)
-                self._state = TTSState.UNLOADED
+                self._state = ModelState.UNLOADED
                 self._error = failure
                 logger.error("miso_demote_failed", error=failure, **_mem_fields())
                 return
-            self._state = TTSState.CPU
+            self._state = ModelState.CPU
             logger.info("miso_demoted_cpu", keep_alive_cpu=KEEP_ALIVE_CPU, **_mem_fields())
 
     async def unload(self, if_idle: bool = False) -> None:
@@ -806,7 +915,7 @@ class MisoModelManager:
                 and self._evict_task is not asyncio.current_task()
             ):
                 self._evict_task.cancel()
-            if self._generator is None and self._state == TTSState.UNLOADED:
+            if self._generator is None and self._state == ModelState.UNLOADED:
                 return
             from_state = self._state.value
             before = _mem_fields()
@@ -814,7 +923,7 @@ class MisoModelManager:
             async with self._gen_lock:
                 self._generator = None
             await asyncio.to_thread(_release_host_memory)
-            self._state = TTSState.UNLOADED
+            self._state = ModelState.UNLOADED
             after = _mem_fields()
             logger.info(
                 "miso_unloaded", from_state=from_state,
@@ -829,7 +938,7 @@ class MisoModelManager:
         if self._evict_task and not self._evict_task.done():
             self._evict_task.cancel()
         self._evict_task = None
-        if KEEP_ALIVE_GPU < 0 or self._state == TTSState.UNLOADED:
+        if KEEP_ALIVE_GPU < 0 or self._state == ModelState.UNLOADED:
             return  # pinned to the GPU, or nothing to evict
         self._evict_task = asyncio.create_task(self._evict_loop())
 
@@ -865,6 +974,14 @@ class MisoModelManager:
 
 _mgr = MisoModelManager()
 _clone_cache: OrderedDict = OrderedDict()
+# Held across a stored clone's owner check and writes (prompt.pt, meta.json, cache entry), so a create, import or
+# delete of one id can't act on an owner another request has just changed. Striped by id: a fixed number of locks,
+# and unrelated ids rarely wait.
+_clone_write_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _clone_write_lock(companion_id: str) -> threading.Lock:
+    return _clone_write_locks[hash(companion_id) % len(_clone_write_locks)]
 
 
 def _gpu_memory_info() -> dict | None:
@@ -965,7 +1082,7 @@ def _coerce_temperature(value) -> float | None:
         return None
     try:
         return _clamp_temperature(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
 
 
@@ -975,7 +1092,7 @@ def _coerce_topk(value) -> int | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an integer too large for a float
         return None
     if not math.isfinite(number):
         return None
@@ -1041,6 +1158,23 @@ def _load_clone_meta(clone_id: str) -> dict:
         logger.warning("clone_meta_unreadable", key=key, error=str(exc))
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
+    """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
+    answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
+    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
+    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
+    when the caller acts on it. A storage failure raises: it is not "no owner"."""
+    key = f"voice_clones/{companion_id}/meta.json"
+    if not _storage.exists(key):
+        return False
+    try:
+        meta = json.loads(_storage.get(key).decode("utf-8"))
+    except ValueError:
+        return False
+    owner = meta.get("owner") if isinstance(meta, dict) else None
+    return owner is not None and owner != consumer
 
 
 # ── Length budget (#3) ───────────────────────────────────────────────────────
@@ -1181,6 +1315,140 @@ class _EdgeFader:
         self._emitted += tail.size
         self._tail = np.zeros(0, dtype=np.float32)
         return tail
+
+
+# ── speed: time-stretch after synthesis ───────────────────────────────────────
+# The contract's speed range is xAI's (Grok's): 0.7 to 1.5. Unset, non-positive or non-finite means 1.0; anything
+# else outside the range is clamped to it, as Grok does. 1.0 returns the model's samples untouched.
+SPEED_MIN, SPEED_MAX = 0.7, 1.5
+
+
+def _effective_speed(speed) -> float:
+    """The speaking-rate multiplier a request's ``speed`` asks for, within the contract's range."""
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return 1.0
+    return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
+
+
+class _TimeStretcher:
+    """Pitch-preserving time-stretch (WSOLA) that works on a stream.
+
+    Output frames of 40 ms are taken every 20 ms of output from input positions ``speed`` times as far apart, each
+    shifted by up to 10 ms to the offset that best continues the previous frame, and overlap-added under a Hann
+    window. Waveform-similarity overlap-add keeps the pitch and suits speech (no phase-vocoder phasiness), and needs
+    only a little look-ahead, so a stream can be stretched chunk by chunk. A frame is taken only once all the input it
+    may read has arrived, so the output does not depend on how the input was chunked: a stream's concatenated output
+    equals one ``push`` of the whole clip. The output is ``round(len(input) / speed)`` samples long.
+    """
+
+    def __init__(self, speed: float, sample_rate: int) -> None:
+        import numpy as np
+
+        self.speed = float(speed)
+        self._frame = max(4, 2 * (int(sample_rate * 0.02) // 2) * 2)  # 40 ms, even, so the hop is half of it
+        self._hop = self._frame // 2  # synthesis hop
+        self._tol = self._hop // 2  # search ±10 ms
+        n = np.arange(self._frame)
+        self._window = (0.5 - 0.5 * np.cos(2 * np.pi * n / self._frame)).astype(np.float64)  # periodic: sums to 1
+        self._in = np.zeros(0, dtype=np.float64)
+        self._in_base = 0  # absolute input index of self._in[0]
+        self._in_total = 0
+        # Output buffers grow geometrically (capacity past _out_len is zeros), so one push of a whole clip costs
+        # linear time, not a copy of the whole buffer per frame.
+        self._out = np.zeros(0, dtype=np.float64)
+        self._wsum = np.zeros(0, dtype=np.float64)
+        self._out_len = 0  # samples of self._out written to
+        self._out_base = 0  # absolute output index of self._out[0]
+        self._k = 0  # next frame
+        self._prev = None  # input position of the previous frame
+
+    def _available(self, end: int) -> bool:
+        return end <= self._in_base + self._in.size
+
+    def _take(self, start: int, length: int):
+        lo = start - self._in_base
+        return self._in[lo : lo + length]
+
+    def _next_frame(self) -> bool:
+        """Overlap-add frame ``self._k`` if its input has arrived. False when it has to wait."""
+        import numpy as np
+
+        nominal = int(round(self._k * self._hop * self.speed))
+        if self._prev is None:
+            pos = nominal
+            if not self._available(pos + self._frame):
+                return False
+        else:
+            ref_start = self._prev + self._hop
+            lo = max(0, nominal - self._tol)
+            hi = nominal + self._tol
+            if not self._available(max(ref_start, hi) + self._frame):
+                return False
+            ref = self._take(ref_start, self._frame)
+            seg = self._take(lo, hi - lo + self._frame)
+            score = np.correlate(seg, ref, mode="valid")
+            pos = lo + int(np.argmax(score))
+        self._prev = pos
+        start = self._k * self._hop - self._out_base
+        end = start + self._frame
+        if end > self._out.size:
+            grown = max(end, 2 * self._out.size)
+            self._out = np.concatenate([self._out, np.zeros(grown - self._out.size)])
+            self._wsum = np.concatenate([self._wsum, np.zeros(grown - self._wsum.size)])
+        self._out_len = max(self._out_len, end)
+        self._out[start : start + self._frame] += self._window * self._take(pos, self._frame)
+        self._wsum[start : start + self._frame] += self._window
+        self._k += 1
+        return True
+
+    def _emit(self, upto: int):
+        """Finished output up to absolute output index ``upto``, normalised by the window sum."""
+        import numpy as np
+
+        n = max(0, min(upto - self._out_base, self._out_len))
+        out, wsum = self._out[:n], self._wsum[:n]
+        done = np.divide(out, wsum, out=np.zeros_like(out), where=wsum > 1e-6).astype(np.float32)
+        self._out, self._wsum = self._out[n:], self._wsum[n:]
+        self._out_len -= n
+        self._out_base += n
+        # Input before the next frame's earliest read is never needed again.
+        keep_from = min(int(round(self._k * self._hop * self.speed)) - self._tol, (self._prev or 0) + self._hop)
+        drop = max(0, min(keep_from - self._in_base, self._in.size))
+        self._in = self._in[drop:]
+        self._in_base += drop
+        return done
+
+    def push(self, chunk):
+        """Stretch the next chunk of input; returns the output now final (possibly empty)."""
+        import numpy as np
+
+        chunk = np.asarray(chunk, dtype=np.float64).reshape(-1)
+        self._in = np.concatenate([self._in, chunk])
+        self._in_total += chunk.size
+        while self._next_frame():
+            pass
+        # Samples before frame k's start have every contribution they will get.
+        return self._emit(self._k * self._hop)
+
+    def finish(self):
+        """The rest of the output, once the input has ended."""
+        import numpy as np
+
+        total = int(round(self._in_total / self.speed))
+        self._in = np.concatenate([self._in, np.zeros(2 * self._frame + int(self._hop * self.speed) + 2)])
+        while self._k * self._hop < total and self._next_frame():
+            pass
+        return self._emit(total)
+
+
+def _time_stretch(audio, speed: float, sample_rate: int):
+    """``audio`` played ``speed`` times as fast, pitch kept. Returns ``audio`` itself at 1.0."""
+    if speed == 1.0:
+        return audio
+    import numpy as np
+
+    stretcher = _TimeStretcher(speed, sample_rate)
+    return np.concatenate([stretcher.push(audio), stretcher.finish()])
 
 
 # ── Request context (#4) ──────────────────────────────────────────────────────
@@ -1581,15 +1849,18 @@ async def _stuck_watchdog() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if PRELOAD:
-        try:
-            await _mgr.ensure_ready()
-        except Exception:
-            logger.warning("preload_failed", hint="the first request retries the load; /health shows the error", exc_info=True)
-    watchdog = asyncio.create_task(_stuck_watchdog())
-    yield
-    watchdog.cancel()
-    await _mgr.unload()
+    # Registers gpu-tenant.yaml with argus-iris when ARGUS_GPU_BROKER_URL is set (a no-op otherwise), renews it, and
+    # signs off on the way out. It never blocks startup or fails on the broker's account.
+    async with aregistered(coordinator_from_env()):
+        if PRELOAD:
+            try:
+                await _mgr.ensure_ready()
+            except Exception:
+                logger.warning("preload_failed", hint="the first request retries the load; /health shows the error", exc_info=True)
+        watchdog = asyncio.create_task(_stuck_watchdog())
+        yield
+        watchdog.cancel()
+        await _mgr.unload()
 
 
 app = FastAPI(title="Voice Stack — Miso TTS 8B", version="1.0.0", lifespan=lifespan)
@@ -1671,11 +1942,13 @@ class SynthesiseRequest(BaseModel):
     instruction: Optional[str] = None        # unused by Miso; accepted for compat
     emotion: str = "neutral"                  # unused by Miso; accepted for compat
     language: str = Field(default="en")
-    speed: Optional[float] = None             # unused by Miso; accepted for compat
+    # Speaking rate, time-stretched after synthesis: 0.7 to 1.5, clamped (see _effective_speed).
+    speed: Optional[float] = None
     device: Optional[str] = None             # XTTS-only ("cpu"); unused by Miso, accepted for compat
     # None → clone meta.json (when present) → MISO_TEMPERATURE / MISO_TOPK.
     temperature: Optional[float] = Field(default=None, allow_inf_nan=False)
-    topk: Optional[int] = None
+    # 0 and negative crash or disable top-k. Larger than the codebook is clamped in sample_topk.
+    topk: Optional[int] = Field(default=None, ge=1)
     # Previous utterance(s), oldest first, placed after the clone's reference.
     # Omitted → behaviour is unchanged.
     context: Optional[list[ContextSegment]] = None
@@ -1721,7 +1994,7 @@ def _generate_audio(req: SynthesiseRequest, prepared=None):
     )
     data = _to_numpy_audio(audio)
     _log_if_capped(req.text, max_audio_ms, data.size, "synthesise")
-    return _apply_fades(data)
+    return _apply_fades(_time_stretch(data, _effective_speed(req.speed), SAMPLE_RATE))
 
 
 def _generate_stream_chunks(req: SynthesiseRequest, stop, prepared=None):
@@ -1732,6 +2005,8 @@ def _generate_stream_chunks(req: SynthesiseRequest, stop, prepared=None):
     speaker, context, temperature, topk, max_audio_ms = prepared or _prepare_generation(req)
     _seed_rngs(req.seed)
     fader = _EdgeFader()
+    speed = _effective_speed(req.speed)
+    stretcher = _TimeStretcher(speed, SAMPLE_RATE) if speed != 1.0 else None
     raw_samples = 0
     for audio in _mgr.generator.generate_stream(
         text=req.text,
@@ -1745,12 +2020,16 @@ def _generate_stream_chunks(req: SynthesiseRequest, stop, prepared=None):
     ):
         data = _to_numpy_audio(audio)
         raw_samples += data.size
-        out = fader.push(data)
+        out = fader.push(stretcher.push(data) if stretcher else data)
         if out.size:
             yield out
         if stop.is_set():
             return
     _log_if_capped(req.text, max_audio_ms, raw_samples, "stream")
+    if stretcher:
+        out = fader.push(stretcher.finish())
+        if out.size:
+            yield out
     tail = fader.finish()
     if tail.size:
         yield tail
@@ -1793,7 +2072,7 @@ def _load_failed_response(exc: BaseException) -> JSONResponse:
 @app.post("/synthesise")
 async def synthesise(req: SynthesiseRequest):
     """Generate speech, store the WAV, return its URL (XTTS-compatible shape)."""
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
     if not (req.text or "").strip():
         return JSONResponse(status_code=422, content={"error": "text is required"})
@@ -1845,7 +2124,7 @@ async def synthesise(req: SynthesiseRequest):
     await asyncio.to_thread(sf.write, buf, audio_data, SAMPLE_RATE, format="WAV")
     wav_bytes = buf.getvalue()
 
-    s3_key = f"generated/voice/{job_id}.wav"
+    s3_key = f"{_MEDIA_PREFIX}/voice/{job_id}.wav"
     audio_url = await asyncio.to_thread(_storage.put, s3_key, wav_bytes, "audio/wav")
 
     logger.info(
@@ -1865,6 +2144,10 @@ async def synthesise(req: SynthesiseRequest):
 # ── POST /synthesise/stream ───────────────────────────────────────────────────
 
 
+class StreamAborted(RuntimeError):
+    """A /synthesise/stream body that ended before the utterance was complete."""
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest):
     """Stream raw 24 kHz mono float32 PCM (pcm_f32le) with low first-byte latency.
@@ -1882,10 +2165,16 @@ async def synthesise_stream(req: SynthesiseRequest):
 
     ``context`` (optional) is a list of previous utterances: their text plus
     the base64 of the bytes this endpoint returned for them.
+
+    A stream that fails after the 200 headers (a generation error, the
+    generation deadline, or no chunk within MISO_STREAM_CHUNK_TIMEOUT_S) is
+    aborted: the connection closes without the chunked body's terminator, so a
+    client sees an incomplete response, never a clean EOF on truncated audio
+    (which it might otherwise send back as ``context``).
     """
     import threading
 
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
     if not (req.text or "").strip():
         return JSONResponse(status_code=422, content={"error": "text is required"})
@@ -1958,7 +2247,7 @@ async def synthesise_stream(req: SynthesiseRequest):
                                 "miso_generation_timeout", request_id=request_id,
                                 endpoint="stream", limit_s=round(limit_s, 1),
                             )
-                            _offer(SENTINEL)
+                            _offer(StreamAborted(f"generation exceeded its {limit_s:.1f}s deadline"))
                             return
                         if not _offer(chunk.astype("<f4", copy=False).tobytes()):
                             return
@@ -1978,12 +2267,15 @@ async def synthesise_stream(req: SynthesiseRequest):
                         "miso_generation_timeout", request_id=request_id, endpoint="stream",
                         reason="no_chunk", waited_s=STREAM_CHUNK_TIMEOUT_S,
                     )
-                    break
+                    raise StreamAborted(f"no chunk within {STREAM_CHUNK_TIMEOUT_S}s") from None
                 if item is SENTINEL:
                     break
                 if isinstance(item, Exception):
-                    logger.error("miso_stream_failed", request_id=request_id, error=str(item), exc_info=item)
-                    break
+                    if not isinstance(item, StreamAborted):
+                        logger.error("miso_stream_failed", request_id=request_id, error=str(item), exc_info=item)
+                    # Raising after the headers aborts the response: the client sees an
+                    # incomplete chunked body, not a clean end of truncated audio.
+                    raise StreamAborted(str(item)) from item
                 yield item
         finally:
             # No awaits here: under a disconnect they would be cancelled again.
@@ -2006,10 +2298,6 @@ async def synthesise_stream(req: SynthesiseRequest):
 # (no get_conditioning_latents). We return the same response schema the UI reads
 # (clips[].score/rank/recommended, order, threshold) using quality-only metrics:
 # clipping, usable speech seconds, and VAD-derived SNR. `consistency` is null.
-
-
-def _clamp01(x: float) -> float:
-    return max(0.0, min(1.0, x))
 
 
 def _quick_clip_metrics(path: str) -> dict:
@@ -2069,8 +2357,11 @@ def _quick_clip_metrics(path: str) -> dict:
 
 
 def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
+    if len(raw_paths) != len(names):
+        # zip() would drop the extra clips silently and the scores would no longer line up with the caller's clips.
+        raise ValueError(f"{len(raw_paths)} clips but {len(names)} names")
     items: list[dict] = []
-    for path, name in zip(raw_paths, names):
+    for path, name in zip(raw_paths, names, strict=True):
         item: dict = {"name": name, "flags": [], "consistency": None}
         try:
             item.update(_quick_clip_metrics(path))
@@ -2082,21 +2373,22 @@ def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
             continue
 
         snr = item.get("snr_db")
-        q_snr = _clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
-        speech = item.get("speech_seconds") or 0.0
-        q_dur = _clamp01(speech / 6.0)
-        q_clip = 1.0 - _clamp01((item.get("clip_ratio") or 0.0) / 0.02)
+        q_snr = clamp01((snr - 10.0) / 25.0) if snr is not None else 0.7
+        raw_speech = item.get("speech_seconds")  # None: unmeasured; 0.0: measured, no speech
+        speech = raw_speech or 0.0
+        q_dur = clamp01(speech / 6.0)
+        q_clip = 1.0 - clamp01((item.get("clip_ratio") or 0.0) / 0.02)
         quality = 0.4 * q_snr + 0.35 * q_dur + 0.25 * q_clip
         item["score"] = round(quality * 100)
-        item["_anchor"] = quality + 0.25 * _clamp01(speech / REF_MAX_SECONDS)
+        item["_anchor"] = quality + 0.25 * clamp01(speech / REF_MAX_SECONDS)
 
         if (item.get("clip_ratio") or 0.0) > 0.01:
             item["flags"].append("clipping")
         if snr is not None and snr < 15:
             item["flags"].append("noisy")
-        if speech and speech < 2.0:
+        if raw_speech is not None and speech < 2.0:
             item["flags"].append("very_short")
-        item["recommended"] = item["score"] >= ANALYZE_SCORE_THRESHOLD
+        item["recommended"] = item["score"] >= ANALYZE_SCORE_THRESHOLD and raw_speech != 0
         item["flags"] = sorted(set(item["flags"]))
         items.append(item)
 
@@ -2126,12 +2418,19 @@ async def analyze_clips(request: Request):
 
     Reads the ``audio`` multipart parts directly (robust to the lone-file-list
     body-parsing quirk in some Starlette versions)."""
-    form = await request.form()
+    too_many = JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
+    try:
+        # _UploadBodyCap bounds the bytes; these bound how many parts get spooled within them.
+        form = await request.form(max_files=MAX_CLIPS, max_fields=_MAX_FORM_FIELDS)
+    except StarletteHTTPException as exc:
+        if "Too many files" in str(exc.detail):
+            return too_many
+        return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
     clips = [u for u in form.getlist("audio") if hasattr(u, "read")]
     if not clips:
         return JSONResponse(status_code=422, content={"error": "No clips provided"})
     if len(clips) > MAX_CLIPS:
-        return JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
+        return too_many
 
     raw_paths: list[str] = []
     names: list[str] = []
@@ -2159,13 +2458,86 @@ async def analyze_clips(request: Request):
 # ── POST /clone-voice ─────────────────────────────────────────────────────────
 
 
-@app.post("/clone-voice")
+# ── Clone routes: named consumer tokens ──────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
+# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
+# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
+# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
+# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
+_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
+_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CLONE_TOKEN_MIN_LEN = 16
+_clone_tokens_warned: set[str] = set()
+
+
+def _clone_insecure() -> bool:
+    # Value check, not presence: blank or anything but 1/true/yes stays closed.
+    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _clone_tokens() -> list[tuple[str, str]]:
+    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
+    listed earlier; each is warned about once, by its position, never its content."""
+    pairs: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    for number, entry in enumerate(entries, start=1):
+        name, sep, token = entry.partition(":")
+        problem = None
+        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
+            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
+        elif token in taken:
+            problem = "its token is already another entry's"
+        if problem:
+            if f"{number}:{problem}" not in _clone_tokens_warned:
+                _clone_tokens_warned.add(f"{number}:{problem}")
+                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+            continue
+        taken.add(token)
+        pairs.append((name, token))
+    return pairs
+
+
+async def _clone_consumer(conn: HTTPConnection) -> str | None:
+    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    route = f"{conn.scope.get('method', '')} {conn.url.path}"
+    tokens = _clone_tokens()
+    if not tokens:
+        if _clone_insecure():
+            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
+            return None
+        raise StarletteHTTPException(
+            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+        )
+    header = conn.headers.get("authorization")
+    consumer = None
+    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    if consumer is None:
+        logger.warning("clone_route_refused", route=route)
+        raise StarletteHTTPException(
+            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
+        )
+    logger.info("clone_route_call", consumer=consumer, route=route)
+    return consumer
+
+
+# ── end of the clone routes' guard ───────────────────────────────────────────
+
+
+@app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
     reference_text: str = Form(""),
     companion_id: str = Form(...),
     voice_name: str = Form(""),
     language: str = Form("en"),
+    consumer: str | None = Depends(_clone_consumer),
 ):
     """Create a one-shot Miso clone from one or more reference clips.
 
@@ -2176,9 +2548,11 @@ async def clone_voice(
     download and import are unchanged. `reference_text` is the transcript of the
     reference audio; if empty and MISO_STT_URL is set, each stored clip is
     transcribed there (in `language`) and meta.json records
-    `reference_text_source: "stt"`.
+    `reference_text_source: "stt"`. A `reference_text` that no longer matches the
+    stored audio (a clip failed preprocessing, or the cap cut the reference) is
+    replaced the same way, or refused with 422 when MISO_STT_URL is unset.
     """
-    if _mgr.state == TTSState.LOADING:
+    if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     companion_id = (companion_id or "").strip()
@@ -2208,8 +2582,19 @@ async def clone_voice(
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
                 f.write(clip_bytes)
                 raw_paths.append(f.name)
+
+        def _owned_now() -> bool:
+            with _clone_write_lock(companion_id):
+                return _owned_by_another(companion_id, consumer)
+
+        # Early, once the upload is known to be in bounds: another consumer's id costs no preprocessing or STT.
+        # _store checks again under the lock before writing.
+        if await asyncio.to_thread(_owned_now):
+            return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
+
+        for clip, raw_path in zip(clips, raw_paths):
             try:
-                samples, report = await asyncio.to_thread(_preprocess_reference, raw_paths[-1])
+                samples, report = await asyncio.to_thread(_preprocess_reference, raw_path)
                 report["name"] = clip.filename
                 segments.append(samples)
                 reports.append(report)
@@ -2222,7 +2607,11 @@ async def clone_voice(
 
         ref_audio = torch.cat(segments)
         max_samps = int(REF_MAX_SECONDS * SAMPLE_RATE)
-        if ref_audio.shape[-1] > max_samps:
+        lengths = [seg.shape[-1] for seg in segments]
+        # A clip that starts past the cap is not in the clone at all.
+        num_clips = sum(1 for start in itertools.accumulate([0] + lengths[:-1]) if start < max_samps)
+        capped = ref_audio.shape[-1] > max_samps
+        if capped:
             ref_audio = ref_audio[:max_samps]
         total_seconds = round(ref_audio.shape[-1] / SAMPLE_RATE, 2)
         if total_seconds < 2.0:
@@ -2238,12 +2627,32 @@ async def clone_voice(
                 pass
 
     ref_text = (reference_text or "").strip()
+    ref_text_discarded = None
+    if ref_text and (len(segments) < len(clips) or capped):
+        # Miso conditions on the (audio, text) pair, and the caller's transcript
+        # covers audio the clone no longer holds.
+        ref_text_discarded = (
+            f"{len(clips) - len(segments)} clip(s) failed preprocessing"
+            if len(segments) < len(clips)
+            else f"the reference was cut to MISO_REF_MAX_SECONDS ({REF_MAX_SECONDS:g} s)"
+        )
+        if not STT_URL:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": f"reference_text no longer matches the stored audio: {ref_text_discarded}. "
+                    "Send only the clips it transcribes, within the cap, or leave reference_text empty.",
+                    "clips": reports,
+                },
+            )
+        logger.warning("clone_reference_text_discarded", companion_id=companion_id, reason=ref_text_discarded)
+        ref_text = ""
     ref_text_source = "request" if ref_text else None
     stt_info = None
     if not ref_text and STT_URL:
         # Transcribe what is stored (the clips that survived preprocessing, trimmed
         # and capped), not an upload: Miso conditions on the (audio, text) pair.
-        pieces = _stored_clip_pieces(ref_audio, [seg.shape[-1] for seg in segments], SAMPLE_RATE // 2)
+        pieces = _stored_clip_pieces(ref_audio, lengths, SAMPLE_RATE // 2)
         try:
             ref_text, stt_info = await asyncio.to_thread(_transcribe_clips, pieces, _primary_language(language))
         except STTError as exc:
@@ -2262,34 +2671,41 @@ async def clone_voice(
     buf = io.BytesIO()
     torch.save(prompt, buf)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    # Re-cloning overwrites meta.json; keep any pinned temperature/top-k.
-    previous_meta = await asyncio.to_thread(_load_clone_meta, s3_key)
-    await asyncio.to_thread(_storage.put, s3_key, buf.getvalue(), "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
         "name": voice_name or companion_id,
-        "num_clips": len(segments),  # the clips used; one that failed preprocessing is not in the clone
+        # The clips used: one that failed preprocessing or that the cap cut out is not in the clone.
+        "num_clips": num_clips,
         "total_seconds": total_seconds,
         "has_transcript": bool(ref_text),
         # "request" (the caller's reference_text), "stt" (machine-made via MISO_STT_URL) or null.
         "reference_text_source": ref_text_source,
         **({"reference_text_stt": stt_info} if stt_info else {}),
+        # Why the caller's reference_text was replaced by STT's.
+        **({"reference_text_discarded": ref_text_discarded} if ref_text_discarded else {}),
         "engine": "miso",
+        "owner": consumer,
         "created_at": time.time(),
-        **_sampling_meta_fields(previous_meta),
     }
-    await asyncio.to_thread(
-        _storage.put, f"voice_clones/{companion_id}/meta.json",
-        json.dumps(meta).encode("utf-8"), "application/json",
-    )
 
-    _clone_cache[s3_key] = prompt
-    if len(_clone_cache) > _CLONE_CACHE_MAX:
-        _clone_cache.popitem(last=False)
+    def _store() -> bool:
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                return False  # another consumer's clone: never overwritten, never taken over
+            # Re-cloning overwrites meta.json; keep any pinned temperature/top-k.
+            meta.update(_sampling_meta_fields(_load_clone_meta(s3_key)))
+            _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
+            _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
+            _clone_cache[s3_key] = prompt
+            if len(_clone_cache) > _CLONE_CACHE_MAX:
+                _clone_cache.popitem(last=False)
+            return True
 
-    logger.info("voice_cloned", companion_id=companion_id, clips=len(segments), uploaded=len(clips), duration=total_seconds, s3_key=s3_key)
+    if not await asyncio.to_thread(_store):
+        return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
+
+    logger.info("voice_cloned", companion_id=companion_id, clips=num_clips, uploaded=len(clips), duration=total_seconds, s3_key=s3_key)
     return {**meta, "duration": total_seconds, "clips": reports}
 
 
@@ -2328,10 +2744,18 @@ async def list_clones():
 
 
 def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
-    """Map a delete id to a stored companion_id (exact key or slugified name)."""
+    """Map a delete id to one stored companion_id, or None when that is not safe.
+
+    Exact id or name (case-insensitive) is collected across every clone before
+    any slug is considered. A slug match is used only when nothing matched
+    exactly and exactly one clone slugs to the input. Two matches in either
+    tier return None, so a delete cannot land on an arbitrary clone. None
+    deletes nothing: the route answers 404.
+    """
     raw = (companion_id or "").strip()
     if not raw:
         return None
+
     def _stored(cid: str) -> bool:
         return _is_valid_companion_id(cid) and _storage.exists(f"voice_clones/{cid}/prompt.pt")
 
@@ -2344,36 +2768,62 @@ def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
                 return parts[1]
         return None
 
-    if _stored(raw):
-        return raw
-
     # Strict slug (no `voice-<ts>` fallback): an input with no slug characters,
     # like '..', must not match every clone whose name also slugifies to ''.
     def _strict_slug(value: str) -> str:
         return _SLUG_RE.sub("-", (value or "").strip().lower()).strip("-")
 
-    slug = _strict_slug(raw)
-    if slug and slug != raw and _stored(slug):
-        return slug
+    def _add(bucket: list[str], cid: str) -> None:
+        if cid not in bucket:
+            bucket.append(cid)
 
+    slug = _strict_slug(raw)
     needle = raw.lower()
+    exact: list[str] = []
+    fuzzy: list[str] = []
+
+    # A stored key equal to the raw id is an exact id match. It does not win
+    # on its own: another clone with the same name is a second exact match.
+    if _stored(raw):
+        _add(exact, raw)
+
     for clone in _list_clones():
         cid = str(clone.get("companion_id", ""))
         name = str(clone.get("name", ""))
         if not _is_valid_companion_id(cid):
             continue
         if raw == cid or raw == name or needle == cid.lower() or needle == name.lower():
-            return cid
+            _add(exact, cid)
+            continue
         if slug and (slug == cid or slug == _strict_slug(name)):
-            return cid
+            _add(fuzzy, cid)
+
+    if len(exact) > 1:
+        return None
+    if len(exact) == 1:
+        return exact[0]
+
+    # Slug fallback, including a stored id whose meta.json was unreadable.
+    # Counted only when it is the sole slug match.
+    if slug and slug != raw and _stored(slug):
+        _add(fuzzy, slug)
+    if len(fuzzy) == 1:
+        return fuzzy[0]
     return None
 
 
-def _delete_clone(companion_id: str) -> bool:
+def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
+    """Delete a clone by id or name. False when there is none, the id is ambiguous, or it is another consumer's."""
     cid = _resolve_clone_companion_id(companion_id)
     if not cid or not _is_valid_companion_id(cid):
         return False
+    with _clone_write_lock(cid):
+        if _owned_by_another(cid, consumer):
+            return False
+        return _delete_clone_objects(cid)
 
+
+def _delete_clone_objects(cid: str) -> bool:
     prefix = f"voice_clones/{cid}/"
     keys = [k for k in _storage.list_keys(prefix) if k.startswith(prefix)]
     if not keys:
@@ -2390,10 +2840,11 @@ def _delete_clone(companion_id: str) -> bool:
     return removed > 0
 
 
-@app.delete("/clones/{companion_id}")
-async def delete_clone(companion_id: str):
+@app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
+async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Delete a stored clone. A missing, ambiguous, or another consumer's id is a 404."""
     try:
-        removed = await asyncio.to_thread(_delete_clone, companion_id)
+        removed = await asyncio.to_thread(_delete_clone, companion_id, consumer)
     except Exception as exc:
         logger.error("clone_delete_error", companion_id=companion_id, error=str(exc))
         return JSONResponse(status_code=500, content={"error": f"Failed to delete clone: {exc}"})
@@ -2443,7 +2894,7 @@ def _safetensors_metadata(data: bytes) -> dict:
         raise ValueError("prompt.safetensors has a malformed header")
     try:
         header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"prompt.safetensors has a malformed header: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError("prompt.safetensors has a malformed header")
@@ -2519,10 +2970,20 @@ def _build_clone_zip(companion_id: str) -> bytes:
     return zip_buf.getvalue()
 
 
-@app.get("/clones/{companion_id}/download")
-async def download_clone(companion_id: str):
+@app.get("/clones/{companion_id}/download", dependencies=[Depends(_clone_consumer)])
+async def download_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
+    """Download a clone as a zip. Another consumer's clone is a 404."""
+
+    def _download() -> bytes:
+        if not _is_valid_companion_id(companion_id):
+            raise ValueError(f"Invalid voice clone id: {companion_id!r}")
+        with _clone_write_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            return _build_clone_zip(companion_id)
+
     try:
-        data = await asyncio.to_thread(_build_clone_zip, companion_id)
+        data = await asyncio.to_thread(_download)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
@@ -2544,19 +3005,22 @@ class CloneExistsError(Exception):
     """The import's target companion_id already has a clone (and replace was not set)."""
 
 
-def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False) -> dict:
+def _import_clone(
+    zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False, owner: str | None = None
+) -> dict:
     """Validate and store a clone archive (prompt.safetensors [+ meta.json]).
 
     The target id comes from the override, else the archive's own metadata, so
     an existing clone under it is never replaced unless ``replace`` is true
-    (``CloneExistsError`` otherwise), as on the XTTS engine. An archive holding
+    (``CloneExistsError`` otherwise), as on the XTTS engine, and never when
+    another consumer owns it (``FileNotFoundError``, whatever ``replace`` says). An archive holding
     only a legacy prompt.pt is refused unread: uploaded bytes never reach
     torch.load or any other unpickler."""
     import torch
 
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    except zipfile.BadZipFile as exc:
+    except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
         raise ValueError(f"Not a valid zip archive: {exc}") from exc
 
     names = z.namelist()
@@ -2566,8 +3030,7 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
 
     prompt_name = _member(_ARCHIVE_PROMPT)
     meta_name = _member("meta.json")
-    # zipfile stops reading a member at its declared size, so checking that
-    # size bounds what z.read() inflates.
+    # The declared size is only a claim: _read bounds what is actually inflated.
     if prompt_name and z.getinfo(prompt_name).file_size > _MAX_PROMPT_BYTES:
         raise ValueError(f"{_ARCHIVE_PROMPT} is unexpectedly large")
     if meta_name and z.getinfo(meta_name).file_size > _MAX_META_BYTES:
@@ -2581,74 +3044,102 @@ def _import_clone(zip_bytes: bytes, companion_override: str, name_override: str,
             )
         raise ValueError(f"Archive does not contain {_ARCHIVE_PROMPT}")
 
+    def _read(name: str, limit: int) -> bytes:
+        # zipfile reads a deflated member only as far as it is asked to (limit + 1 here; z.read() asks for all of
+        # it), but it can't bound reading a bzip2, LZMA or zstd one, so the cap would not hold for those. Miso's own
+        # archives are deflated.
+        if z.getinfo(name).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError(
+                f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
+                "(only stored and deflated members are read)"
+            )
+        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
+        # CRC, an encrypted member, a corrupt or truncated stream.
+        try:
+            with z.open(name) as f:
+                return f.read(limit + 1)
+        except Exception as exc:
+            raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
+
     src_meta: dict = {}
     if meta_name:
+        meta_bytes = _read(meta_name, _MAX_META_BYTES)
         try:
-            src_meta = json.loads(z.read(meta_name).decode("utf-8"))
-        except (ValueError, json.JSONDecodeError):
+            src_meta = json.loads(meta_bytes.decode("utf-8"))
+        except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
             src_meta = {}
         if not isinstance(src_meta, dict):
             src_meta = {}  # valid JSON, but not an object: as good as no sidecar
 
-    prompt = _prompt_from_safetensors(z.read(prompt_name), src_meta.get("ref_text", ""))
+    prompt = _prompt_from_safetensors(_read(prompt_name, _MAX_PROMPT_BYTES), src_meta.get("ref_text", ""))
     sample_rate = prompt["sample_rate"]
 
     def _meta_str(field: str) -> str:
+        # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
         value = src_meta.get(field)
-        return value.strip() if isinstance(value, str) else ""
+        return value.encode("utf-8", "ignore").decode("utf-8").strip() if isinstance(value, str) else ""
+
+    num_clips = src_meta.get("num_clips")
+    if isinstance(num_clips, bool) or not isinstance(num_clips, int) or not 0 <= num_clips <= 1000:
+        num_clips = 0
 
     companion_id = (companion_override or "").strip() or _meta_str("companion_id")
     companion_id = _slugify(companion_id or name_override or _meta_str("name") or "imported-voice")
     companion_id = companion_id[:64].strip("-") or f"voice-{int(time.time())}"
     if not _is_valid_companion_id(companion_id):
         raise ValueError(f"Invalid companion_id: {companion_id!r}")
-    if not replace and _storage.exists(f"voice_clones/{companion_id}/prompt.pt"):
-        raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
-
     # Stored clones stay prompt.pt, re-serialised here from the validated tensors.
     buf = io.BytesIO()
     torch.save(prompt, buf)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
-
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
         "name": name_override or _meta_str("name") or companion_id,
-        "num_clips": src_meta.get("num_clips", 0),
-        # The clone's own rate: an imported prompt need not be at this server's SAMPLE_RATE.
-        "total_seconds": src_meta.get("total_seconds", round(prompt["ref_audio"].shape[-1] / sample_rate, 2)),
+        "num_clips": num_clips,
+        # From the validated prompt, never the sidecar; the clone's own rate, which need not be this server's.
+        "total_seconds": round(prompt["ref_audio"].shape[-1] / sample_rate, 2),
         "imported": True,
         "engine": "miso",
+        "owner": owner,
         "created_at": time.time(),
         **_sampling_meta_fields(src_meta),
     }
-    _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
-
-    _clone_cache[s3_key] = prompt
-    if len(_clone_cache) > _CLONE_CACHE_MAX:
-        _clone_cache.popitem(last=False)
+    with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, owner):
+            raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+        if not replace and _storage.exists(s3_key):
+            raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
+        _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
+        _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
+        _clone_cache[s3_key] = prompt
+        if len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}
 
 
-@app.post("/clones/import")
+@app.post("/clones/import", dependencies=[Depends(_clone_consumer)])
 async def import_clone(
     archive: UploadFile = File(...),
     voice_name: str = Form(""),
     companion_id: str = Form(""),
     replace: bool = Form(False),
+    consumer: str | None = Depends(_clone_consumer),
 ):
     """Import a downloaded voice archive. 409 when the target id already has a
-    clone, unless ``replace`` is true."""
+    clone, unless ``replace`` is true; 404 when another consumer owns it, whatever
+    ``replace`` says."""
     try:
         data = await read_upload(archive, MAX_ARCHIVE_BYTES, what="clone archive")
     except (TooLarge, BadInput) as exc:
         return _upload_refused(exc)
     try:
-        meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace)
+        meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
+    except FileNotFoundError as exc:  # another consumer's clone
+        return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
@@ -2709,19 +3200,40 @@ def _runtime() -> dict:
     return out
 
 
-@app.get("/health")
-async def health():
-    if _mgr.state == TTSState.LOADING:
-        return JSONResponse(status_code=503, content={"status": "loading"})
+async def _health_unready() -> Optional[dict]:
+    """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
+    model loads, and the engine's fields with ``"status": "stuck"`` when the GPU lock has been held past any possible
+    generation (that fails the container healthcheck). These are the bodies Miso has always sent, not ServiceHealth."""
+    if _mgr.state == ModelState.LOADING:
+        return {"status": "loading"}
     busy = _mgr.busy_info()
-    body = {
-        "status": "ok",
+    if _is_stuck(busy):
+        return {
+            "status": "stuck",
+            "capabilities": ["tts"],
+            **_health_fields(busy),
+            "image": _image(await asyncio.to_thread(_runtime)),
+            "stuck_after_s": STUCK_AFTER_S,
+        }
+    return None
+
+
+def _image(runtime: dict) -> dict:
+    # The release and revision baked in at build time, and the runtime libraries (_runtime); a container can't see
+    # its own image digest.
+    return {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": runtime}
+
+
+def _health_fields(busy: Optional[dict]) -> dict:
+    """Miso's own ``/health`` fields, beside ServiceHealth's (``image`` is added by the caller)."""
+    return {
         # A bool, as argus-cortex's ResidentHealth and argus-iris expect;
         # who holds the GPU lock is in `active` (smk762/voluptas#26).
         "busy": busy is not None,
         "active": busy,
         "engine": "miso",
-        "capabilities": ["tts"],  # the echo contracts this engine serves (docs/api.md)
+        "languages": list(SUPPORTED_LANGS),
+        "honoured_fields": list(HONOURED_FIELDS),
         "model": MODEL_SOURCE,
         "device": DEVICE,
         "model_state": _mgr.state.value,
@@ -2729,27 +3241,62 @@ async def health():
         "storage": STORAGE_BACKEND,
         "keep_alive_gpu": KEEP_ALIVE_GPU,
         "keep_alive_cpu": KEEP_ALIVE_CPU,
-        "idle_s": round(_mgr._idle_s(), 1) if _mgr.state in (TTSState.GPU, TTSState.CPU) else None,
+        "idle_s": round(_mgr._idle_s(), 1) if _mgr.state in (ModelState.GPU, ModelState.CPU) else None,
         "error": _mgr.error,
         "rss_mb": _rss_mb(),
         "gpu": _gpu_memory_info(),
-        # The release and revision baked in at build time, and the runtime libraries (_runtime); a container can't
-        # see its own image digest.
-        "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": await asyncio.to_thread(_runtime)},
     }
-    if _is_stuck(busy):
-        # Held past any possible generation: fail the container healthcheck.
-        body["status"] = "stuck"
-        body["stuck_after_s"] = STUCK_AFTER_S
-        return JSONResponse(status_code=503, content=body)
-    return body
+
+
+async def _health_extra() -> dict:
+    return {**_health_fields(_mgr.busy_info()), "image": _image(await asyncio.to_thread(_runtime))}
+
+
+async def _model_check() -> DependencyCheck:
+    """A model that failed to load makes the engine ``degraded`` (still 200: the next request retries the load)."""
+    failed = _mgr.state == ModelState.ERROR
+    return DependencyCheck(ok=not failed, detail="error" if failed else None)
+
+
+class _UnreadyHealth:
+    """Answers ``GET /health`` with the engine's own ``503`` while it cannot serve (``_health_unready``); every
+    other request, and ``/health`` while it serves, goes on to the app. Pure ASGI, so streams are not buffered."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/health":
+            body = await _health_unready()
+            if body is not None:
+                response = JSONResponse(body, status_code=503, headers={"Cache-Control": "no-store"})
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# GET /health is argus-cortex's ServiceHealth (service, version, status, started_at, capabilities, checks, build,
+# peer) with ResidentHealth's fields and Miso's own beside it. No readiness=: the 503s stay the ones above, which
+# argus-proof and the container healthcheck read. The check only reads state, so it is not cached.
+app.add_middleware(_UnreadyHealth)
+install_health(
+    app,
+    service="argus-echo",
+    version=ECHO_VERSION,
+    build=ECHO_REVISION,
+    capabilities=["tts"],  # the echo contracts this engine serves (docs/api.md)
+    checks={"model": _model_check},
+    extra=_health_extra,
+    check_ttl_s=0,
+)
 
 
 # ── GET /media/{key} ──────────────────────────────────────────────────────────
-# Serves generated audio / clone artifacts for the local storage backend so
-# `audio_url` is directly fetchable. (With the S3 backend, URLs point at MinIO
+# Serves generated audio (generated/*) for the local storage backend so
+# `audio_url` is directly fetchable. Clone artifacts are never served here. (With the S3 backend, URLs point at MinIO
 # and this route is unused.)
 
+_MEDIA_PREFIX = "generated"
 _MEDIA_CTYPES = {".wav": "audio/wav", ".json": "application/json", ".pt": "application/octet-stream", ".zip": "application/zip"}
 
 
@@ -2757,6 +3304,12 @@ _MEDIA_CTYPES = {".wav": "audio/wav", ".json": "application/json", ".pt": "appli
 async def serve_media(key: str):
     if not isinstance(_storage, LocalStorage):
         return JSONResponse(status_code=404, content={"error": "media route only serves the local backend"})
+    # Only generated audio (the audio_url /synthesise returns). voice_clones/* holds a person's reference audio
+    # and conditioning, which only the clone routes may hand out (they take a consumer's ECHO_CLONE_TOKENS bearer). Every segment is
+    # checked, so "generated/../voice_clones/..." can't step out of the prefix.
+    parts = key.split("/")
+    if parts[0] != _MEDIA_PREFIX or len(parts) < 2 or any(p in ("", ".", "..") or "\\" in p for p in parts):
+        return JSONResponse(status_code=404, content={"error": "not found"})
     try:
         found = _storage.exists(key)
     except ValueError:
@@ -2770,26 +3323,22 @@ async def serve_media(key: str):
 
 # ── Admin ─────────────────────────────────────────────────────────────────────
 
-# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's bearer). With the
-# token unset the routes are closed (503), unless ARGUS_ADMIN_INSECURE=1 opens them for local
-# development. The same rule holds on every argus-echo engine. Read per request, so rotating
-# the token needs no restart.
-def _admin_insecure() -> bool:
-    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's admin_bearer). With the token unset the
+# routes are closed (503) unless the suite's one dev opt-out applies: ARGUS_ADMIN_INSECURE is exactly 1, the server
+# listens on loopback (UVICORN_HOST; unset counts as every interface, which is what the image sets) and
+# ARGUS_PUBLISHED_BIND is set and loopback. It never applies in a container. A set token always wins. All of it is
+# read per request, so rotating the token needs no restart. The same rule holds on every argus-echo engine.
+def _listen_host() -> str:
+    return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 
-_admin_closed = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=False)
-_admin_open = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=True)
-
-
-async def _require_admin(conn: HTTPConnection) -> None:
-    await (_admin_open if _admin_insecure() else _admin_closed)(conn)
+_require_admin = admin_bearer(listen_host=_listen_host)
 
 
 @app.post("/admin/evict", dependencies=[Depends(_require_admin)])
-async def admin_evict():
-    await _mgr.demote_to_cpu()
-    return {"status": "evicted", "model_state": _mgr.state.value}
+async def post_admin_evict():
+    # The manager swallows a failed demote and records the resulting state.
+    return await admin_evict(_mgr)
 
 
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
@@ -2799,16 +3348,13 @@ async def admin_unload():
 
 
 @app.post("/admin/wake", dependencies=[Depends(_require_admin)])
-async def admin_wake():
-    try:
-        await _mgr.ensure_ready()
-    except Exception as exc:
-        return _load_failed_response(exc)
-    return {"status": "ready", "model_state": _mgr.state.value}
+async def post_admin_wake():
+    return await admin_wake(_mgr, _load_failed_response)
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("miso_server:app", host="0.0.0.0", port=PORT, log_level="info")
+    # The admin gate reads the same value (_listen_host), so it can't take a wider bind for loopback.
+    uvicorn.run("miso_server:app", host=_listen_host(), port=PORT, log_level="info")
 

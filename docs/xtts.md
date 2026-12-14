@@ -2,7 +2,8 @@
 
 [Coqui XTTS-v2](https://huggingface.co/coqui/XTTS-v2) through the maintained
 [`coqui-tts`](https://github.com/idiap/coqui-ai-TTS) fork: zero-shot cloning from several reference clips, 17
-languages, and streaming within a sentence. About 2 GB of VRAM, so it fits an 8 GB card.
+languages, and streaming within a sentence. About 2 GB of VRAM, so it fits an 8 GB card. It is the suite's
+cloning engine (argus-echo#51): clone voices here, and fine-tune it with argus-forge.
 
 Source: [engines/xtts/xtts_server.py](../engines/xtts/xtts_server.py). Contract: [api.md](api.md). Published on
 `8141` by `compose.yaml` (`--profile xtts`).
@@ -14,7 +15,8 @@ non-commercial use only. The image bakes them in and accepts that licence at bui
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `XTTS_MODEL` | `tts_models/multilingual/multi-dataset/xtts_v2` | Coqui model name |
+| `XTTS_MODEL` | `tts_models/multilingual/multi-dataset/xtts_v2` | Coqui model name, used only when `XTTS_WEIGHTS_DIR` is empty |
+| `XTTS_WEIGHTS_DIR` | empty | Directory of pinned stock weights (`config.json`, `model.pth`, `vocab.json`, `speakers_xtts.pth`). The image sets it to the files checked at build against `xtts_v2.sha256`. Empty, the server downloads `XTTS_MODEL` |
 | `XTTS_DEVICE` | `cuda:0` | `cuda:N` or `cpu` |
 | `XTTS_PRELOAD` | `0` | `1` loads the model at startup |
 | `XTTS_USE_DEEPSPEED` | `0` | `1` uses DeepSpeed inference (needs it installed) |
@@ -48,9 +50,11 @@ Reference-clip preprocessing, applied to each clip before the latents are comput
 
 Storage is S3 only: `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET_NAME` (compose:
 `XTTS_S3_BUCKET`, default `voice-xtts`) and `S3_PUBLIC_URL` (compose: `XTTS_S3_PUBLIC_URL`). The bucket must exist.
+`S3_PUBLIC_URL` is the base of the URLs the engine returns (`<S3_PUBLIC_URL>/<key>`); unset or empty, it is
+`<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>`. Set it when clients reach the store by another address than the engine does.
 `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` have no default: the server refuses to start without both, and
 likewise when `S3_ENDPOINT_URL` is not an http(s) URL (an empty one used to fail each `/synthesise` after
-rendering) or `S3_BUCKET_NAME` is empty.
+rendering), `S3_BUCKET_NAME` is empty, or a set `S3_PUBLIC_URL` is not an http(s) URL.
 
 ## GPU memory and CPU fallback
 

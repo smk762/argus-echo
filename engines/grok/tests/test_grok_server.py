@@ -1,0 +1,751 @@
+"""The Grok engine against a fake api.x.ai (an httpx MockTransport): no key, GPU or network needed."""
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import anyio  # noqa: E402
+import grok_server as gs  # noqa: E402
+import httpx  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+import structlog  # noqa: E402
+from argus_cortex.gpu_wire import ResidentHealth  # noqa: E402
+from argus_cortex.service import ServiceHealth  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+KEY = "xai-test-secret-key-0123456789"
+PCM = (np.array([0, 16384, -16384, 32767, -32768, 8192], dtype="<i2")).tobytes()
+
+
+class FakeXai:
+    """Records each request; answers per path from `routes`, a {(method, path): handler or Response} map."""
+
+    def __init__(self):
+        self.seen: list[httpx.Request] = []
+        self.routes: dict = {}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        answer = self.routes.get((request.method, request.url.path))
+        if answer is None:
+            return httpx.Response(404, json={"error": "no route"})
+        return answer(request) if callable(answer) else answer
+
+    def bodies(self, path: str) -> list[dict]:
+        return [json.loads(r.content) for r in self.seen if r.url.path == path]
+
+
+async def _chunks(parts):
+    for p in parts:
+        yield p
+
+
+@pytest.fixture
+def xai(monkeypatch, tmp_path):
+    fake = FakeXai()
+    monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(gs, "_voices_cache", (None, []))
+    monkeypatch.setattr(gs, "_spent_day", -1, raising=False)  # each test starts a new day's budget
+    monkeypatch.setenv("XAI_API_KEY", KEY)
+    yield fake
+    asyncio.run(gs._close_client())
+
+
+@pytest.fixture
+def client():
+    return TestClient(gs.app, raise_server_exceptions=False)
+
+
+@pytest.fixture(autouse=True)
+def _release_xai_client():
+    # A loop-per-test suite would otherwise leave the pooled client to GC, which cannot aclose() a dead loop.
+    yield
+    asyncio.run(gs._close_client())
+
+
+def _tts_ok(parts=(PCM,)):
+    # Split chunks, odd lengths included, as a network delivers them.
+    return lambda request: httpx.Response(200, content=_chunks(list(parts)), headers={"content-type": "audio/pcm"})
+
+
+# ── health ──
+
+
+def test_health_is_resident_and_service_health_and_advertises_tts(xai, client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    ResidentHealth.model_validate(body)
+    health = ServiceHealth.model_validate(body)
+    assert (health.service, health.status, health.capability_names) == ("argus-echo", "ok", ("tts",))
+    assert body["capabilities"] == ["tts"]
+    assert (body["engine"], body["device"], body["hosted"]) == ("grok", "remote", True)
+    assert body["model_state"] == "cpu" and body["busy"] is False
+    assert "gpu" not in body  # no CUDA device: ResidentHealth omits the block
+    assert xai.seen == []  # /health never calls xAI
+
+
+def test_health_says_whether_synthesis_needs_a_token_and_the_default_daily_budget(xai, client, monkeypatch):
+    assert gs.DAILY_CHARS == 250_000  # no GROK_DAILY_CHARS in the test environment: the default
+    assert client.get("/health").json()["daily_chars"]["limit"] == 250_000
+    assert client.get("/health").json()["synthesis_token_required"] is False  # conftest's ECHO_CLONE_INSECURE=1
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    assert client.get("/health").json()["synthesis_token_required"] is True
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    assert client.get("/health").json()["synthesis_token_required"] is True  # a configured token wins
+
+
+def test_a_refused_caller_costs_nothing(xai, client, monkeypatch):
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    before = gs._spent_today()
+    for path in ("/synthesise", "/synthesise/stream"):
+        assert client.post(path, json={"text": "hello"}).status_code == 401
+    assert xai.seen == [] and gs._spent_today() == before
+
+
+def test_health_lists_xais_languages_and_the_fields_grok_honours(xai, client):
+    body = client.get("/health").json()
+    assert len(body["languages"]) == 20 and "auto" not in body["languages"]
+    assert {"en", "pt-BR", "es-MX", "ar-EG"} <= set(body["languages"])
+    for code in body["languages"]:
+        assert gs.normalise_language(code) == code  # each is a code Grok sends to xAI as is
+    assert "seed" not in body["honoured_fields"]  # xAI has none
+    assert {"speed", "text_normalization", "replace", "optimize_streaming_latency"} <= set(body["honoured_fields"])
+    assert set(body["honoured_fields"]) <= set(gs.SynthesiseRequest.model_fields)
+
+
+def test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch):
+    monkeypatch.delenv("XAI_API_KEY")
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert (body["status"], body["model_state"], body["error"]) == ("degraded", "error", "XAI_API_KEY is not set")
+    assert body["checks"]["api_key"]["ok"] is False
+
+
+# ── synthesis ──
+
+
+def test_stream_relays_pcm_as_24k_f32le_across_odd_chunk_splits(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:3], PCM[3:4], PCM[4:]])
+    r = client.post("/synthesise/stream", json={"text": "hello", "speaker": "ara", "language": "en-US"})
+    assert r.status_code == 200
+    assert (r.headers["x-sample-rate"], r.headers["x-audio-format"], r.headers["x-channels"]) == (
+        "24000",
+        "pcm_f32le",
+        "1",
+    )
+    samples = np.frombuffer(r.content, dtype="<f4")
+    np.testing.assert_allclose(samples, [0, 0.5, -0.5, 32767 / 32768, -1.0, 0.25])
+    (sent,) = xai.bodies("/v1/tts")
+    assert sent["voice_id"] == "ara" and sent["language"] == "en"
+    assert sent["output_format"] == {"codec": "pcm", "sample_rate": 24000}
+    assert sent["optimize_streaming_latency"] == gs.STREAM_LATENCY
+    assert xai.seen[0].headers["authorization"] == f"Bearer {KEY}"
+
+
+def test_a_clone_wins_over_a_speaker_and_the_default_voice_is_eve(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    client.post("/synthesise/stream", json={"text": "a", "speaker": "rex", "voice_clone_id": "nlbqfwie"})
+    client.post("/synthesise/stream", json={"text": "b"})
+    assert [b["voice_id"] for b in xai.bodies("/v1/tts")] == ["nlbqfwie", "eve"]
+
+
+def test_speed_is_clamped_to_xais_range_and_other_engines_fields_are_ignored(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    body = {"text": "a", "speed": 3.0, "voice_description": "deep", "emotion": "happy", "device": "cpu", "seed": 7}
+    assert client.post("/synthesise/stream", json=body).status_code == 200
+    client.post("/synthesise/stream", json={"text": "a", "speed": 0.2, "replace": {"Argus": "AR-gus"}})
+    first, second = xai.bodies("/v1/tts")
+    assert first["speed"] == 1.5 and "voice_description" not in first and "seed" not in first
+    assert second["speed"] == 0.7 and second["replace"] == {"Argus": "AR-gus"}
+
+
+def test_unset_or_non_positive_speed_is_not_sent(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    for speed in (None, 0, -1.0):
+        assert client.post("/synthesise/stream", json={"text": "a", "speed": speed}).status_code == 200
+    assert all("speed" not in b for b in xai.bodies("/v1/tts"))
+
+
+def test_synthesise_stores_a_wav_and_serves_it(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:5], PCM[5:]])
+    r = client.post("/synthesise", json={"text": "hello", "seed": 3})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["format"] == "wav" and body["seed"] is None
+    assert body["duration_seconds"] == round(6 / 24000, 3)
+    name = body["audio_url"].rsplit("/media/", 1)[1]
+    wav_bytes = client.get(f"/media/{name}").content
+    with wave.open(io.BytesIO(wav_bytes)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (24000, 1, 2)
+        assert w.readframes(w.getnframes()) == PCM
+    assert "optimize_streaming_latency" not in xai.bodies("/v1/tts")[0]
+
+
+def test_synthesise_returns_null_seed_even_when_requested(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    for seed in (0, 42):
+        r = client.post("/synthesise", json={"text": "hello", "seed": seed})
+        assert r.status_code == 200
+        assert r.json()["seed"] is None
+    assert all("seed" not in b for b in xai.bodies("/v1/tts"))
+
+
+def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, client, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "MAX_PCM_BYTES", 8, raising=False)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([PCM[:6], PCM[6:]])  # 12 bytes
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 502 and "more than" in r.json()["error"]
+    assert list(tmp_path.glob("*.wav")) == []
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_media_serves_only_names_it_made(xai, client, tmp_path):
+    assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
+    (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
+    assert client.get("/media/" + "a" * 32 + ".wav").content == b"RIFF"
+    (tmp_path / "secret.txt").write_text("x")
+    for name in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):
+        assert client.get(f"/media/{name}").status_code == 404
+
+
+def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "MEDIA_MAX_FILES", 2)
+    for i in range(4):
+        path = tmp_path / f"{i:032x}.wav"
+        path.write_bytes(b"x")
+        os.utime(path, (1_000_000_000 + i, 1_000_000_000 + i))
+    monkeypatch.setattr(gs, "MEDIA_TTL_S", 0)
+    gs._prune_media()
+    assert sorted(p.name for p in tmp_path.glob("*.wav")) == [f"{2:032x}.wav", f"{3:032x}.wav"]
+
+
+def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
+    monkeypatch.delenv("XAI_API_KEY")
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "hi"})
+        assert r.status_code == 503 and "XAI_API_KEY" in r.json()["error"]
+    assert client.get("/speakers").status_code == 503
+    assert xai.seen == []
+
+
+def test_bad_requests_are_refused_before_xai(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "MAX_CHARS", 10)
+    assert client.post("/synthesise/stream", json={"text": "x" * 11}).status_code == 413
+    assert client.post("/synthesise/stream", json={"text": "hi", "language": "xx"}).status_code == 422
+    assert client.post("/synthesise/stream", json={"text": "hi", "speaker": "../keys"}).status_code == 422
+    assert client.post("/synthesise/stream", json={"text": ""}).status_code == 422
+    assert xai.seen == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("en", "en"),
+        ("EN_gb", "en"),
+        ("pt", "pt-BR"),
+        ("pt-pt", "pt-PT"),
+        ("es", "es-ES"),
+        ("zh-CN", "zh"),
+        ("auto", "auto"),
+    ],
+)
+def test_languages_map_onto_xais_codes(raw, code):
+    assert gs.normalise_language(raw) == code
+
+
+def test_the_daily_character_budget_stops_synthesis_before_xai(xai, client, monkeypatch):
+    # Synthesis is billed per character: past GROK_DAILY_CHARS nothing more is sent that day, whoever asks.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10, raising=False)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise/stream", json={"text": "abcdef"}).status_code == 200
+    assert client.post("/synthesise", json={"text": "abcd"}).status_code == 200  # exactly the budget
+    assert client.get("/health").json()["daily_chars"] == {"limit": 10, "used": 10}
+    sent = len(xai.seen)
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "a"})
+        assert r.status_code == 429 and "GROK_DAILY_CHARS" in r.json()["error"]
+        assert 0 < int(r.headers["retry-after"]) <= 86401
+    assert len(xai.seen) == sent, "a refused request reached xAI"
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    for path in ("/synthesise", "/synthesise/stream"):
+        assert client.post(path, json={"text": "abcdefgh"}).status_code == 503
+    monkeypatch.delenv("XAI_API_KEY")
+    assert client.post("/synthesise", json={"text": "abcdefgh"}).status_code == 503
+    monkeypatch.setenv("XAI_API_KEY", KEY)
+    assert gs._spent_today() == 0  # nothing rendered, nothing counted
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abcdefgh"}).status_code == 200
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 429
+    now = gs.time.time()
+    monkeypatch.setattr(gs.time, "time", lambda: now + 86400)
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    assert gs._spent_today() == 3
+
+
+_BUDGET_SCRIPT = """
+import httpx, grok_server as gs
+from fastapi.testclient import TestClient
+
+calls = []
+def xai(request):
+    calls.append(request)
+    return httpx.Response(200, content=b"\\x00\\x00\\x01\\x00", headers={"content-type": "audio/pcm"})
+
+gs.transport = httpx.MockTransport(xai)
+client = TestClient(gs.app)
+statuses = [client.post("/synthesise/stream", json={"text": t}).status_code for t in ("abcde", "f", "g")]
+print(*statuses, len(calls))
+"""
+
+
+def test_the_budget_is_read_from_the_environment_and_refuses_with_429(tmp_path):
+    # In a process of its own, through the setting and the routes only: an engine started with GROK_DAILY_CHARS=5
+    # relays five characters, then answers 429 without calling xAI.
+    env = dict(os.environ, ARGUS_ENV_FILE="off", GROK_DATA_DIR=str(tmp_path), XAI_API_KEY=KEY, GROK_DAILY_CHARS="5")
+    out = subprocess.run(
+        [sys.executable, "-c", _BUDGET_SCRIPT],
+        cwd=os.path.join(os.path.dirname(__file__), ".."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.splitlines()[-1].split() == ["200", "429", "429", "1"]
+
+
+def test_a_zero_budget_is_no_limit(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 0)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "a" * gs.MAX_CHARS}).status_code == 200
+    assert client.get("/health").json()["daily_chars"] == {"limit": None, "used": gs.MAX_CHARS}
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected", "retry"),
+    [
+        (401, {}, 502, None),
+        (404, {}, 422, None),
+        (400, {}, 422, None),
+        (429, {"retry-after": "7"}, 503, "7"),
+        (500, {}, 503, "5"),
+    ],
+)
+def test_upstream_errors_map_to_contract_answers(xai, client, status, headers, expected, retry):
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(status, json={"error": "nope"}, headers=headers)
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "hi"})
+        assert r.status_code == expected
+        assert r.headers.get("retry-after") == retry
+
+
+def test_the_key_is_never_logged_or_returned(xai, client, capsys):
+    # xAI echoing the key back in an error body is the worst case; the engine still mustn't print its own header.
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(401, json={"error": "invalid key"})
+    xai.routes[("GET", "/v1/tts/voices")] = httpx.Response(500, text="boom")
+    with structlog.testing.capture_logs() as logs:
+        answers = [
+            client.post("/synthesise/stream", json={"text": "hi"}).text,
+            client.post("/synthesise", json={"text": "hi"}).text,
+            client.get("/speakers").text,
+            client.get("/health").text,
+        ]
+    out = capsys.readouterr()
+    assert logs  # the failures were logged
+    assert KEY not in json.dumps(logs, default=str) + "".join(answers) + out.out + out.err
+
+
+# ── voices ──
+
+
+def test_speakers_lists_xais_voices_without_loading_anything_and_caches_them(xai, client):
+    xai.routes[("GET", "/v1/tts/voices")] = httpx.Response(
+        200, json={"voices": [{"voice_id": "eve", "name": "Eve"}, {"voice_id": "rex", "name": "Rex"}]}
+    )
+    first = client.get("/speakers").json()["speakers"]
+    second = client.get("/speakers").json()["speakers"]
+    assert [s["name"] for s in first] == ["eve", "rex"] == [s["name"] for s in second]
+    assert first[0]["display_name"] == "Eve" and first[0]["default"] is True
+    assert len(xai.seen) == 1
+
+
+def test_speakers_caches_an_empty_voice_list_too(xai, client):
+    xai.routes[("GET", "/v1/tts/voices")] = httpx.Response(200, json={"voices": []})
+    assert client.get("/speakers").json()["speakers"] == []
+    assert client.get("/speakers").json()["speakers"] == []
+    assert len(xai.seen) == 1  # an empty but successful answer is cached for VOICES_TTL_S
+
+
+def test_clones_lists_custom_voices_across_pages(xai, client):
+    def page(request):
+        if request.url.params.get("pagination_token") == "p2":
+            return httpx.Response(200, json={"voices": [{"voice_id": "bbbbbbbb"}], "pagination_token": None})
+        return httpx.Response(
+            200, json={"voices": [{"voice_id": "aaaaaaaa", "name": "Narrator"}], "pagination_token": "p2"}
+        )
+
+    xai.routes[("GET", "/v1/custom-voices")] = page
+    clones = client.get("/clones").json()["clones"]
+    assert [(c["companion_id"], c["voice_clone_id"], c["name"]) for c in clones] == [
+        ("aaaaaaaa", "aaaaaaaa", "Narrator"),
+        ("bbbbbbbb", "bbbbbbbb", "bbbbbbbb"),
+    ]
+
+
+def test_clone_without_enterprise_is_403_pointing_at_the_console(xai, client):
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(403, json={"error": "enterprise only"})
+    r = client.post(
+        "/clone-voice", data={"companion_id": "narrator"}, files={"audio": ("a.wav", b"RIFF....", "audio/wav")}
+    )
+    assert r.status_code == 403
+    assert "console" in r.json()["error"] and "voice_clone_id" in r.json()["error"]
+
+
+def test_clone_with_enterprise_is_201_and_returns_xais_voice_id(xai, client):
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(
+        201, json={"voice_id": "nlbqfwie", "name": "Narrator", "language": "en", "created_at": "2026-11-29T00:00:00Z"}
+    )
+    r = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator", "voice_name": "Narrator", "language": "en"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+    )
+    assert r.status_code == 201
+    body = r.json()
+    assert (body["companion_id"], body["voice_clone_id"], body["requested_companion_id"]) == (
+        "nlbqfwie",
+        "nlbqfwie",
+        "narrator",
+    )
+    sent = xai.seen[0]
+    assert b'name="file"; filename="a.wav"' in sent.content and b"Narrator" in sent.content
+
+
+def test_clone_takes_exactly_one_clip_under_the_cap(xai, client, monkeypatch):
+    two = [("audio", ("a.wav", b"x", "audio/wav")), ("audio", ("b.wav", b"y", "audio/wav"))]
+    assert client.post("/clone-voice", data={"companion_id": "n"}, files=two).status_code == 422
+    monkeypatch.setattr(gs, "MAX_CLIP_BYTES", 4)
+    big = {"audio": ("a.wav", b"12345", "audio/wav")}
+    assert client.post("/clone-voice", data={"companion_id": "n"}, files=big).status_code == 413
+    assert xai.seen == []
+
+
+def test_delete_clone(xai, client):
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(200, json={"deleted": True})
+    assert client.delete("/clones/nlbqfwie").json()["status"] == "deleted"
+    assert client.delete("/clones/gone1234").status_code == 404
+
+
+def test_delete_takes_any_2xx_as_done(xai, client):
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    r = client.delete("/clones/nlbqfwie")
+    assert r.status_code == 200 and r.json()["status"] == "deleted"
+
+
+@pytest.mark.parametrize("path", ["/clone-voice", "/synthesise", "/synthesise/stream"])
+def test_a_body_over_the_cap_is_413_before_the_token_check(xai, client, monkeypatch, path):
+    # FastAPI reads a body before the token dependency runs: the cap stops it first, declared or streamed.
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    monkeypatch.setattr(gs, "_FORM_SLACK", 0)
+    monkeypatch.setattr(gs, "MAX_CLIP_BYTES", 64)
+    monkeypatch.setattr(gs, "MAX_CHARS", 8)
+    declared = client.post(path, content=b"x" * 65, headers={"Content-Type": "application/json"})
+    assert declared.status_code == 413
+    streamed = client.post(
+        path, content=iter([b"x" * 16] * 10), headers={"Content-Type": "multipart/form-data; boundary=b"}
+    )
+    assert streamed.status_code == 413
+    assert client.post(path, content=b"{}", headers={"Content-Type": "application/json"}).status_code == 401
+    assert xai.seen == []
+
+
+def test_every_route_gives_its_slot_back(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    client.post("/synthesise/stream", json={"text": "a"})
+    client.post("/synthesise", json={"text": "a"})
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    client.post("/synthesise/stream", json={"text": "a"})
+    client.post("/synthesise", json={"text": "a"})
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+    assert client.get("/health").json()["busy"] is False
+
+
+class _TrackedStream(httpx.AsyncByteStream):
+    """An xAI response body that records being closed and can fail mid-read."""
+
+    def __init__(self, parts=(PCM,), fail: Exception | None = None):
+        self.parts, self.fail, self.closed = list(parts), fail, False
+
+    async def __aiter__(self):
+        for p in self.parts:
+            yield p
+        if self.fail is not None:
+            raise self.fail
+
+    async def aclose(self):
+        self.closed = True
+
+
+def test_a_client_gone_before_the_headers_gives_the_slot_and_connection_back(xai):
+    # The body generator never starts, so its finally can't be what releases the slot and xAI's response.
+    tracked = _TrackedStream()
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(200, stream=tracked)
+    body = json.dumps({"text": "a"}).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/synthesise/stream",
+        "raw_path": b"/synthesise/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    inbox = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return inbox.pop(0) if inbox else {"type": "http.disconnect"}
+
+    async def send(message):
+        raise OSError("client went away")
+
+    raised: list[BaseException] = []
+
+    async def run():
+        try:
+            await gs.app(scope, receive, send)
+        except BaseException as exc:  # the app may re-raise the send failure; only what it holds afterwards matters
+            raised.append(exc)
+        await gs._close_client()
+
+    asyncio.run(run())
+    assert all("client went away" in repr(exc) for exc in raised)
+    assert len(xai.seen) == 1
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+    assert tracked.closed
+
+
+def test_a_failed_read_of_xais_error_body_is_a_contract_error_and_closes_the_response(xai, client):
+    tracked = _TrackedStream(parts=(b'{"error": "ov',), fail=httpx.ReadError("connection dropped"))
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(500, stream=tracked)
+    r = client.post("/synthesise", json={"text": "a"})
+    assert r.status_code == 502 and "ReadError" in r.json()["error"]
+    assert tracked.closed
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_the_engine_takes_no_gpu_and_registers_with_no_broker():
+    # A hosted engine holds no VRAM: no iris resident, no broker registration, no admin lifecycle routes.
+    source = Path(gs.__file__).read_text()
+    assert "aregistered" not in source and "/admin/" not in source
+    tenant = (Path(gs.__file__).resolve().parents[2] / "gpu-tenant.yaml").read_text()
+    assert "argus-echo-grok" not in tenant
+
+
+def test_requests_share_one_client_and_a_new_key_needs_no_restart(xai, monkeypatch):
+    # One pooled client per event loop: connections to xAI (DNS, TLS) are reused, not opened per request. The key is
+    # sent per request, so rotating XAI_API_KEY takes effect on the next one.
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    xai.routes[("GET", "/v1/custom-voices")] = httpx.Response(200, json={"voices": [], "pagination_token": None})
+    built = []
+    real = httpx.AsyncClient
+
+    def counting(*args, **kwargs):
+        built.append(kwargs.get("limits"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gs.httpx, "AsyncClient", counting)
+    with TestClient(gs.app) as client:  # one event loop for the app's lifetime, as under uvicorn
+        assert client.post("/synthesise/stream", json={"text": "a"}).status_code == 200
+        assert client.post("/synthesise", json={"text": "b"}).status_code == 200
+        monkeypatch.setenv("XAI_API_KEY", "rotated-key")
+        assert client.get("/clones").status_code == 200
+        shared = gs._http
+    assert len(built) == 1 and built[0].keepalive_expiry == gs.KEEPALIVE_S
+    assert [r.headers["authorization"] for r in xai.seen] == [f"Bearer {KEY}", f"Bearer {KEY}", "Bearer rotated-key"]
+    assert shared.is_closed and gs._http is None  # the lifespan closes the pool on shutdown
+
+
+def test_a_new_event_loop_gets_a_new_client_even_when_its_id_is_reused(xai, monkeypatch):
+    # CPython can give a collected loop's id() to the next loop. Keyed on the id, the cache would hand the new loop
+    # a client whose pooled connections belong to the closed one; every id is made equal here to force that case.
+    monkeypatch.setattr(gs, "id", lambda _obj: 1, raising=False)
+
+    async def get():
+        return gs._client()
+
+    first = asyncio.run(get())
+    second = asyncio.run(get())
+    assert second is not first
+
+
+class _IdleSocket:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _IdleStream:
+    """A pooled stream shaped like httpcore's: sync ``close``, optional inner stream."""
+
+    def __init__(self, sock: _IdleSocket) -> None:
+        self._stream = sock
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class _IdleConn:
+    def __init__(self, stream: _IdleStream) -> None:
+        self._network_stream = stream
+
+
+def test_a_replaced_client_is_closed_when_its_loop_is_already_gone(monkeypatch):
+    # asyncio.run closes the loop before the next call, so the old client's aclose() cannot be scheduled on it.
+    # Replacing it must still drop the keep-alive pool; GC only warns and leaves the sockets open.
+    monkeypatch.setattr(gs, "transport", None)
+    sock = _IdleSocket()
+
+    async def open_client():
+        return gs._client()
+
+    first = asyncio.run(open_client())
+    pool = first._transport._pool
+    pool._connections.append(_IdleConn(_IdleStream(sock)))
+    try:
+        second = asyncio.run(open_client())
+        assert second is not first
+        assert first.is_closed and sock.closed
+    finally:
+        asyncio.run(gs._close_client())
+
+
+def test_a_replaced_client_is_closed_when_the_transport_changes(monkeypatch):
+    # Same loop, new transport (what a test does when it swaps the fake api.x.ai): the old client is still live,
+    # so its aclose() has to be scheduled on this loop rather than overwritten.
+    closed: list[bool] = []
+
+    class Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200)
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    async def run():
+        first = gs._client()
+        monkeypatch.setattr(gs, "transport", Transport())
+        second = gs._client()
+        for _ in range(10):
+            if first.is_closed:
+                break
+            await asyncio.sleep(0)
+        assert second is not first and first.is_closed and closed == [True]
+        await gs._close_client()
+
+    monkeypatch.setattr(gs, "transport", Transport())
+    try:
+        asyncio.run(run())
+    finally:
+        if gs._http is not None and not gs._http.is_closed:
+            asyncio.run(gs._close_client())
+
+
+def test_on_close_runs_to_the_end_when_the_request_is_cancelled(xai):
+    # A cancelled request (a disconnect, a shutdown) is still cancelled inside the finally: an on_close that awaits
+    # must be shielded, or it stops at its first checkpoint and the slot or xAI's response stays held.
+    done = []
+
+    async def on_close():
+        await anyio.sleep(0)  # a checkpoint, as a real aclose() has
+        done.append(True)
+
+    async def body():
+        yield b"x"
+
+    async def receive():
+        await anyio.sleep_forever()
+
+    async def send(message):
+        pass
+
+    async def run():
+        response = gs._RelayResponse(body(), on_close=on_close)
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await response({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, send)
+
+    asyncio.run(run())
+    assert done == [True]
+
+
+def test_a_stream_xai_cuts_after_the_200_is_aborted_not_ended_cleanly(xai):
+    # The 200 is out, so the only signal left is the transport: the app raises, the server closes the connection
+    # without the chunked body's terminator, and the client can't take truncated audio for a complete stream.
+    tracked = _TrackedStream(parts=(PCM,), fail=httpx.ReadError("connection dropped"))
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(200, stream=tracked)
+    body = json.dumps({"text": "a"}).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/synthesise/stream",
+        "raw_path": b"/synthesise/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    inbox = [{"type": "http.request", "body": body, "more_body": False}]
+    sent: list[dict] = []
+    raised: list[BaseException] = []
+
+    async def receive():
+        if inbox:
+            return inbox.pop(0)
+        await anyio.sleep_forever()
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        try:
+            await gs.app(scope, receive, send)
+        except Exception as exc:
+            raised.append(exc)
+        await gs._close_client()
+
+    asyncio.run(run())
+    assert sent[0]["status"] == 200
+    bodies = [m for m in sent if m["type"] == "http.response.body"]
+    assert b"".join(m["body"] for m in bodies) and all(m.get("more_body") for m in bodies)  # audio, then no end
+    assert len(raised) == 1 and "StreamAborted" in repr(raised[0])
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+    assert tracked.closed

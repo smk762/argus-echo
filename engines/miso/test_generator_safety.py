@@ -65,9 +65,10 @@ class CheckpointLoadTest(unittest.TestCase):
     def test_pickled_checkpoint_cannot_run_code(self):
         path = os.path.join(self.tmp.name, "model.pt")
         with open(path, "wb") as f:
-            pickle.dump({"w": _Boom()}, f)
+            pickle.dump({"w": _Boom()}, f)  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         _ran.clear()
-        with self.assertRaises(Exception):
+        # torch.load(weights_only=True) refuses the unknown global: that refusal, not some other failure, is the guard.
+        with self.assertRaisesRegex(pickle.UnpicklingError, "Weights only load failed"):
             gen_mod._load_model(path, None, device="cpu", dtype=torch.float32)
         self.assertEqual(_ran, [])
 
@@ -77,6 +78,25 @@ class CheckpointLoadTest(unittest.TestCase):
         model = gen_mod._load_model(path, None, device="cpu", dtype=torch.float32)
         self.assertEqual(model.w.tolist(), [1.0, 1.0])
         self.assertFalse(model.training)
+
+
+class SampleTopkBoundsTest(unittest.TestCase):
+    def test_topk_outside_vocab_is_clamped(self):
+        logits = torch.tensor([[1.0, 2.0, 0.5, 0.25]])
+        vocab = logits.size(-1)
+        torch.manual_seed(0)
+        oversized = models.sample_topk(logits, 10_000, 1.0)
+        torch.manual_seed(0)
+        full = models.sample_topk(logits, vocab, 1.0)
+        self.assertEqual(oversized.tolist(), full.tolist())
+        self.assertTrue(0 <= oversized.item() < vocab)
+
+        for bad in (0, -3):
+            torch.manual_seed(1)
+            sample = models.sample_topk(logits, bad, 1.0)
+            torch.manual_seed(1)
+            only_max = models.sample_topk(logits, 1, 1.0)
+            self.assertEqual(sample.tolist(), only_max.tolist())
 
 
 class BackboneConfigTest(unittest.TestCase):

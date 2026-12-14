@@ -34,6 +34,20 @@ class LocalStorageTest(unittest.TestCase):
         self.assertEqual(self.storage._path("/etc/passwd"), os.path.join(self.root, "etc/passwd"))
         self.assertEqual(self.storage._path("a/../b.wav"), os.path.join(self.root, "b.wav"))
 
+    def test_an_unnormalised_root_still_stores_and_confines(self):
+        for root in (self.root + "/", os.path.join(self.root, ".", "")):
+            storage = srv.LocalStorage(root, "http://x")
+            storage.put("generated/a.wav", b"RIFF")
+            self.assertEqual(storage.get("generated/a.wav"), b"RIFF")
+            self.assertEqual(storage.list_keys("generated/"), ["generated/a.wav"])
+            with self.assertRaises(ValueError):
+                storage._path("../secret.txt")
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.outer.name)
+        relative = srv.LocalStorage("./data/", "http://x")
+        self.assertEqual(relative.get("generated/a.wav"), b"RIFF")
+
     def test_media_route_answers_404_for_traversal(self):
         self.storage.put("generated/a.wav", b"RIFF")
         self.assertEqual(self.client.get("/media/generated/a.wav").content, b"RIFF")
@@ -72,6 +86,26 @@ class LocalStorageTest(unittest.TestCase):
 
 
 class S3CredentialsTest(unittest.TestCase):
+    def setUp(self):
+        # mock.patch.dict only overlays keys, so an S3_* value exported in the developer's or CI shell would
+        # leak into any test that doesn't set it. Clear them for every test in this class.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("S3_")}
+        patcher = mock.patch.dict("os.environ", env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_setup_hides_ambient_s3_variables(self):
+        # A developer or CI shell may export S3_* values; the tests below must not inherit them.
+        ambient = {"S3_ENDPOINT_URL": "localhost:9000", "S3_BUCKET_NAME": "", "S3_PUBLIC_URL": "ftp://cdn.example"}
+        with mock.patch.dict("os.environ", ambient):
+            probe = S3CredentialsTest("test_configured_credentials_are_used")
+            probe.setUp()
+            try:
+                for name in ambient:
+                    self.assertNotIn(name, os.environ)
+            finally:
+                probe.doCleanups()
+
     def test_no_default_credentials(self):
         for env in ({}, {"S3_ACCESS_KEY_ID": "key"}, {"S3_ACCESS_KEY_ID": "", "S3_SECRET_ACCESS_KEY": "secret"}):
             with mock.patch.dict("os.environ", env):
@@ -80,6 +114,80 @@ class S3CredentialsTest(unittest.TestCase):
                         os.environ.pop(name, None)
                 with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
                     srv.S3Storage()
+
+    def test_an_unusable_endpoint_is_refused_at_startup(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        for endpoint in ("", "   ", "localhost:9000", "ftp://minio:9000", "http://"):
+            with mock.patch.dict("os.environ", {**creds, "S3_ENDPOINT_URL": endpoint}):
+                with self.assertRaisesRegex(RuntimeError, "S3_ENDPOINT_URL", msg=endpoint):
+                    srv.S3Storage()
+
+    def test_an_empty_bucket_is_refused_at_startup(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        for bucket in ("", "  "):
+            with mock.patch.dict("os.environ", {**creds, "S3_BUCKET_NAME": bucket}):
+                with self.assertRaisesRegex(RuntimeError, "S3_BUCKET_NAME", msg=repr(bucket)):
+                    srv.S3Storage()
+
+    def test_a_usable_endpoint_and_bucket_start(self):
+        env = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret",
+               "S3_ENDPOINT_URL": " https://s3.example:9000 ", "S3_BUCKET_NAME": "miso-voice"}
+        with mock.patch.dict("os.environ", env):
+            store = srv.S3Storage()
+        self.assertEqual((store.endpoint, store.bucket), ("https://s3.example:9000", "miso-voice"))
+
+    def test_the_public_url_defaults_to_the_configured_endpoint_and_bucket(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        target = {"S3_ENDPOINT_URL": "https://s3.example:9000/", "S3_BUCKET_NAME": "clones"}
+        for public in (None, "", "  "):  # compose passes an empty S3_PUBLIC_URL when the deployment sets none
+            with mock.patch.dict("os.environ", {**creds, **target}):
+                os.environ.pop("S3_PUBLIC_URL", None)
+                if public is not None:
+                    os.environ["S3_PUBLIC_URL"] = public
+                store = srv.S3Storage()
+            self.assertEqual(store.url_for("generated/a.wav"), "https://s3.example:9000/clones/generated/a.wav",
+                             msg=repr(public))
+
+    def test_an_explicit_public_url_is_kept(self):
+        env = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret",
+               "S3_ENDPOINT_URL": "http://minio:9000", "S3_PUBLIC_URL": " https://cdn.example/voice/ "}
+        with mock.patch.dict("os.environ", env):
+            store = srv.S3Storage()
+        self.assertEqual(store.url_for("generated/a.wav"), "https://cdn.example/voice/generated/a.wav")
+
+    def test_an_unusable_public_url_is_refused_at_startup(self):
+        creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
+        for public in ("cdn.example/voice", "ftp://cdn.example/voice", "http://"):
+            with mock.patch.dict("os.environ", {**creds, "S3_PUBLIC_URL": public}):
+                with self.assertRaisesRegex(RuntimeError, "S3_PUBLIC_URL", msg=public):
+                    srv.S3Storage()
+
+    def _s3_with_head_error(self, code):
+        from botocore.exceptions import ClientError
+
+        with mock.patch.dict("os.environ", {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}):
+            store = srv.S3Storage()
+        store._client = mock.Mock()
+        store._client.head_object.side_effect = ClientError({"Error": {"Code": code}}, "HeadObject")
+        return store
+
+    def test_only_a_missing_object_is_not_found(self):
+        for code in ("404", "NoSuchKey", "NotFound"):
+            store = self._s3_with_head_error(code)
+            self.assertFalse(store.exists("voice_clones/alice/prompt.pt"), code)
+            self.assertFalse(store.delete("voice_clones/alice/prompt.pt"), code)
+            store._client.delete_object.assert_not_called()
+
+    def test_other_s3_errors_are_raised_not_reported_missing(self):
+        from botocore.exceptions import ClientError
+
+        for code in ("AccessDenied", "403", "NoSuchBucket", "SlowDown", "InternalError"):
+            store = self._s3_with_head_error(code)
+            with self.assertRaises(ClientError, msg=code):
+                store.exists("voice_clones/alice/prompt.pt")
+            with self.assertRaises(ClientError, msg=code):
+                store.delete("voice_clones/alice/prompt.pt")
+            store._client.delete_object.assert_not_called()
 
     def test_configured_credentials_are_used(self):
         with mock.patch.dict("os.environ", {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}):

@@ -16,6 +16,7 @@ import httpx
 import numpy as np
 import soundfile as sf
 import torch
+from argus_cortex.peers import PeerRefused
 from fastapi.testclient import TestClient
 
 import miso_server as srv
@@ -102,6 +103,44 @@ class QuickMetricsTest(unittest.TestCase):
     def test_vad_failure_keeps_the_raw_length(self):
         m = self._metrics({"side_effect": RuntimeError("vad broke")})
         self.assertEqual(m["speech_seconds"], 2.0)
+
+
+class AnalyzeClipsTest(unittest.TestCase):
+    def test_a_clip_whose_snr_could_not_be_measured_ranks_last(self):
+        # argus_cortex.clamp01(nan) is 0.0; the old _clamp01 gave 1.0, so the clip ranked as the cleanest one.
+        good = {"flags": [], "raw_seconds": 8.0, "peak": 0.5, "clip_ratio": 0.0, "speech_seconds": 8.0}
+
+        def metrics(path):
+            return {**good, "flags": [], "snr_db": float("nan") if path == "nan" else 30.0}
+
+        with mock.patch.object(srv, "_quick_clip_metrics", side_effect=metrics):
+            out = srv._analyze_clips(["good1", "nan", "good2"], ["good1", "nan", "good2"])
+        self.assertEqual(out["order"][-1], 1)
+        self.assertLess(out["clips"][1]["score"], out["clips"][0]["score"])
+
+    def test_a_clip_with_no_speech_is_flagged_very_short_and_not_recommended(self):
+        # speech_seconds 0.0 is a measurement (VAD found nothing), not a missing value.
+        def metrics(path):
+            speech = 0.0 if path == "silent" else 8.0
+            return {"flags": [], "raw_seconds": 8.0, "peak": 0.5, "clip_ratio": 0.0, "speech_seconds": speech}
+
+        with mock.patch.object(srv, "_quick_clip_metrics", side_effect=metrics), mock.patch.object(
+            srv, "ANALYZE_SCORE_THRESHOLD", 0
+        ):
+            out = srv._analyze_clips(["good", "silent"], ["good", "silent"])
+        silent = out["clips"][1]
+        self.assertIn("very_short", silent["flags"])
+        self.assertFalse(silent["recommended"])
+        self.assertTrue(out["clips"][0]["recommended"])
+        self.assertNotIn("very_short", out["clips"][0]["flags"])
+
+    def test_mismatched_clips_and_names_are_refused_not_truncated(self):
+        good = {"flags": [], "raw_seconds": 8.0, "peak": 0.5, "clip_ratio": 0.0, "speech_seconds": 8.0, "snr_db": 30.0}
+        with mock.patch.object(srv, "_quick_clip_metrics", side_effect=lambda path: dict(good, flags=[])):
+            with self.assertRaises(ValueError):
+                srv._analyze_clips(["a", "b", "c"], ["a", "b"])
+            with self.assertRaises(ValueError):
+                srv._analyze_clips(["a"], ["a", "b"])
 
 
 class FitContextTest(unittest.TestCase):
@@ -227,6 +266,73 @@ class CloneVoiceTest(_LocalStorageCase):
         self.assertEqual(r.json()["reference_text_source"], "request")
         self.assertNotIn("reference_text_stt", r.json())
 
+    def test_the_calling_consumer_is_the_clones_owner_on_create_and_import(self):
+        # The clone routes record the named consumer (ECHO_CLONE_TOKENS) that made or imported the clone.
+        tokens = "argus-mask:mask-token-0123456789abcdef,agent-composer:composer-token-0123456789abcdef"
+        self._preprocess(torch.full((3 * SR,), 0.25))
+        self._stt(lambda req, i: httpx.Response(500))
+        with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": tokens}):
+            mask = {"Authorization": "Bearer mask-token-0123456789abcdef"}
+            r = self.client.post(
+                "/clone-voice",
+                files=[("audio", ("a.wav", b"clip-0", "audio/wav"))],
+                data={"companion_id": "alice", "reference_text": "my own words"},
+                headers=mask,
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["owner"], "argus-mask")
+            meta = json.loads(self.storage.get("voice_clones/alice/meta.json"))
+            self.assertEqual(meta["owner"], "argus-mask")
+            archive = _archive({"ref_audio": torch.zeros(SR)}, {**meta, "owner": "someone-else"})
+            composer = {"Authorization": "Bearer composer-token-0123456789abcdef"}
+            r = self.client.post(
+                "/clones/import",
+                files={"archive": ("a.zip", archive, "application/zip")},
+                data={"companion_id": "alice-copy"},
+                headers=composer,
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(json.loads(self.storage.get("voice_clones/alice-copy/meta.json"))["owner"], "agent-composer")
+
+    def test_clips_the_cap_cuts_out_are_not_counted(self):
+        self._preprocess(torch.full((3 * SR,), 0.25), torch.full((3 * SR,), 0.25), torch.full((3 * SR,), 0.25))
+        with mock.patch.object(srv, "STT_URL", ""), mock.patch.object(srv, "REF_MAX_SECONDS", 5.0):
+            r = self._post(files=[("audio", (f"{i}.wav", f"clip-{i}".encode(), "audio/wav")) for i in range(3)])
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["num_clips"], 2)
+        self.assertEqual(json.loads(self.storage.get("voice_clones/alice/meta.json"))["num_clips"], 2)
+
+    def test_caller_transcript_of_a_dropped_clip_is_refused_without_stt(self):
+        self._preprocess(torch.full((3 * SR,), 0.25))
+        files = [("audio", ("bad.wav", b"broken", "audio/wav")), ("audio", ("a.wav", b"clip-0", "audio/wav"))]
+        with mock.patch.object(srv, "STT_URL", ""):
+            r = self._post(files=files, reference_text="words from both clips")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("failed preprocessing", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+    def test_caller_transcript_of_a_capped_reference_is_refused_without_stt(self):
+        self._preprocess(torch.full((3 * SR,), 0.25), torch.full((3 * SR,), 0.25))
+        files = [("audio", (f"{i}.wav", f"clip-{i}".encode(), "audio/wav")) for i in range(2)]
+        with mock.patch.object(srv, "STT_URL", ""), mock.patch.object(srv, "REF_MAX_SECONDS", 4.0):
+            r = self._post(files=files, reference_text="all six seconds")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("MISO_REF_MAX_SECONDS", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+    def test_caller_transcript_that_no_longer_matches_is_replaced_by_stt(self):
+        self._preprocess(torch.full((3 * SR,), 0.25), torch.full((3 * SR,), 0.25))
+        seen = self._stt(lambda req, i: httpx.Response(200, json={"text": f"clip {i}"}))
+        files = [("audio", (f"{i}.wav", f"clip-{i}".encode(), "audio/wav")) for i in range(2)]
+        with mock.patch.object(srv, "REF_MAX_SECONDS", 4.0):
+            r = self._post(files=files, reference_text="all six seconds")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(r.json()["reference_text_source"], "stt")
+        self.assertIn("MISO_REF_MAX_SECONDS", r.json()["reference_text_discarded"])
+        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        self.assertEqual(stored["ref_text"], "clip 0 clip 1")
+
     def test_without_stt_url_the_clone_has_no_transcript(self):
         self._preprocess(torch.full((3 * SR,), 0.25))
         with mock.patch.object(srv, "STT_URL", ""):
@@ -295,6 +401,16 @@ class ImportCloneTest(_LocalStorageCase):
             out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, meta), "", "Voice", replace=True)
             self.assertEqual(out["companion_id"], "voice", meta)
 
+    def test_deeply_nested_meta_is_ignored(self):
+        for nested in ("[" * 100_000, '{"a":' * 100_000):
+            out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, nested), "", "Voice", replace=True)
+            self.assertEqual(out["companion_id"], "voice")
+
+    def test_deeply_nested_prompt_header_is_a_validation_error(self):
+        header = b"[" * 100_000
+        with self.assertRaisesRegex(ValueError, "malformed header"):
+            srv._safetensors_metadata(len(header).to_bytes(8, "little") + header)
+
     def test_non_string_meta_ids_are_ignored(self):
         out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, {"companion_id": 7, "name": ["x"]}), "", "")
         self.assertEqual(out["companion_id"], "imported-voice")
@@ -314,6 +430,17 @@ class ImportCloneTest(_LocalStorageCase):
             with self.assertRaises(ValueError, msg=str(prompt)):
                 srv._import_clone(_archive(prompt), "bob", "")
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+    def test_sidecar_numbers_are_validated_and_duration_comes_from_the_prompt(self):
+        for bad in ({"total_seconds": "x", "num_clips": "3"}, {"total_seconds": None, "num_clips": True},
+                    {"total_seconds": {"a": 1}, "num_clips": -2}, {"total_seconds": 999.0, "num_clips": 2.5}):
+            out = srv._import_clone(_archive({"ref_audio": torch.zeros(2 * SR)}, bad), "bob", "", replace=True)
+            stored = json.loads(self.storage.get("voice_clones/bob/meta.json"))
+            for meta in (out, stored):
+                self.assertEqual((meta["total_seconds"], meta["num_clips"]), (2.0, 0), bad)
+            self.assertEqual(out["duration"], 2.0)
+        out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, {"num_clips": 3}), "bob", "", replace=True)
+        self.assertEqual(out["num_clips"], 3)
 
     def test_fallback_duration_uses_the_clones_sample_rate(self):
         out = srv._import_clone(_archive({"ref_audio": torch.zeros(32000), "sample_rate": 16000}), "bob", "")
@@ -442,7 +569,7 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
     def test_malicious_pickle_is_never_unpickled(self):
-        evil = pickle.dumps({"ref_audio": _Boom()})
+        evil = pickle.dumps({"ref_audio": _Boom()})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         for archive in (
             _legacy_archive(evil),  # where an old archive kept its prompt
             _zip({"prompt.safetensors": evil}),  # or disguised as the new format
@@ -460,7 +587,7 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
 
         members = {
             "prompt.safetensors": save({"ref_audio": torch.ones(SR)}),
-            "prompt.pt": pickle.dumps({"ref_audio": _Boom()}),
+            "prompt.pt": pickle.dumps({"ref_audio": _Boom()}),  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
         }
         stack, spies = _no_unpickling()
         with stack:
@@ -491,6 +618,30 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         for label, blob in cases.items():
             r = self._import(_zip({"prompt.safetensors": blob}), companion_id="bob")
             self.assertEqual(r.status_code, 422, f"{label}: {r.text}")
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+    def test_unreadable_members_are_422(self):
+        def patched(member: str, offset: int, size: int, change) -> bytes:
+            """The archive with one field of ``member``'s central directory entry passed through ``change``."""
+            data = bytearray(_archive({"ref_audio": torch.zeros(SR)}, {"name": "x"}))
+            at = data.find(b"PK\x01\x02")
+            while data[at + 46 : at + 46 + len(member)] != member.encode():
+                at = data.find(b"PK\x01\x02", at + 4)
+            field = slice(at + offset, at + offset + size)
+            data[field] = change(int.from_bytes(data[field], "little")).to_bytes(size, "little")
+            return bytes(data)
+
+        for member in ("prompt.safetensors", "meta.json"):
+            cases = {
+                "bad crc": patched(member, 16, 4, lambda crc: crc ^ 1),
+                "encrypted": patched(member, 8, 2, lambda flags: flags | 0x1),
+                "unknown compression": patched(member, 10, 2, lambda _method: 99),
+            }
+            for label, archive in cases.items():
+                with self.subTest(member=member, case=label):
+                    r = self._import(archive, companion_id="bob")
+                    self.assertEqual(r.status_code, 422, r.text)
+                    self.assertIn(f"Cannot read {member}", r.json()["error"])
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
     def test_oversized_members_are_refused(self):
@@ -540,6 +691,32 @@ class ListClonesTest(_LocalStorageCase):
         self.storage.put("voice_clones/c/meta.json", json.dumps({"companion_id": "c", "created_at": "2026"}).encode())
         self.storage.put("voice_clones/d/meta.json", json.dumps({"companion_id": "d", "created_at": 9}).encode())
         self.assertEqual([c["companion_id"] for c in srv._list_clones()], ["d", "a", "c"])
+
+
+class SttPeerTest(unittest.TestCase):
+    """Where Miso finds the speech-to-text engine: its own variables first, then the suite-wide name
+    (argus_cortex.peers). The suite file is off in tests (conftest.py), so only these variables are read."""
+
+    NAMES = ("MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
+
+    def _resolve(self, **env: str) -> str:
+        with mock.patch.dict(os.environ, {**dict.fromkeys(self.NAMES, ""), **env}):
+            return srv._stt_url()
+
+    def test_own_variable_then_the_old_name_then_the_suite_wide_one(self):
+        every = {"MISO_STT_URL": "http://own:1/", "MISO_WHISPER_URL": "http://old:2", "ARGUS_WHISPER_URL": "http://suite:3"}
+        self.assertEqual(self._resolve(**every), "http://own:1")  # no trailing slash
+        self.assertEqual(self._resolve(**{**every, "MISO_STT_URL": ""}), "http://old:2")
+        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://suite:3"), "http://suite:3")
+
+    def test_unset_or_off_is_no_transcription(self):
+        self.assertEqual(self._resolve(), "")
+        self.assertEqual(self._resolve(MISO_STT_URL="off", ARGUS_WHISPER_URL="http://suite:3"), "")
+
+    def test_a_malformed_url_is_refused_not_read_as_unset(self):
+        with self.assertRaises(PeerRefused) as raised:
+            self._resolve(MISO_STT_URL="whisper:8031")
+        self.assertNotIn("whisper:8031", str(raised.exception))  # the variable is named, never the value
 
 
 if __name__ == "__main__":

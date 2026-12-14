@@ -2,7 +2,124 @@
  "version": 1,
  "tools": {
   "ruff": "0.15.16",
-  "semgrep": "1.180.0"
+  "semgrep": "1.188.0",
+  "pyyaml": "6.0.4"
  },
- "entries": []
+ "rules": [
+  "admin-fail-open",
+  "agent-instruction-owners",
+  "agpl-import",
+  "blocking-in-async",
+  "compose-loopback",
+  "cortex-copy",
+  "cortex-fs-copy",
+  "data-path-join",
+  "dockerfile-user-copy",
+  "entrypoints-on-top",
+  "handler-scans-all",
+  "handrolled-health",
+  "missing-timeout",
+  "model-call-bypass",
+  "peer-url-fallback",
+  "predictable-tmp",
+  "request-path-to-fs",
+  "request-url-outbound",
+  "service-peer-label",
+  "sibling-checkout-read",
+  "silent-except",
+  "token-compare",
+  "urllib-scheme-allowlist"
+ ],
+ "entries": [
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/grok/grok_server.py",
+   "text": "if not tokens:",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/miso/miso_server.py",
+   "text": "if not tokens:",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/miso/miso_server.py",
+   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/qwen/tts_server.py",
+   "text": "if not tokens:",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/qwen/tts_server.py",
+   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/whisper/stt_server.py",
+   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/xtts/xtts_server.py",
+   "text": "if not tokens:",
+   "count": 1
+  },
+  {
+   "rule": "admin-fail-open",
+   "path": "engines/xtts/xtts_server.py",
+   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
+   "count": 1
+  },
+  {
+   "rule": "agent-instruction-owners",
+   "path": ".cursor/rules/agent-coding-packs.mdc",
+   "text": "---",
+   "count": 1
+  },
+  {
+   "rule": "agent-instruction-owners",
+   "path": "AGENTS.md",
+   "text": "<!-- ai-audit:agent-packs:start -->",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_repo_rules.py",
+   "text": "assert any(\"useradd --uid 1000\" in r for r in _runs(final)), f\"{engine}: no useradd\"",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_repo_rules.py",
+   "text": "elif keyword == \"USER\":",
+   "count": 1
+  },
+  {
+   "rule": "dockerfile-user-copy",
+   "path": "tests/test_repo_rules.py",
+   "text": "return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == \"USER\"]",
+   "count": 1
+  },
+  {
+   "rule": "entrypoints-on-top",
+   "path": "src/argus_echo/cli.py",
+   "text": "\"\"\"``argus-echo`` command line.\"\"\"",
+   "count": 1
+  },
+  {
+   "rule": "peer-url-fallback",
+   "path": "engines/wyoming/tts_bridge.py",
+   "text": "XTTS_URL = (os.getenv(\"TTS_URL\") or os.getenv(\"XTTS_URL\") or \"http://xtts:8031\").rstrip(\"/\")",
+   "count": 2
+  }
+ ]
 }

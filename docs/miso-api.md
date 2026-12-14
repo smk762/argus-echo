@@ -58,11 +58,12 @@ Request (`application/json`):
 | `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id` |
 | `speaker` | string | `null` | Integer speaker id as a string (`"0"`, `"1"`). Ignored when `voice_clone_id` is set. Default `MISO_DEFAULT_SPEAKER` |
 | `temperature` | number | `null` | Clamped to 0.1–1.5. Order of precedence: request, then the clone's `meta.json`, then `MISO_TEMPERATURE` |
-| `topk` | integer | `null` | Clamped to 1–200. Same precedence, falling back to `MISO_TOPK` |
+| `topk` | integer | `null` | At least 1 (0 or negative is 422). Above 200 is clamped to 200; the sampler also clamps to the codebook size. Same precedence, falling back to `MISO_TOPK` |
 | `context` | array | `null` | Previous utterances for continuity, oldest first. See [Context](#context) |
 | `seed` | integer | `null` | `0` to `4294967295`. Seeds the sampler before generation (python, numpy, torch CPU and CUDA). Without a clone it also fixes the otherwise random voice. See [api.md](api.md#reproducibility) |
 | `language` | string | `"en"` | `en`, or a region of it (`en-US`, `en_GB`). Anything else is `422`: Miso speaks English only |
-| `voice_description`, `instruction`, `emotion`, `speed` | — | — | Accepted for XTTS compatibility and ignored |
+| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; a stream is stretched chunk by chunk and its concatenation equals `/synthesise`'s audio. `1.0` leaves it untouched |
+| `voice_description`, `instruction`, `emotion` | — | — | Accepted for XTTS compatibility and ignored |
 
 Response `200`:
 
@@ -194,8 +195,8 @@ Request: `multipart/form-data`:
 | Field | Required | Notes |
 | --- | --- | --- |
 | `audio` | yes, one or more | Reference clips. Each is converted to mono 24 kHz, high-passed, VAD-trimmed (when `MISO_PREPROCESS=1`) and loudness-normalised, then all are joined and capped at `MISO_REF_MAX_SECONDS` |
-| `companion_id` | yes | Storage id. Used as given in `voice_clones/<companion_id>/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json` |
-| `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed |
+| `companion_id` | yes | Storage id. Used as given in `voice_clones/<companion_id>/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json`. Another consumer's clone is not replaced: `404` ([owners](api.md#clone-owners)) |
+| `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
 
@@ -222,7 +223,8 @@ preprocessing report:
 `reference_text_source` is `"request"` (the caller sent `reference_text`), `"stt"`
 (machine-made by the `MISO_STT_URL` engine) or `null` (no transcript). With `"stt"`,
 `reference_text_stt` records the language asked for, plus the STT `engine` and `model`
-when its answer names them.
+when its answer names them. `num_clips` counts the clips in the clone: not one that
+failed preprocessing, nor one that starts past `MISO_REF_MAX_SECONDS`.
 
 Status: `422` with no clips, more than `MISO_MAX_CLIPS` (10), no usable audio after
 preprocessing, or under 2 s of speech (6 s or more is recommended); `503` while
@@ -286,7 +288,7 @@ Request: `multipart/form-data`:
 | `archive` | yes | The zip. Must contain a `prompt.safetensors` (up to 64 MB) with a `ref_audio` tensor; `meta.json` (up to 1 MB) is optional |
 | `companion_id` | no | Id to store under. Default: the archive's `companion_id`, then `voice_name`, then its name. Always slugified |
 | `voice_name` | no | Display name override |
-| `replace` | no | `true` overwrites a clone already stored under the target id. Default `false` |
+| `replace` | no | `true` overwrites a clone already stored under the target id, unless another consumer owns it (`404`, [owners](api.md#clone-owners)). Default `false` |
 
 `prompt.safetensors` is parsed with `safetensors.torch.load`, which reads a JSON
 header and raw tensor bytes, so an archive cannot run code. Nothing uploaded is
@@ -301,7 +303,8 @@ default.
 Response `200`: the new metadata (with `"imported": true`) plus `duration`.
 `413` if the archive is over `MISO_MAX_ARCHIVE_MB` (64 MB by default), or the
 body over that + 1 MB (refused before it is written to disk). `409` if the
-target id already has a clone and `replace` is not `true`. `422`
+target id already has a clone and `replace` is not `true`; `404` if another
+consumer owns it, whatever `replace` says. `422`
 for a bad zip, a missing or malformed `prompt.safetensors` (including a
 non-integer `speaker`, a non-positive or non-integer `sample_rate`, non-string
 metadata, or a missing or empty `ref_audio`), an archive with only a legacy
@@ -342,6 +345,12 @@ Response `200`:
 }
 ```
 
+The body also carries `capabilities`, `image` and argus-cortex's `ServiceHealth` fields (`service`, `version`,
+`started_at`, `checks`, `build`, `peer` and the rest), described in
+[api.md](api.md#health-and-lifecycle).
+
+- `status`: `ok`, or `degraded` (still `200`) while `model_state` is `error`.
+
 - `model_state`: `unloaded`, `loading`, `cpu`, `gpu` or `error`. In `error`,
   `error` holds the last load failure; the next request tries to load again.
 - `busy`: `true` while a request holds the GPU lock, else `false` (the
@@ -349,24 +358,29 @@ Response `200`:
 - `active`: the request holding the GPU lock, or `null`.
 - `idle_s`: seconds since the last request, only in the `gpu` and `cpu` states.
 - `503 {"status": "loading"}` while the model loads.
-- `503` with `"status": "stuck"` and `stuck_after_s` when the GPU lock has been
+- `503` with `"status": "stuck"`, the fields above and `stuck_after_s` when the GPU lock has been
   held longer than any generation could take (`MISO_STUCK_AFTER_S`). With
   `MISO_STUCK_EXIT=1` (default) the process exits with code 70 soon after, so a
   container restart policy brings it back.
 
 ## GET /media/{key}
 
-Serves files from the local storage backend, for example
-`/media/generated/voice/<uuid>.wav` or `/media/voice_clones/<id>/meta.json`.
-`404` if the file is missing, or always when `MISO_STORAGE_BACKEND=s3` (URLs
-then point at S3 directly).
+Serves generated audio from the local storage backend by storage key, for
+example `generated/voice/<uuid>.wav` (the `audio_url` of `POST /synthesise`).
+Only keys under `generated/` are served: a clone's files (`voice_clones/<id>/...`)
+are `404` here and leave the engine only through the clone routes. `404` if the
+file is missing, or always when `MISO_STORAGE_BACKEND=s3` (URLs then point at S3
+directly).
 
 ## Admin
 
 These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
-`401` without it. While `ARGUS_ADMIN_TOKEN` is empty they answer `503`, unless
-`ARGUS_ADMIN_INSECURE=1` opens them for local development. No other route has
-authentication: see [Security](api.md#security).
+`401` without it. While `ARGUS_ADMIN_TOKEN` is empty they answer `503`; the only
+opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The clone routes
+(`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
+`DELETE /clones/{companion_id}`) need a named consumer's token from
+`ECHO_CLONE_TOKENS` and are closed (503) while none is configured; no other
+route has authentication: see [Security](api.md#security).
 
 | Route | Effect | Response |
 | --- | --- | --- |

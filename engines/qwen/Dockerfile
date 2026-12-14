@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && \
     apt-get install -y --no-install-recommends sox libsox-dev
 
-# Every package's exact version (#32): all three installs below are constrained by it, so a revision implies its
+# Every package's exact version (#32): every install below are constrained by it, so a revision implies its
 # library stack. See the file's header for how it was made and how to change it.
 COPY constraints.txt /tmp/constraints.txt
 
@@ -24,13 +24,24 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # FastAPI + runtime deps; argus-cortex for the admin bearer check.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
-        "argus-cortex[server]>=0.8,<0.10"
+        "argus-cortex[server,remote,yaml]>=0.22,<0.23"
 
 # TTS-specific packages
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -c /tmp/constraints.txt qwen-tts soundfile boto3 safetensors
+    pip install -c /tmp/constraints.txt transformers accelerate librosa soundfile sox onnxruntime einops boto3 safetensors
 
-# Bake both model variants into the image so first-run is instant.
+# qwen-tts without its dependencies (all but gradio are installed above): gradio, which only qwen-tts's demo CLI
+# imports, needs orjson, and every orjson release is vulnerable with no fix (CVE-2026-111182 and others).
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -c /tmp/constraints.txt --no-deps qwen-tts
+
+# Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
+RUN groupadd --gid 1000 echo \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/echo --shell /usr/sbin/nologin echo
+ENV HOME=/home/echo
+USER echo
+
+# Bake both model variants into the image so first-run is instant (as echo: into its HF cache).
 ARG TTS_MODEL_SIZE=0.6b
 RUN python -c "\
 from qwen_tts import Qwen3TTSModel; \
@@ -52,4 +63,7 @@ EXPOSE 8031
 ENV TTS_MODEL_SIZE=${TTS_MODEL_SIZE}
 ENV TTS_DEVICE=cuda:0
 
-CMD ["uvicorn", "tts_server:app", "--host", "0.0.0.0", "--port", "8031"]
+# uvicorn takes its listen address from UVICORN_HOST, which the admin gate reads too (admin_bearer's listen_host):
+# one value, so the gate can't believe in a loopback listener the server doesn't have.
+ENV UVICORN_HOST=0.0.0.0
+CMD ["uvicorn", "tts_server:app", "--port", "8031"]

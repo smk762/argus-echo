@@ -25,7 +25,8 @@ if "torch" not in sys.modules:
 import numpy as np  # noqa: E402
 
 import tts_server  # noqa: E402
-from tts_server import TTSModelManager, TTSState  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
+from tts_server import TTSModelManager  # noqa: E402
 
 S1 = "The first sentence is long enough."
 S2 = "Here is the second one, also long."
@@ -88,7 +89,7 @@ def _manager(custom) -> TTSModelManager:
     mgr = TTSModelManager()
     mgr.keep_alive_gpu = mgr.keep_alive_cpu = -1
     mgr._custom_model = custom
-    mgr._state = TTSState.GPU
+    mgr._state = ModelState.GPU
     return mgr
 
 
@@ -231,14 +232,18 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(c.kwargs["voice_clone_prompt"] is prompt for c in base.generate_voice_clone.call_args_list))
         self.assertEqual(len(out.chunks), 3)
 
-    async def test_a_later_failure_ends_the_stream_early(self):
+    async def test_a_later_failure_aborts_the_stream_not_ends_it_cleanly(self):
+        # The 200 is out, so the only signal left is the transport: the app raises, the server closes the connection
+        # without the chunked body's terminator, and the client can't take truncated audio for a complete stream.
         custom = FakeCustom(fail_on={2: RuntimeError("boom")})
         mgr = self._use(custom)
         out = Collector()
         with mock.patch.object(tts_server, "logger") as log:
-            await _post({"text": TEXT, "speaker": "ryan"}, out, asyncio.Event())
+            with self.assertRaises(tts_server.StreamAborted):
+                await _post({"text": TEXT, "speaker": "ryan"}, out, asyncio.Event())
         self.assertEqual(out.status, 200)
         self.assertEqual(len(out.chunks), 1)
+        self.assertFalse(out.ended)  # no final empty body message: the stream was not ended
         self.assertEqual(custom.texts, [S1, S2])  # sentence 3 never started
         self.assertIn("tts_stream_failed", [c.args[0] for c in log.error.call_args_list])
         self.assertEqual(mgr._in_use, 0)
@@ -264,6 +269,42 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.05)
                 self.assertEqual(custom.texts, [S1, S2])  # sentence 3 was never rendered
                 self.assertEqual(len(out.chunks), 1)
+
+    async def test_a_request_cancelled_while_the_first_sentence_renders_keeps_the_lease_until_it_finishes(self):
+        # The first sentence renders before the response exists, so _SentenceStream.close() doesn't cover it: a
+        # cancelled request must still not give the lease back while the thread runs on the models.
+        gate = threading.Event()
+        custom = FakeCustom(gates={1: gate})
+        mgr = self._use(custom)
+        task = asyncio.ensure_future(_post({"text": TEXT, "speaker": "ryan"}, Collector(), asyncio.Event()))
+        try:
+            await _until(lambda: len(custom.texts) == 1)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            self.assertEqual(mgr._in_use, 1)  # sentence 1's thread still runs: lease kept
+            self.assertFalse(task.done())
+        finally:
+            gate.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(mgr._in_use, 0)
+        self.assertEqual(custom.texts, [S1])
+
+    async def test_a_cancelled_synthesise_keeps_the_lease_until_the_render_finishes(self):
+        gate = threading.Event()
+        custom = FakeCustom(gates={1: gate})
+        mgr = self._use(custom)
+        task = asyncio.ensure_future(tts_server._generate_audio(tts_server.SynthesiseRequest(text=S1, speaker="ryan")))
+        try:
+            await _until(lambda: len(custom.texts) == 1)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            self.assertEqual(mgr._in_use, 1)
+        finally:
+            gate.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(mgr._in_use, 0)
 
     async def test_a_send_failure_releases_the_lease(self):
         custom = FakeCustom()

@@ -9,15 +9,15 @@ import io
 import itertools
 import json
 import os
+import threading
 
+import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
-if not hasattr(torch, "zeros"):  # another test module's stub, not real torch
-    pytest.skip("real torch not installed", allow_module_level=True)
-np = pytest.importorskip("numpy")
-
-import xtts_server as xs  # noqa: E402
+# Real torch (CPU, from requirements-test.txt), imported and not importorskip'd: when this module skipped without
+# torch, CI never ran it, and neither did the validator that checks a fix's repro test.
+import torch
+import xtts_server as xs
 
 
 # ── 59b9e3a46b: torch.load(weights_only=True) + structure validation ─────────
@@ -30,7 +30,7 @@ class _Evil:
 
 def _saved(obj) -> bytes:
     buf = io.BytesIO()
-    torch.save(obj, buf)
+    torch.save(obj, buf)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- writes the test's inputs, the attack payload among them; the tests prove the weights_only loader refuses it
     return buf.getvalue()
 
 
@@ -110,9 +110,9 @@ def mgr(monkeypatch):
     moves = []
 
     async def promote(retry_now=False):
-        if m._state != xs.TTSState.GPU:
+        if m._state != xs.ModelState.GPU:
             m._model = model
-            m._state = xs.TTSState.GPU
+            m._state = xs.ModelState.GPU
 
     def move(device):
         moves.append(device)
@@ -134,13 +134,16 @@ def test_keep_alive_zero_waits_for_lease(mgr):
         async with mgr.lease():
             for _ in range(5):
                 await asyncio.sleep(0)
-            assert mgr.state == xs.TTSState.GPU and mgr.moves == []
+            assert mgr.state == xs.ModelState.GPU and mgr.moves == []
             assert await mgr.demote_to_cpu() is False
             assert await mgr.unload() is False
-            assert mgr.state == xs.TTSState.GPU
-        await asyncio.sleep(0.05)  # release re-armed eviction
+            assert mgr.state == xs.ModelState.GPU
+        # release re-armed eviction: poll for the state change with a generous deadline
+        deadline = asyncio.get_running_loop().time() + 5
+        while mgr.state != xs.ModelState.CPU and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert mgr.active == 0
-        assert mgr.state == xs.TTSState.CPU and mgr.moves == ["cpu"]
+        assert mgr.state == xs.ModelState.CPU and mgr.moves == ["cpu"]
 
     asyncio.run(run())
 
@@ -150,11 +153,11 @@ def test_release_restarts_idle_timer(mgr):
         mgr.keep_alive_gpu, mgr.keep_alive_cpu = 0.1, -1
         async with mgr.lease():
             await asyncio.sleep(0.2)  # longer than keep_alive_gpu
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
         await asyncio.sleep(0.05)
-        assert mgr.state == xs.TTSState.GPU  # idle only 0.05 s
+        assert mgr.state == xs.ModelState.GPU  # idle only 0.05 s
         await asyncio.sleep(0.15)
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
 
     asyncio.run(run())
 
@@ -165,7 +168,7 @@ def test_negative_gpu_keep_alive_never_unloads(mgr):
         async with mgr.lease():
             pass
         await asyncio.sleep(0.05)
-        assert mgr.state == xs.TTSState.GPU and mgr.moves == []
+        assert mgr.state == xs.ModelState.GPU and mgr.moves == []
 
     asyncio.run(run())
 
@@ -176,11 +179,11 @@ def test_evict_arms_the_cpu_stage_with_gpu_pinned(mgr):
         mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, 0.05
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
         await asyncio.sleep(0.02)
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
         await asyncio.sleep(0.08)
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -191,7 +194,7 @@ def test_evict_with_zero_cpu_keep_alive_unloads_at_once(mgr):
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
         await asyncio.sleep(0.02)
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -202,7 +205,7 @@ def test_evict_with_negative_cpu_keep_alive_stays_on_cpu(mgr):
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
         await asyncio.sleep(0.05)
-        assert mgr.state == xs.TTSState.CPU
+        assert mgr.state == xs.ModelState.CPU
 
     asyncio.run(run())
 
@@ -215,7 +218,7 @@ def test_cpu_stage_after_evict_is_timed_from_the_evict(mgr):
         await mgr.ensure_gpu()
         assert await mgr.evict() is True
         await asyncio.sleep(0.1)
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -227,9 +230,9 @@ def test_use_during_the_cpu_stage_cancels_the_unload(mgr):
         await mgr.evict()
         async with mgr.lease():
             await asyncio.sleep(0.08)
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
         await asyncio.sleep(0.08)
-        assert mgr.state == xs.TTSState.GPU  # pinned again once back on GPU
+        assert mgr.state == xs.ModelState.GPU  # pinned again once back on GPU
 
     asyncio.run(run())
 
@@ -240,7 +243,7 @@ def test_evict_while_leased_is_refused_and_arms_nothing(mgr):
         async with mgr.lease():
             assert await mgr.evict() is False
             await asyncio.sleep(0.02)
-            assert mgr.state == xs.TTSState.GPU
+            assert mgr.state == xs.ModelState.GPU
 
     asyncio.run(run())
 
@@ -249,7 +252,7 @@ def test_force_unload_ignores_leases(mgr):
     async def run():
         await mgr.acquire()
         assert await mgr.unload(force=True) is True
-        assert mgr.state == xs.TTSState.UNLOADED
+        assert mgr.state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
 
@@ -307,6 +310,35 @@ def test_stream_disconnect_stops_producer_and_releases(monkeypatch, mgr):
     asyncio.run(asyncio.wait_for(run(), 30))
 
 
+def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
+    mgr.fake.n_chunks = 10_000
+    _install(monkeypatch, mgr)
+    mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, -1
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real = loop.call_soon_threadsafe
+
+        def closed_for_the_producer(*a, **k):
+            # Only the producer thread finds the loop closed, and from its first chunk. Patched once the stream
+            # was running, the producer could already be waiting for a free slot and never reach the loop again
+            # within this test. Every other thread gets the real call: asyncio needs it to finish to_thread
+            # calls and to close the default executor when run() returns.
+            if threading.current_thread().name == "xtts-stream":
+                raise RuntimeError("Event loop is closed")
+            return real(*a, **k)
+
+        monkeypatch.setattr(loop, "call_soon_threadsafe", closed_for_the_producer)
+        await xs.synthesise_stream(xs.SynthesiseRequest(text="hi"))
+        for _ in range(100):
+            if mgr.active == 0:
+                break
+            await asyncio.sleep(0.05)
+        assert mgr.active == 0
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
 def test_stream_bad_clone_is_422_and_releases(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
 
@@ -335,7 +367,7 @@ def test_stream_holds_one_lease_from_validation(monkeypatch, mgr):
         resp = await xs.synthesise_stream(xs.SynthesiseRequest(text="hi"))
         assert mgr.active == 1
         await asyncio.sleep(0.1)
-        assert mgr.moves == [] and mgr.state == xs.TTSState.GPU
+        assert mgr.moves == [] and mgr.state == xs.ModelState.GPU
         it = resp.body_iterator
         await it.__anext__()
         await it.aclose()
@@ -428,10 +460,10 @@ def test_cancelled_first_load_does_not_stick_in_loading(real_mgr, monkeypatch):
         await _cancel_during(started, m.acquire)
         assert m.active == 0 and not m._lock.locked()
         release.set()
-        await _until(lambda: m.state == xs.TTSState.CPU)
+        await _until(lambda: m.state == xs.ModelState.CPU)
         async with m.lease() as ran_on:
             assert m.model is m.fake and ran_on == "cuda:0"
-            assert m.state == xs.TTSState.GPU
+            assert m.state == xs.ModelState.GPU
 
     asyncio.run(run())
 
@@ -469,7 +501,7 @@ def test_cancelled_load_that_fails_lands_in_error(real_mgr, monkeypatch):
     async def run():
         await _cancel_during(started, m.acquire)
         release.set()
-        await _until(lambda: m.state == xs.TTSState.ERROR)
+        await _until(lambda: m.state == xs.ModelState.ERROR)
         assert m._error == "no weights"
 
     asyncio.run(run())
@@ -477,21 +509,21 @@ def test_cancelled_load_that_fails_lands_in_error(real_mgr, monkeypatch):
 
 def test_cancelled_promote_still_lands_on_gpu(real_mgr, monkeypatch):
     m = real_mgr
-    m._model, m._state = m.fake, xs.TTSState.CPU
+    m._model, m._state = m.fake, xs.ModelState.CPU
     started, release, move = _blocking(lambda device: None)
     monkeypatch.setattr(m, "_move_to_device", move)
 
     async def run():
         await _cancel_during(started, m.acquire)
         release.set()
-        await _until(lambda: m.state == xs.TTSState.GPU)
+        await _until(lambda: m.state == xs.ModelState.GPU)
 
     asyncio.run(run())
 
 
 def test_lease_never_yields_a_missing_model(real_mgr):
     m = real_mgr
-    m._state = xs.TTSState.LOADING  # stranded, with no load running
+    m._state = xs.ModelState.LOADING  # stranded, with no load running
 
     async def run():
         with pytest.raises(RuntimeError):
@@ -537,6 +569,34 @@ def test_unreadable_clip_scores_zero_and_sorts_last(monkeypatch):
     assert bad["recommended"] is False
     assert out["order"][-1] == 1
     assert all(c["recommended"] for i, c in enumerate(out["clips"]) if i != 1)
+
+
+def test_clip_whose_snr_could_not_be_measured_ranks_last(monkeypatch):
+    # argus_cortex.clamp01(nan) is 0.0; the old _clamp01 gave 1.0, so the clip ranked as the cleanest one.
+    def metrics(path):
+        return {**_GOOD, "flags": [], "snr_db": float("nan") if path == "nan" else 30.0}
+
+    monkeypatch.setattr(xs, "_quick_clip_metrics", metrics)
+    monkeypatch.setattr(xs, "_mgr", type("M", (), {"model": _EmbedModel()})())
+    out = xs._analyze_clips(["nan", "good1", "good2"], ["nan", "good1", "good2"])
+    assert out["order"][-1] == 0
+    assert out["clips"][0]["score"] < out["clips"][1]["score"]
+
+
+def test_clip_with_no_speech_is_flagged_very_short_and_not_recommended(monkeypatch):
+    # speech_seconds 0.0 is a measurement (VAD found nothing), not a missing value.
+    def metrics(path):
+        return {**_GOOD, "flags": [], "speech_seconds": 0.0 if path == "silent" else 8.0}
+
+    monkeypatch.setattr(xs, "ANALYZE_SCORE_THRESHOLD", 0)
+    monkeypatch.setattr(xs, "_quick_clip_metrics", metrics)
+    monkeypatch.setattr(xs, "_mgr", type("M", (), {"model": _EmbedModel()})())
+    out = xs._analyze_clips(["good", "silent"], ["good", "silent"])
+    silent = out["clips"][1]
+    assert "very_short" in silent["flags"]
+    assert silent["recommended"] is False
+    assert out["clips"][0]["recommended"] is True
+    assert "very_short" not in out["clips"][0]["flags"]
 
 
 def test_clip_whose_embedding_failed_is_not_given_neutral_consistency(monkeypatch):
@@ -588,6 +648,49 @@ def test_padded_vad_segments_do_not_repeat_audio(monkeypatch):
     assert report["kept_seconds"] == 2.2  # 0.9 s .. 3.1 s, each sample once
 
 
+def test_self_seeded_denoise_reports_the_strength_it_used(monkeypatch):
+    import sys
+    import types
+
+    sr = xs.PREPROCESS_SR
+    _fake_audio_stack(monkeypatch, torch.rand(1, sr * 4) - 0.5, sr, [{"start": 0.0, "end": 4.0}])  # no noise gap
+    used = []
+    nr = types.ModuleType("noisereduce")
+    nr.reduce_noise = lambda y, sr, stationary, prop_decrease: used.append(prop_decrease) or y
+    monkeypatch.setitem(sys.modules, "noisereduce", nr)
+    monkeypatch.setattr(xs, "PREPROCESS_DENOISE", True)
+    monkeypatch.setattr(xs, "PREPROCESS_DENOISE_PROP", 0.3)
+    monkeypatch.setattr(xs, "PREPROCESS_HIGHPASS_HZ", 0)
+    path, report = xs._preprocess_clip("clip.wav")
+    os.unlink(path)
+    assert used == [0.3]
+    assert "denoise(self,0.3)" in report["applied"]
+
+
+def test_failed_preprocess_write_leaves_no_temp_file(monkeypatch, tmp_path):
+    # The output temp file exists before the write; a failing write must not leave it behind, since the caller
+    # never receives its path and cannot clean it up.
+    import sys
+    import tempfile
+    import types
+
+    sr = xs.PREPROCESS_SR
+    _fake_audio_stack(monkeypatch, torch.rand(1, sr * 4) - 0.5, sr, [{"start": 0.0, "end": 4.0}])
+    monkeypatch.setattr(xs, "PREPROCESS_DENOISE", False)
+    monkeypatch.setattr(xs, "PREPROCESS_HIGHPASS_HZ", 0)
+    sf = types.ModuleType("soundfile")
+
+    def failing_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    sf.write = failing_write
+    monkeypatch.setitem(sys.modules, "soundfile", sf)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(OSError, match="disk full"):
+        xs._preprocess_clip("clip.wav")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_padded_spans_merge_overlaps():
     ts = [{"start": 1.0, "end": 2.0}, {"start": 2.05, "end": 2.1}, {"start": 2.1, "end": 3.0}]
     spans = xs._padded_spans(ts, 0.1, 100, 1000)
@@ -627,6 +730,11 @@ class _ImportS3:
         if Key not in self.existing:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {}
+
+    def download_fileobj(self, Bucket, Key, buf):  # the owner check reads meta.json: these clones record none
+        from botocore.exceptions import ClientError
+
+        raise ClientError({"Error": {"Code": "404"}}, "GetObject")
 
 
 @pytest.fixture

@@ -4,6 +4,9 @@ bounds, companion_id validation and clone deletion.
 S3 is a fake; the model manager is replaced by one that fails if touched.
 """
 
+import ast
+from pathlib import Path
+
 import pytest
 import xtts_server as xs
 from fastapi.testclient import TestClient
@@ -12,7 +15,7 @@ from fastapi.testclient import TestClient
 class _Untouchable:
     """Stands in for the model manager: any lease means the request got too far."""
 
-    state = xs.TTSState.UNLOADED
+    state = xs.ModelState.UNLOADED
 
     def lease(self):
         raise AssertionError("request reached the model")
@@ -53,6 +56,85 @@ def test_admin_insecure_opt_in_opens_only_without_a_token(client, monkeypatch):
     monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "1")
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "s3cret")
     assert client.post("/admin/unload").status_code == 401
+
+
+def _fail_open_admin_lines(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if _binds_admin_open(node) or (isinstance(node, ast.Call) and _is_fail_open_bearer(node))
+    )
+
+
+def _binds_admin_open(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(_names_admin_open(target) for target in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return _names_admin_open(node.target)
+    return False
+
+
+def _names_admin_open(target: ast.AST) -> bool:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_names_admin_open(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _names_admin_open(target.value)
+    if isinstance(target, ast.Attribute):  # app.state._admin_open = ...
+        return target.attr == "_admin_open"
+    if isinstance(target, ast.Subscript):  # globals()["_admin_open"] = ...
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "_admin_open"
+    return isinstance(target, ast.Name) and target.id == "_admin_open"
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name == "bearer" and any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
+def test_no_fail_open_admin_bearer():
+    # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
+    hits = _fail_open_admin_lines(Path(xs.__file__).read_text())
+    assert hits == [], hits
+
+
+#: Sources the guard must flag: a fail-open bearer anywhere (a call made per request opens /admin just the same),
+#: and every way to bind `_admin_open`.
+_FAIL_OPEN = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
+    "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
+    "async def x():\n    pass\n",
+    "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "kw-only default": "async def x(*, _=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "return annotation": "def x() -> bearer('K', open_when_unset=True):\n    pass\n",
+    "lambda default": "f = lambda _=bearer('K', open_when_unset=True): None\n",
+    "tuple": "_admin_open, other = bearer('K'), None\n",
+    "list": "[other, _admin_open] = None, bearer('K')\n",
+    "starred": "*_admin_open, other = bearer('K'), None\n",
+    "augmented": "_admin_open |= True\n",
+    "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+    "attribute": "app.state._admin_open = bearer('K')\n",
+    "subscript": "globals()['_admin_open'] = bearer('K')\n",
+}
+
+#: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
+_CLOSED = {
+    "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+    "default closed bearer": "_admin_closed = bearer('K')\n",
+    "closed call in a function body": "async def _require_admin(conn):\n    await bearer('K')(conn)\n",
+}
+
+
+def test_the_fail_open_guard_sees_every_call_and_binding() -> None:
+    for case, source in _FAIL_OPEN.items():
+        assert _fail_open_admin_lines(source), case
+    for case, source in _CLOSED.items():
+        assert _fail_open_admin_lines(source) == [], case
 
 
 # ── e4a61a4271 / a21d2fc6db: bounded clip uploads ─────────────────────────────
@@ -118,6 +200,11 @@ class _S3:
         self.keys = keys
         self.errors = set(errors)
         self.deleted = []
+
+    def download_fileobj(self, Bucket, Key, buf):  # the owner check reads meta.json: these clones record none
+        from botocore.exceptions import ClientError
+
+        raise ClientError({"Error": {"Code": "404"}}, "GetObject")
 
     def get_paginator(self, name):
         s3 = self

@@ -2,10 +2,12 @@
 ARGUS_ADMIN_INSECURE=1. The same rule as every argus-echo engine. torch is stubbed and the
 model manager mocked, so nothing loads."""
 
+import ast
 import os
 import sys
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -36,8 +38,21 @@ class AdminAuthTest(unittest.TestCase):
             for route in ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 503, route)
 
-    def test_insecure_opens_when_token_unset(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}):
+    def test_the_dev_opt_out_opens_only_on_a_loopback_listener_published_on_loopback(self):
+        # argus-cortex's admin_bearer: the flag alone opens nothing (the image listens on every interface).
+        flag = {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1", "UVICORN_HOST": "", "ARGUS_PUBLISHED_BIND": ""}
+        loopback = {"UVICORN_HOST": "127.0.0.1", "ARGUS_PUBLISHED_BIND": "127.0.0.1"}
+        closed = (
+            flag,
+            {**flag, "UVICORN_HOST": "0.0.0.0", "ARGUS_PUBLISHED_BIND": "127.0.0.1"},
+            {**flag, "UVICORN_HOST": "127.0.0.1"},
+            {**flag, **loopback, "ARGUS_ADMIN_INSECURE": "true"},
+        )
+        for env in closed:
+            with mock.patch.dict("os.environ", env):
+                for route in ROUTES:
+                    self.assertEqual(self.client.post(route).status_code, 503, (route, env))
+        with mock.patch.dict("os.environ", {**flag, **loopback}):
             for route in ROUTES:
                 self.assertEqual(self.client.post(route).status_code, 200, route)
 
@@ -49,6 +64,85 @@ class AdminAuthTest(unittest.TestCase):
                 self.assertEqual(self.client.post(route, headers=bad).status_code, 401, route)
                 ok = {"Authorization": "Bearer s3cret"}
                 self.assertEqual(self.client.post(route, headers=ok).status_code, 200, route)
+
+
+def _fail_open_admin_lines(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if _binds_admin_open(node) or (isinstance(node, ast.Call) and _is_fail_open_bearer(node))
+    )
+
+
+def _binds_admin_open(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(_names_admin_open(target) for target in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return _names_admin_open(node.target)
+    return False
+
+
+def _names_admin_open(target: ast.AST) -> bool:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_names_admin_open(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _names_admin_open(target.value)
+    if isinstance(target, ast.Attribute):  # app.state._admin_open = ...
+        return target.attr == "_admin_open"
+    if isinstance(target, ast.Subscript):  # globals()["_admin_open"] = ...
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "_admin_open"
+    return isinstance(target, ast.Name) and target.id == "_admin_open"
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return name == "bearer" and any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
+def test_no_fail_open_admin_bearer() -> None:
+    # dev defines `_admin_open = bearer(..., open_when_unset=True)` beside the closed dependency.
+    hits = _fail_open_admin_lines(Path(tts_server.__file__).read_text())
+    assert hits == [], hits
+
+
+#: Sources the guard must flag: a fail-open bearer anywhere (a call made per request opens /admin just the same),
+#: and every way to bind `_admin_open`.
+_FAIL_OPEN = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
+    "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
+    "async def x():\n    pass\n",
+    "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "kw-only default": "async def x(*, _=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "return annotation": "def x() -> bearer('K', open_when_unset=True):\n    pass\n",
+    "lambda default": "f = lambda _=bearer('K', open_when_unset=True): None\n",
+    "tuple": "_admin_open, other = bearer('K'), None\n",
+    "list": "[other, _admin_open] = None, bearer('K')\n",
+    "starred": "*_admin_open, other = bearer('K'), None\n",
+    "augmented": "_admin_open |= True\n",
+    "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+    "attribute": "app.state._admin_open = bearer('K')\n",
+    "subscript": "globals()['_admin_open'] = bearer('K')\n",
+}
+
+#: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
+_CLOSED = {
+    "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+    "default closed bearer": "_admin_closed = bearer('K')\n",
+    "closed call in a function body": "async def _require_admin(conn):\n    await bearer('K')(conn)\n",
+}
+
+
+def test_the_fail_open_guard_sees_every_call_and_binding() -> None:
+    for case, source in _FAIL_OPEN.items():
+        assert _fail_open_admin_lines(source), case
+    for case, source in _CLOSED.items():
+        assert _fail_open_admin_lines(source) == [], case
 
 
 if __name__ == "__main__":

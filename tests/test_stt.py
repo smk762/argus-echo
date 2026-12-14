@@ -74,9 +74,13 @@ def test_transcriptions_takes_exactly_one_source_and_answers_composers_shape() -
     # A caller may send all three keys, nulls included; anything else is ignored, as composer did.
     req = TranscriptionsRequest.model_validate({"audio_url": "https://cdn.example/a.mp3", "audio_base64": None, "x": 1})
     assert req.language is None
-    for body in ({}, {"audio_url": None, "audio_base64": ""}, {"audio_url": "https://a/b", "audio_base64": "AAAA"}):
-        with pytest.raises(ValidationError):
-            TranscriptionsRequest.model_validate(body)
+    assert req.has_source
+    # Both given is a validation error (422)...
+    with pytest.raises(ValidationError):
+        TranscriptionsRequest.model_validate({"audio_url": "https://a/b", "audio_base64": "AAAA"})
+    # ...but neither is not: the handler answers 400, so the model must not turn it into a 422.
+    for body in ({}, {"audio_url": None, "audio_base64": ""}, {"audio_url": "", "audio_base64": None}):
+        assert not TranscriptionsRequest.model_validate(body).has_source
     out = {"text": "hello", "language": "en", "duration_seconds": 1.5, "confidence": 0.98}
     assert TranscriptionsResult.model_validate(out).model_dump() == out
 
@@ -128,8 +132,14 @@ def test_a_custom_clip_only_needs_non_empty_text(tmp_path) -> None:
 def test_an_engine_advertising_both_gets_both_suites() -> None:
     seen: list[str] = []
     health = {**HEALTH, "capabilities": ["tts", "stt"]}
-    check("http://e", transport=stt_engine(health=health, seen=seen))
+    report = check("http://e", transport=stt_engine(health=health, seen=seen))
     assert "GET /clones" in seen
+    assert any(f.name == "POST /transcribe" for f in report.findings), "the read-only stt check is missing"
+
+    seen.clear()
+    check("http://e", transcribe=True, transport=stt_engine(health=health, seen=seen))
+    assert "GET /clones" in seen
+    assert "POST /transcribe" in seen
 
 
 def test_cli_transcribe_flag(monkeypatch) -> None:

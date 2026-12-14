@@ -1,10 +1,14 @@
-"""Rules from CLAUDE.md's "Must never happen" table that a file scan can enforce."""
+"""Rules from INVARIANTS.md that a file scan can enforce."""
 
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "engines"
@@ -26,7 +30,7 @@ def _imports_argus_echo(source: str) -> bool:
 
 def test_the_scan_sees_every_engine() -> None:
     engines = {p.relative_to(ENGINES).parts[0] for p in _engine_sources()}
-    assert {"miso", "xtts", "qwen", "whisper", "wyoming"} <= engines
+    assert {"miso", "xtts", "qwen", "whisper", "grok", "wyoming"} <= engines
 
 
 def test_no_engine_imports_argus_echo() -> None:
@@ -64,7 +68,7 @@ PINNED_IMAGES = {
 
 def _install_commands(dockerfile: str, command: str) -> list[str]:
     """Each RUN instruction's text (continuation lines joined) that runs *command*."""
-    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
+    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
     return [line for line in joined.splitlines() if line.lstrip().startswith("RUN") and command in line]
 
 
@@ -85,8 +89,709 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
         assert pins and loose == [], f"{engine}: {constraints} has entries that aren't exact pins: {loose}"
 
 
+def test_no_image_pins_orjson_or_gradio() -> None:
+    # Every orjson release is vulnerable with no fix (CVE-2026-111182 and others); gradio pulls it in.
+    for path in sorted(ENGINES.rglob("*constraints.txt")):
+        names = {line.split("==")[0].strip().lower() for line in path.read_text().splitlines()}
+        assert not names & {"orjson", "gradio"}, path
+    installs = _install_commands((ENGINES / "qwen" / "Dockerfile").read_text(), "qwen-tts")
+    assert installs and all("--no-deps" in i for i in installs), installs
+
+
 def test_the_install_scan_joins_continuation_lines() -> None:
     dockerfile = "RUN --mount=type=cache \\\n    pip install -c /tmp/constraints.txt torch \\\n        torchaudio\n"
     assert _install_commands(dockerfile, "pip install") == [
         "RUN --mount=type=cache pip install -c /tmp/constraints.txt torch torchaudio"
     ]
+
+
+#: ``spacy`` as a package of its own in an install command: not ``spacy-legacy`` or ``spacy-loggers``.
+_SPACY_INSTALL = re.compile(r"(?<![\w-])spacy(?![\w-])")
+
+
+def _passes_text_splitting(source: str) -> bool:
+    """*source* passes ``enable_text_splitting=True`` as a call's keyword (comments and strings don't count)."""
+    return any(
+        isinstance(node, ast.keyword)
+        and node.arg == "enable_text_splitting"
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is True
+        for node in ast.walk(ast.parse(source))
+    )
+
+
+def _splits_text(engine: str) -> bool:
+    """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
+    directory = ENGINES / engine
+    if not directory.is_dir():
+        # A misspelled or renamed engine would glob nothing and read as "doesn't split": fail instead.
+        raise FileNotFoundError(f"no engine directory {directory}")
+    return any(_passes_text_splitting(p.read_text()) for p in directory.glob("*.py"))
+
+
+def test_a_missing_engine_directory_fails_loudly() -> None:
+    # A misspelled or renamed engine must not read as "doesn't split text": the spaCy check would skip it silently.
+    with pytest.raises(FileNotFoundError, match="no_such_engine"):
+        _splits_text("no_such_engine")
+
+
+def test_an_engine_that_splits_text_installs_spacy() -> None:
+    # coqui-tts doesn't declare spaCy, but splits text over the language's limit (250 characters for English) with
+    # it: without it, every long utterance fails with "enable_text_splitting=True requires Spacy".
+    splitters = [engine for engine in PINNED_IMAGES if _splits_text(engine)]
+    assert "xtts" in splitters
+    for engine in splitters:
+        command, _flag, constraints = PINNED_IMAGES[engine]
+        installs = _install_commands((ENGINES / engine / "Dockerfile").read_text(), command)
+        assert any(_SPACY_INSTALL.search(i) for i in installs), f"{engine}: no `spacy` install"
+        pins = (ENGINES / engine / constraints).read_text().splitlines()
+        assert any(line.startswith("spacy==") for line in pins), f"{engine}: {constraints} doesn't pin spacy"
+
+
+def test_the_text_splitting_scan_reads_code_not_comments() -> None:
+    assert _passes_text_splitting("model.inference(text, enable_text_splitting=True)")
+    assert _passes_text_splitting("m.inference_stream(\n    text,\n    enable_text_splitting=True,  # long text\n)")
+    for source in (
+        "# model.inference(text, enable_text_splitting=True)",
+        "model.inference(text, enable_text_splitting=False)  # was enable_text_splitting=True",
+        'NOTE = "enable_text_splitting=True requires Spacy"',
+        "model.inference(text)",
+    ):
+        assert not _passes_text_splitting(source), source
+
+
+def test_the_spacy_scan_bites() -> None:
+    for install in ("RUN pip install -c /tmp/constraints.txt coqui-tts spacy", "RUN pip install spacy==3.7.5"):
+        assert _SPACY_INSTALL.search(install), install
+    for install in ("RUN pip install -c /tmp/constraints.txt coqui-tts spacy-legacy", "RUN pip install spacy_x"):
+        assert not _SPACY_INSTALL.search(install), install
+
+
+# Each engine's compose service, the argus.peer name callers ask for, and (in gpu-tenant.yaml) its container.
+ENGINE_PEERS = {"miso": "miso", "xtts": "xtts", "qwen": "tts", "whisper": "whisper", "grok": "grok"}
+
+
+def _compose_service(name: str) -> str:
+    """The text of one service's block in compose.yaml (two-space indented, up to the next service)."""
+    match = re.search(
+        rf"^  {re.escape(name)}:(?:\s+#.*)?\n(?P<body>(?:(?:    .*|\s*)\n)+)", (ROOT / "compose.yaml").read_text(), re.M
+    )
+    assert match, f"compose.yaml has no service {name}"
+    return match["body"]
+
+
+def test_every_engine_container_carries_the_discovery_labels() -> None:
+    # argus-iris's agents list the suite's services from these labels (argus-cortex's service module); ARGUS_PEER
+    # repeats the name in the environment, because a process cannot read its own labels, and /health reports it.
+    for service, peer in ENGINE_PEERS.items():
+        block = _compose_service(service)
+        for line in (
+            f"argus.peer: {peer}",
+            "argus.service: argus-echo",
+            "argus.health: /health",
+            'argus.port: "8031"',
+            f"ARGUS_PEER: {peer}",
+        ):
+            assert re.search(rf"^\s+{re.escape(line)}(\s+#.*)?$", block, re.M), f"{service}: no `{line}`"
+        assert ':8031"' in block, f"{service}: argus.port must be the container port it publishes"
+
+
+def _peer_label_mark(service: str) -> re.Pattern:
+    """The not-a-peer mark, with its reason, on the service's own line. ``[ \\t]``, not ``\\s``: ``\\s`` matches a
+    newline, so a mark on the next line, or a bare mark followed by the next line, would pass."""
+    return re.compile(rf"^  {re.escape(service)}:[ \t]+# nosemgrep: service-peer-label[ \t]+\S", re.M)
+
+
+def test_a_wyoming_bridge_is_not_labelled_as_a_peer() -> None:
+    # The bridges speak Wyoming and serve no /health, so a directory built from the labels must not list them.
+    for service in ("wyoming-xtts", "wyoming-miso", "wyoming-qwen", "wyoming-grok", "wyoming-whisper"):
+        assert "argus.peer" not in _compose_service(service)
+        # argus-ci's service-peer-label rule needs the not-a-peer mark on the service's own line.
+        compose = (ROOT / "compose.yaml").read_text()
+        assert _peer_label_mark(service).search(compose), service
+
+
+def test_the_peer_label_mark_scan_bites() -> None:
+    mark = _peer_label_mark("wyoming-xtts")
+    assert mark.search("services:\n  wyoming-xtts:  # nosemgrep: service-peer-label -- speaks Wyoming\n    image: x\n")
+    for compose in (
+        "services:\n  wyoming-xtts:\n    # nosemgrep: service-peer-label -- speaks Wyoming\n    image: x\n",
+        "services:\n  wyoming-xtts:  # nosemgrep: service-peer-label\n    image: x\n",
+    ):
+        assert not mark.search(compose), compose
+
+
+#: Wyoming bridge services in compose.yaml. Digits and further hyphens are part of the service-name grammar
+#: (``wyoming-whisper2``, ``wyoming-piper-hq``). ``[a-z]+`` skipped those, so the suite-dir exclusion never ran,
+#: and a compose with no match at all made the loop pass vacuously.
+_WYOMING_BRIDGE = re.compile(r"^  (wyoming-[a-z0-9-]+):", re.M)
+
+
+def _wyoming_bridges(compose: str) -> list[str]:
+    """Every Wyoming bridge service. Empty means the exclusion check would not have looked at anything."""
+    bridges = _WYOMING_BRIDGE.findall(compose)
+    assert bridges, "no Wyoming bridge matched; the suite-dir exclusion check would pass vacuously"
+    return bridges
+
+
+def test_every_engine_mounts_the_suite_directory() -> None:
+    # argus_cortex.settings reads /etc/argus/suite.env (root-owned, gid 8120, mode 640). Mount the directory (a host
+    # without it still starts; a file mount would not, and pins the inode), and join gid 8120 so a non-root image can
+    # read it too. compose.suite.yaml may only swap the directory's source, keyed on the same target.
+    compose = (ROOT / "compose.yaml").read_text()
+    assert re.search(r"^x-suite-dir: &suite-dir /etc/argus:/etc/argus:ro$", compose, re.M)
+    assert "suite.env" not in "".join(line.split("#", 1)[0] for line in compose.splitlines())  # no file mount
+    for service in ENGINE_PEERS:
+        block = _compose_service(service)
+        assert re.search(r'^    group_add: \["8120"\]', block, re.M), service
+        assert re.search(r"^    volumes:\n      - \*suite-dir$", block, re.M), service
+    for bridge in _wyoming_bridges(compose):
+        assert "suite-dir" not in _compose_service(bridge), bridge
+    suite = (ROOT / "compose.suite.yaml").read_text()
+    assert re.search(r'^x-suite-dir: &suite-dir "\$\{ARGUS_SUITE_DIR:-/etc/argus\}:/etc/argus:ro"$', suite, re.M)
+    for service in ENGINE_PEERS:
+        assert re.search(rf"^  {service}:\n    volumes:\n      - \*suite-dir$", suite, re.M), service
+
+
+def test_the_wyoming_bridge_exclusion_scan_bites() -> None:
+    # A digit or a second hyphen is still a bridge. The old ``wyoming-[a-z]+`` scan matched neither, so a bridge
+    # named that way was never checked, and a compose with no match passed the loop without asserting anything.
+    compose = (
+        "services:\n  wyoming-whisper2:\n    image: x\n  wyoming-piper-hq:\n    image: x\n  whisper:\n    image: x\n"
+    )
+    assert _wyoming_bridges(compose) == ["wyoming-whisper2", "wyoming-piper-hq"]
+    assert re.findall(r"^  (wyoming-[a-z]+):", compose, re.M) == []
+    skipped = False
+    try:
+        _wyoming_bridges("services:\n  whisper:\n    image: x\n")
+    except AssertionError as exc:
+        skipped = "no Wyoming bridge matched" in str(exc)
+    assert skipped, "a compose with no Wyoming bridge must fail the exclusion scan, not pass vacuously"
+
+
+TTS_ENGINE_SERVERS = {
+    "miso": "miso/miso_server.py",
+    "xtts": "xtts/xtts_server.py",
+    "qwen": "qwen/tts_server.py",
+    "grok": "grok/grok_server.py",
+}
+
+
+def test_every_tts_engine_uses_the_contracts_speed_range() -> None:
+    # A contract change changes every engine of the capability. Each engine states the range itself (none may import
+    # argus_echo), so this keeps the four copies equal to contract/tts.py's.
+    from argus_echo.contract import SPEED_MAX, SPEED_MIN
+
+    pattern = re.compile(r"^SPEED_MIN, SPEED_MAX = (?P<lo>[0-9.]+), (?P<hi>[0-9.]+)\b", re.MULTILINE)
+    for engine, path in TTS_ENGINE_SERVERS.items():
+        m = pattern.search((ENGINES / path).read_text())
+        assert m, f"{engine} states no SPEED_MIN, SPEED_MAX"
+        assert (float(m["lo"]), float(m["hi"])) == (SPEED_MIN, SPEED_MAX), engine
+
+
+#: Every engine image, and the user its server runs as.
+ENGINE_IMAGES = ("miso", "xtts", "qwen", "whisper", "grok", "wyoming")
+IMAGE_USER = "echo"
+
+#: Engines that bake model weights into the image under the user's home (the HF cache, Coqui's data dir), and the text
+#: of that RUN: it must run as the image's user, or the server looks in its own empty home and downloads them again.
+HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "snapshot_download"}
+
+#: Directories a server writes at runtime (compose mounts them; unmounted, the image's own copy is used).
+WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
+
+
+def _instructions(dockerfile: str) -> list[str]:
+    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
+    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
+    return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
+    assert _instructions("RUN a \\\r\n  && b\r\nUSER echo\r\n") == ["RUN a && b", "USER echo"]
+
+
+def _is_home_env(instruction: str) -> bool:
+    return instruction.split(None, 1)[0].upper() == "ENV" and instruction.split(None, 1)[1].strip() == (
+        f"HOME=/home/{IMAGE_USER}"
+    )
+
+
+def _users(instructions: list[str]) -> list[str]:
+    return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
+
+
+def _final_stage(instructions: list[str]) -> list[str]:
+    """The instructions of the last build stage: what the shipped image is made of (earlier stages are discarded)."""
+    starts = [n for n, i in enumerate(instructions) if i.split(None, 1)[0].upper() == "FROM"]
+    return instructions[starts[-1] :] if starts else instructions
+
+
+def _runs(instructions: list[str]) -> list[str]:
+    return [i for i in instructions if i.split(None, 1)[0].upper() == "RUN"]
+
+
+def _stage_user(instructions: list[str]) -> str:
+    """The user the next instruction runs as: the last USER of the current build stage, else root (each FROM resets
+    it, whatever an earlier stage set)."""
+    user = "root"
+    for i in instructions:
+        keyword = i.split(None, 1)[0].upper()
+        if keyword == "FROM":
+            user = "root"
+        elif keyword == "USER":
+            user = i.split(None, 1)[1].strip()
+    return user
+
+
+def test_no_engine_image_runs_as_root() -> None:
+    # A process that escapes the server as root owns the container; every image ends on an unprivileged user.
+    for engine in ENGINE_IMAGES:
+        instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
+        user = _stage_user(instructions)
+        assert user == IMAGE_USER, f"{engine}: the final stage runs as {user}"
+        final = _final_stage(instructions)
+        assert any("useradd --uid 1000" in r for r in _runs(final)), f"{engine}: no useradd"
+        assert any(_is_home_env(i) for i in final), f"{engine}: HOME isn't the user's"
+
+
+def test_weights_baked_under_home_are_baked_as_the_runtime_user() -> None:
+    for engine, bake in HOME_BAKES.items():
+        instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
+        at = next(n for n, i in enumerate(instructions) if i.startswith("RUN") and bake in i)
+        user = _stage_user(instructions[:at])
+        assert user == IMAGE_USER, f"{engine}: weights baked as {user}, served as {IMAGE_USER}"
+
+
+def test_runtime_dirs_are_owned_by_the_runtime_user() -> None:
+    for engine, dirs in WRITABLE_DIRS.items():
+        runs = _runs(_final_stage(_instructions((ENGINES / engine / "Dockerfile").read_text())))
+        for d in dirs:
+            assert any("mkdir -p" in r and d in r and f"chown {IMAGE_USER}:{IMAGE_USER}" in r for r in runs), (
+                f"{engine}: {d} isn't created and chowned to {IMAGE_USER}"
+            )
+
+
+def test_the_final_stage_scan_bites() -> None:
+    # Setup done only in a builder stage isn't in the shipped image.
+    two = _instructions("FROM x AS b\nRUN useradd --uid 1000 echo\nENV HOME=/home/echo\nFROM y\nUSER echo\n")
+    assert _runs(_final_stage(two)) == []
+    assert not any(_is_home_env(i) for i in _final_stage(two))
+    one = _instructions("FROM y\nrun useradd --uid 1000 echo\nenv HOME=/home/echo\n")
+    assert len(_runs(_final_stage(one))) == 1
+    assert any(_is_home_env(i) for i in _final_stage(one))
+
+
+def test_the_user_scan_bites() -> None:
+    assert _users(_instructions("FROM x\nUSER echo\nRUN a\nUSER root\nCMD y\n")) == ["echo", "root"]
+    assert _users(_instructions("FROM x\n# USER echo\nCMD y\n")) == []
+    assert _stage_user(_instructions("FROM x\nUSER echo\nRUN a\n")) == "echo"
+    assert _stage_user(_instructions("FROM x\n# USER echo\nRUN a\n")) == "root"
+    # A new stage starts as root: a USER set in an earlier stage doesn't carry over.
+    assert _stage_user(_instructions("FROM x AS build\nUSER echo\nRUN a\nFROM y\nRUN bake\n")) == "root"
+    assert _stage_user(_instructions("FROM x AS build\nUSER echo\nFROM y\nUSER echo\nRUN bake\n")) == "echo"
+
+
+#: GPU engines whose `/admin/*` routes use one fail-closed bearer. Grok has no admin routes.
+GPU_ADMIN_SERVERS = {
+    "miso": "miso/miso_server.py",
+    "xtts": "xtts/xtts_server.py",
+    "qwen": "qwen/tts_server.py",
+    "whisper": "whisper/stt_server.py",
+}
+
+
+def _fail_open_admin_lines(source: str) -> list[int]:
+    """Lines that assign `_admin_open`, or that call ``bearer(..., open_when_unset=True)`` anywhere.
+
+    A call inside a function body is no safer than one at import: made per request, it opens /admin just the same.
+    """
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if _binds_admin_open(node) or (isinstance(node, ast.Call) and _is_fail_open_bearer(node))
+    )
+
+
+def _binds_admin_open(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assign):
+        return any(_names_admin_open(target) for target in node.targets)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return _names_admin_open(node.target)
+    return False
+
+
+def _names_admin_open(target: ast.AST) -> bool:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_names_admin_open(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _names_admin_open(target.value)
+    if isinstance(target, ast.Attribute):  # app.state._admin_open = ...
+        return target.attr == "_admin_open"
+    if isinstance(target, ast.Subscript):  # globals()["_admin_open"] = ...
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "_admin_open"
+    return isinstance(target, ast.Name) and target.id == "_admin_open"
+
+
+def _is_fail_open_bearer(node: ast.Call) -> bool:
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    if name != "bearer":
+        return False
+    return any(
+        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
+def test_no_gpu_engine_defines_a_fail_open_admin_bearer() -> None:
+    # dev assigns `_admin_open = bearer(..., open_when_unset=True)` next to the closed dependency.
+    assert _fail_open_admin_lines("_admin_open = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)\n")
+    assert _fail_open_admin_lines("x = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)\n")
+    assert _fail_open_admin_lines("def f():\n    _admin_open = None\n")
+    assert _fail_open_admin_lines("_admin_closed = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=False)\n") == []
+    assert _fail_open_admin_lines(
+        "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n"
+    )
+    for engine, path in GPU_ADMIN_SERVERS.items():
+        hits = _fail_open_admin_lines((ENGINES / path).read_text())
+        assert hits == [], f"{engine} defines a module-level fail-open admin bearer on lines {hits}"
+
+
+#: Sources the guard must flag: a fail-open bearer anywhere (a call made per request opens /admin just the same),
+#: and every way to bind `_admin_open`.
+_FAIL_OPEN = {
+    "call in a function body": "async def _require_admin(conn):\n    await bearer('K', open_when_unset=True)(conn)\n",
+    "call in a lambda body": "f = lambda conn: bearer('K', open_when_unset=True)(conn)\n",
+    "decorator": "@router.post('/admin/x', dependencies=[Depends(bearer('K', open_when_unset=True))])\n"
+    "async def x():\n    pass\n",
+    "default": "async def x(_=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "kw-only default": "async def x(*, _=Depends(bearer('K', open_when_unset=True))):\n    pass\n",
+    "return annotation": "def x() -> bearer('K', open_when_unset=True):\n    pass\n",
+    "lambda default": "f = lambda _=bearer('K', open_when_unset=True): None\n",
+    "tuple": "_admin_open, other = bearer('K'), None\n",
+    "list": "[other, _admin_open] = None, bearer('K')\n",
+    "starred": "*_admin_open, other = bearer('K'), None\n",
+    "augmented": "_admin_open |= True\n",
+    "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
+    "attribute": "app.state._admin_open = bearer('K')\n",
+    "subscript": "globals()['_admin_open'] = bearer('K')\n",
+}
+
+#: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
+_CLOSED = {
+    "closed bearer": "_admin_closed = bearer('K', open_when_unset=False)\n",
+    "default closed bearer": "_admin_closed = bearer('K')\n",
+    "closed call in a function body": "async def _require_admin(conn):\n    await bearer('K')(conn)\n",
+}
+
+
+def test_the_fail_open_guard_sees_every_call_and_binding() -> None:
+    for case, source in _FAIL_OPEN.items():
+        assert _fail_open_admin_lines(source), case
+    for case, source in _CLOSED.items():
+        assert _fail_open_admin_lines(source) == [], case
+
+
+def _unquoted(line: str) -> str:
+    """*line* without an unquoted trailing comment."""
+    out: list[str] = []
+    quote: str | None = None
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = None
+            out.append(char)
+            continue
+        if char in {"'", '"'}:
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1].isspace()):
+            break
+        out.append(char)
+    return "".join(out).rstrip()
+
+
+def _admin_value_blanks_when_unset(value: str) -> bool:
+    """True when *value* is a blank whenever the host variable is missing.
+
+    ``${VAR}``, ``${VAR:-}`` and ``${VAR-}`` (and a quoted blank) always set the container variable, to empty
+    when the host left it unset. A missing value (``VAR:`` or ``- VAR``) is Compose pass-through: a set host
+    value is copied and an unset one is left unset, so the suite file can still fill it.
+    """
+    value = value.strip()
+    if value == "":
+        return False
+    if value in {'""', "''"}:
+        return True
+    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}", value)
+    if match is None:
+        return False
+    default = match.group(2)
+    return default is None or not default.strip()
+
+
+def _blank_admin_env(text: str) -> list[str]:
+    """Compose lines that set ``ARGUS_ADMIN_TOKEN`` or ``ARGUS_ADMIN_INSECURE`` to a blank default."""
+    key = r"ARGUS_ADMIN_TOKEN|ARGUS_ADMIN_INSECURE"
+    mapped = re.compile(rf"^\s*(?:{key})\s*:\s*(?P<value>.*)$")
+    listed = re.compile(rf"^\s*-\s*(?:{key})(?:\s*=\s*(?P<value>.*))?$")
+    bad: list[str] = []
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = _unquoted(raw).strip()
+        match = mapped.match(line) or listed.match(line)
+        if match is None:
+            continue
+        value = match.groupdict().get("value")
+        if value is None or not _admin_value_blanks_when_unset(value):
+            continue
+        bad.append(f"line {number}: {raw.strip()}")
+    return bad
+
+
+def test_compose_does_not_blank_default_admin_env() -> None:
+    # dev sets both on every GPU service as ${VAR:-}, so the container always has them, empty.
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE-}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN}\n")
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: ""\n')
+    assert _blank_admin_env("      - ARGUS_ADMIN_INSECURE=${ARGUS_ADMIN_INSECURE:-}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN:\n      ARGUS_ADMIN_INSECURE:\n") == []
+    assert _blank_admin_env("      - ARGUS_ADMIN_TOKEN\n      - ARGUS_ADMIN_INSECURE\n") == []
+    assert _blank_admin_env("      ARGUS_PEER: miso\n") == []
+    assert _blank_admin_env((ROOT / "compose.yaml").read_text()) == []
+
+
+#: Each TTS engine's server, and the clone routes that create, export, replace or delete a stored voice.
+CLONE_GUARDED = {
+    "miso/miso_server.py": {
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}/download",
+        "/clones/{companion_id}",
+    },
+    "xtts/xtts_server.py": {
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}/download",
+        "/clones/{companion_id}",
+    },
+    "qwen/tts_server.py": {
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}/download",
+        "/clones/{companion_id}",
+    },
+    "grok/grok_server.py": {"/clone-voice", "/clones/{voice_id}"},
+}
+_CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones/")
+
+
+def _clone_routes(source: str) -> dict[str, bool]:
+    """Every ``@app.<method>(path, ...)`` route on a clone path that isn't a GET of ``/clones`` itself, and whether
+    its decorator depends on ``_clone_consumer``."""
+    found: dict[str, bool] = {}
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for deco in node.decorator_list:
+            if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute) and deco.args):
+                continue
+            path = deco.args[0]
+            if not (isinstance(path, ast.Constant) and isinstance(path.value, str) and _CLONE_ROUTE.match(path.value)):
+                continue
+            guarded = any(
+                isinstance(n, ast.Name) and n.id == "_clone_consumer"
+                for kw in deco.keywords
+                if kw.arg == "dependencies"
+                for n in ast.walk(kw.value)
+            )
+            found[path.value] = found.get(path.value, True) and guarded
+    return found
+
+
+def test_every_clone_route_takes_the_clone_token() -> None:
+    # dev leaves clone download, delete and import open to anyone who can reach the port, with no way to close them.
+    for path, expected in CLONE_GUARDED.items():
+        routes = _clone_routes((ENGINES / path).read_text())
+        assert set(routes) == expected, f"{path}: clone routes {sorted(routes)}; update CLONE_GUARDED"
+        assert all(routes.values()), f"{path}: unguarded clone routes {sorted(r for r, ok in routes.items() if not ok)}"
+
+
+def test_groks_synthesis_routes_take_the_consumer_token() -> None:
+    # xAI bills every utterance to the operator, so Grok's synthesis is closed to callers nobody named (#140).
+    source = (ENGINES / "grok/grok_server.py").read_text()
+    for route in ("/synthesise", "/synthesise/stream"):
+        assert f'@app.post("{route}", dependencies=[Depends(_clone_consumer)])' in source, route
+
+
+def test_the_clone_route_scan_bites() -> None:
+    guarded = '@app.delete("/clones/{x}", dependencies=[Depends(_clone_consumer)])\nasync def d(x):\n    pass\n'
+    assert _clone_routes(guarded) == {"/clones/{x}": True}
+    assert _clone_routes('@app.delete("/clones/{x}")\nasync def d(x):\n    pass\n') == {"/clones/{x}": False}
+    admin = '@app.post("/clone-voice", dependencies=[Depends(_require_admin)])\nasync def c():\n    pass\n'
+    assert _clone_routes(admin) == {"/clone-voice": False}
+    assert _clone_routes('@app.get("/clones")\nasync def l():\n    pass\n') == {}
+
+
+# A shell installer fetched at build time, piped into a shell: whatever the URL serves that day runs in the build.
+_PIPED_INSTALLER = re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
+# An image a build copies from, pinned to an exact tag and digest.
+_PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
+
+
+def _piped_installers(dockerfile: str) -> list[str]:
+    # Dockerfile keywords are case-insensitive: `run curl ... | sh` is a RUN too.
+    return [i for i in _instructions(dockerfile) if i.split(None, 1)[0].upper() == "RUN" and _PIPED_INSTALLER.search(i)]
+
+
+def test_no_engine_image_pipes_a_downloaded_installer_into_a_shell() -> None:
+    offenders = {
+        engine.name: found
+        for engine in sorted(ENGINES.iterdir())
+        if (engine / "Dockerfile").is_file() and (found := _piped_installers((engine / "Dockerfile").read_text()))
+    }
+    assert offenders == {}
+
+
+def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
+    # uv resolves and installs every package in the image, so the uv itself is fixed by version and digest.
+    copies = [i for i in _instructions((ENGINES / "miso" / "Dockerfile").read_text()) if "astral-sh/uv" in i]
+    assert copies and all(i.startswith("COPY") and _PINNED_FROM.search(i) for i in copies), copies
+
+
+def test_the_installer_scan_bites() -> None:
+    assert _piped_installers("RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n")
+    assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")
+    assert _piped_installers("run curl -fsSL https://x.example/install.sh | sh\n")
+    assert _piped_installers("Run\twget -qO- https://x.example/i.sh | bash\n")
+    assert not _piped_installers("RUN curl -fsS http://localhost:8031/health | grep ok\n")
+
+
+RELEASE = ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _release_tag_script() -> str:
+    """The `run` script of release-tag's `tag` step, dedented."""
+    text = RELEASE.read_text()
+    match = re.search(
+        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", text, re.M
+    )
+    assert match, "release.yml has no release-tag `tag` step with a run script"
+    return "\n".join(line[10:] for line in match["body"].splitlines()) + "\n"
+
+
+def _release_tag_outputs(ref_name: str, tmp_path: Path) -> dict[str, str]:
+    out = tmp_path / f"out-{ref_name}"
+    env = {**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_REF_NAME": ref_name, "GITHUB_SHA": "abc"}
+    env["GITHUB_OUTPUT"] = str(out)
+    subprocess.run(["bash", "-e", "-c", _release_tag_script()], env=env, check=True, cwd=tmp_path)
+    return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
+    # A pushed pre-release used to reach the unconditional `type=raw,value=latest`, so :latest pointed at it.
+    for tag in ("v0.2.0", "v10.11.12"):
+        assert _release_tag_outputs(tag, tmp_path)["final"] == "true", tag
+    for tag in ("v0.2.0-rc1", "v0.2.0rc1", "v0.2.0b1", "v0.2.0a1", "v0.2.0.dev1", "v0.2"):
+        assert _release_tag_outputs(tag, tmp_path)["final"] == "false", tag
+    text = RELEASE.read_text()
+    assert "final: ${{ steps.tag.outputs.final }}" in text
+    latest = [line.strip() for line in text.splitlines() if re.search(r"\blatest\b", line) and "value=" in line]
+    assert latest == ["type=raw,value=latest,enable=${{ needs.release-tag.outputs.final == 'true' }}"], latest
+    assert re.search(r"^\s*flavor: latest=false\s*$", text, re.M), "metadata-action must not add `latest` itself"
+
+
+GPU_SERVERS = ("miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py", "whisper/stt_server.py")
+
+
+def _block(source: str, start: str, end: str) -> str:
+    """The text from the line that starts with *start* to the line that starts with *end*, both included."""
+    lines = source.splitlines(keepends=True)
+    first = next(i for i, line in enumerate(lines) if line.startswith(start))
+    last = next(i for i, line in enumerate(lines) if i > first and line.startswith(end))
+    return "".join(lines[first : last + 1])
+
+
+def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
+    # Engines don't share code, so the named-consumer guard is copied: a fix to one copy must reach them all.
+    blocks = {
+        path: _block((ENGINES / path).read_text(), "# ── Clone routes: named consumer tokens", "# ── end of the clone")
+        for path in CLONE_GUARDED
+    }
+    assert len(set(blocks.values())) == 1, sorted(blocks)
+    assert "_clone_consumer" in next(iter(blocks.values()))
+
+
+def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
+    # argus-cortex's broker client drops a token bound for a plain-http host nobody allowed (0.20). The engines
+    # carried their own copy of that rule until then; a second copy would drift from cortex's.
+    for path in GPU_SERVERS:
+        source = (ENGINES / path).read_text()
+        assert "aregistered(coordinator_from_env())" in source, path
+        assert "_plaintext_broker_host" not in source and "build_coordinator" not in source, path
+
+
+_LOOPBACK_PORT = re.compile(r'- "\$\{ECHO_BIND:-127\.0\.0\.1\}:[^"\n]+"')
+
+
+def _published_ports(compose: str) -> list[list[str]]:
+    """Every line of every ``ports:`` block, one list per block, comments and blank lines left out. A block ends at
+    the first line indented no deeper than its ``ports:`` key that isn't a list item. An inline value
+    (``ports: ["8145:8031"]``) is kept as the block's one line, so it fails the loopback check."""
+    lines = compose.splitlines()
+    blocks: list[list[str]] = []
+    for number, line in enumerate(lines):
+        key = re.match(r"^( *)ports:(.*)$", line)
+        if not key:
+            continue
+        indent, inline = len(key[1]), key[2].split("#", 1)[0].strip()
+        block = [inline] if inline else []
+        for nxt in lines[number + 1 :]:
+            text = nxt.strip()
+            if not text or text.startswith("#"):
+                continue
+            if len(nxt) - len(nxt.lstrip()) <= indent and not text.startswith("-"):
+                break
+            block.append(text)
+        blocks.append(block)
+    return blocks
+
+
+def test_the_port_scan_reads_every_entry_of_a_block() -> None:
+    compose = (
+        "services:\n"
+        "  a:\n"
+        "    ports:\n"
+        '      - "${ECHO_BIND:-127.0.0.1}:8140:8031"\n'
+        "      # a comment\n"
+        '      - "8146:8032"\n'
+        "      - target: 9000\n"
+        "        host_ip: 0.0.0.0\n"
+        "    environment:\n"
+        "      X: 1\n"
+        "  b:\n"
+        '    ports: ["9001:9001"]\n'
+    )
+    blocks = _published_ports(compose)
+    assert blocks == [
+        ['- "${ECHO_BIND:-127.0.0.1}:8140:8031"', '- "8146:8032"', "- target: 9000", "host_ip: 0.0.0.0"],
+        ['["9001:9001"]'],
+    ]
+    assert [bool(_LOOPBACK_PORT.fullmatch(line)) for line in blocks[0]] == [True, False, False, False]
+    assert not _LOOPBACK_PORT.fullmatch(blocks[1][0])
+
+
+def test_every_published_port_binds_to_loopback_by_default() -> None:
+    # Every route but /admin/* is unauthenticated, and Grok's synthesis is billed: a port published as a bare
+    # "8145:8031" would be on every interface of the host. ECHO_BIND is the one opt-in. Every line of every ports:
+    # block is checked, so a second entry, an unquoted one or the long syntax (target:, host_ip:) fails too.
+    compose = (ROOT / "compose.yaml").read_text()
+    blocks = _published_ports(compose)
+    assert len(blocks) >= 10, blocks  # five engines and five bridges
+    for block in blocks:
+        assert block, "an empty ports: block"
+        for line in block:
+            assert _LOOPBACK_PORT.fullmatch(line), f"compose.yaml publishes {line!r} off ECHO_BIND"
+    # The hosted engine's doc says so where it says how to start it, not only further down.
+    run_it = re.search(r"^## Run it\n(?P<body>.*?)^## ", (ROOT / "docs" / "grok.md").read_text(), re.M | re.S)
+    assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]

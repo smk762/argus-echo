@@ -7,33 +7,43 @@ request fields, so a client can switch engines by changing a URL. The Python sta
 running engine against the capabilities its `/health` names.
 
 Per-engine detail: [Miso](miso-api.md) (the most complete reference; most of it holds for every engine),
-[XTTS-v2](xtts.md), [Qwen3-TTS](qwen.md).
+[XTTS-v2](xtts.md), [Qwen3-TTS](qwen.md), [Grok Voice](grok.md) (hosted by xAI).
 
 ## Text to speech
 
-The `tts` contract, served by **Miso**, **XTTS-v2** and **Qwen3-TTS** (each advertises `capabilities: ["tts"]`).
+The `tts` contract, served by **Miso**, **XTTS-v2**, **Qwen3-TTS** and **Grok Voice** (each advertises
+`capabilities: ["tts"]`). Grok is hosted: it relays to xAI's API and runs no model ([grok.md](grok.md)). Its two
+synthesis routes differ from the other engines' in one way: they need a consumer's bearer token
+([Security](#security)), because xAI bills each utterance.
 Its Python statement is [src/argus_echo/contract/tts.py](../src/argus_echo/contract/tts.py).
 
 ### Routes
 
-| Method | Path | Miso | XTTS-v2 | Qwen3-TTS |
-| --- | --- | --- | --- | --- |
-| POST | `/synthesise` | yes | yes | yes |
-| POST | `/synthesise/stream` | yes | yes | yes, one sentence at a time |
-| POST | `/clone-voice` | yes | yes | yes |
-| POST | `/analyze-clips` | yes | yes | yes |
-| GET | `/clones` | yes | yes | yes |
-| GET | `/clones/{companion_id}/download` | yes | yes | yes |
-| DELETE | `/clones/{companion_id}` | yes | yes | yes |
-| POST | `/clones/import` | yes | yes | yes |
-| GET | `/speakers` | yes | yes | yes |
-| GET | `/health` | yes | yes | yes |
-| POST | `/admin/{evict,unload,wake}` | yes | yes | yes |
-| POST | `/admin/load` | no | yes | yes |
-| GET | `/media/{key}` | local backend only | no | no |
+| Method | Path | Miso | XTTS-v2 | Qwen3-TTS | Grok |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/synthesise` | yes | yes | yes | yes |
+| POST | `/synthesise/stream` | yes | yes | yes, one sentence at a time | yes |
+| POST | `/clone-voice` | yes | yes | yes | one clip; xAI Enterprise only, else `403` |
+| POST | `/analyze-clips` | yes | yes | yes | no |
+| GET | `/clones` | yes | yes | yes | yes |
+| GET | `/clones/{companion_id}/download` | yes | yes | yes | no |
+| DELETE | `/clones/{companion_id}` | yes | yes | yes | yes |
+| POST | `/clones/import` | yes | yes | yes | no |
+| GET | `/speakers` | yes | yes | yes | yes, loads nothing |
+| GET | `/health` | yes | yes | yes | yes |
+| POST | `/admin/{evict,unload,wake}` | yes | yes | yes | no |
+| POST | `/admin/load` | no | yes | yes | no |
+| GET | `/media/{key}` | local backend only | no | no | yes |
+
+Each engine serves one delete route, `DELETE /clones/{id}`; there are no aliases. The parameter is the bare
+`companion_id` on Miso, XTTS-v2 and Qwen3-TTS. On Grok it is `{voice_id}`, which is xAI's own id for the custom
+voice (the engine's `companion_id` for that clone, and the `voice_clone_id` to synthesise with). Grok forwards the
+delete to xAI's `DELETE /v1/custom-voices/{voice_id}`; that is xAI's API, not a route the engine serves, so a client
+calls only `DELETE /clones/{id}`. Grok's delete needs a consumer token like the other engines' (see
+[Security](#security)).
 
 Every engine listens on `8031` inside its container. [compose.yaml](../compose.yaml) publishes Miso on `8140`,
-XTTS on `8141`, Qwen on `8142` and Whisper (speech to text) on `8144`.
+XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `8145`.
 
 ### Synthesis
 
@@ -48,16 +58,17 @@ XTTS on `8141`, Qwen on `8142` and Whisper (speech to text) on `8144`.
 | `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
 | `instruction` | string | `null` | Qwen only: delivery instruction for a built-in speaker. Applied by the 1.7b model only; the 0.6b one ignores it. Ignored elsewhere |
 | `emotion` | string | `"neutral"` | Qwen only: a preset `instruction`, with the same 1.7b-only limit. Ignored elsewhere |
-| `speed` | number | `null` | XTTS only: speaking-rate multiplier passed to inference (`1.0` when unset or not positive). Miso and Qwen accept it and ignore it |
+| `speed` | number | `null` | Every engine: speaking-rate multiplier, `0.7` to `1.5` (Grok's, i.e. xAI's, range). A value outside it is clamped, not refused; unset, not positive or not finite is `1.0`. XTTS passes it to inference, Grok to xAI, and Miso and Qwen time-stretch their output after synthesis (pitch kept; Miso per streamed chunk, with the same result as `/synthesise`, and Qwen per sentence). `1.0` leaves the audio untouched |
 | `device` | `"cpu"` | `null` | XTTS only: run without promoting the model to the GPU (a client sends it when argus-iris refuses its GPU lease); any other value is `422`. A model already on the GPU runs there. Miso and Qwen accept it and ignore it. See [xtts.md](xtts.md#gpu-memory-and-cpu-fallback) |
 | `seed` | integer | `null` | Every engine: seeds python's, numpy's and torch's (CPU and every CUDA device) RNGs for this request, `0` to `4294967295` (anything else is `422`). What it makes reproducible differs by engine and route: see [Reproducibility](#reproducibility) |
 | `temperature`, `topk`, `context` | | | Miso only; see [miso-api.md](miso-api.md) |
+| `text_normalization`, `replace`, `optimize_streaming_latency` | | | Grok only; see [grok.md](grok.md#request-fields). Grok speaks xAI's 20 languages, and ignores `seed` (xAI has none) |
 
 An engine ignores fields it has no use for instead of refusing them, so one request body works on all three. The
 exception is a `language` the engine cannot speak: Miso refuses it rather than mispronounce it.
 
 `/synthesise` stores a WAV and returns `{"audio_url", "duration", "duration_seconds", "format", "seed"}` (`seed`
-echoes the request's, or `null`). XTTS adds `device`: where it ran (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen add
+is the seed applied, or `null` when unseeded or unsupported — Grok always returns `null`). XTTS adds `device`: where it ran (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen add
 the weights that generated this utterance: `checkpoint` (the name loaded with `/admin/load`, or `null` for stock)
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
@@ -88,8 +99,13 @@ another client can load other weights between your `/health` read and your reque
 
 Read the format from the headers rather than assuming it. Errors found before audio starts (validation, model
 loading, out of memory, busy) are normal JSON errors; once the `200` is sent, a failure can only end the stream
-early. How soon audio starts differs: Miso and XTTS stream within a sentence, while Qwen splits the text into
-sentences and sends each one as soon as it is rendered (the first byte comes after the first sentence). Qwen
+early. Every engine then aborts the response: the connection closes without the chunked body's terminator, so the
+client sees an incomplete response (a transport error), never a clean end of truncated audio. **A stream that ends
+cleanly is the whole utterance; treat a transport error as a failed render and discard its audio.** XTTS aborts when
+generation fails and when its client took nothing for the stall timeout, Qwen when a sentence after the first
+fails, and Grok when xAI's stream breaks. How soon audio starts
+differs: Miso and XTTS stream within a sentence, while Qwen splits the text into sentences and sends each one as
+soon as it is rendered (the first byte comes after the first sentence). Qwen
 renders that first sentence before answering `200`, so an error in it is still a JSON error. When the client
 disconnects, XTTS stops at the next chunk and Qwen starts no further sentence (the one in progress finishes).
 
@@ -115,7 +131,7 @@ takes nothing for `XTTS_RNG_WAIT_S` ends early, so a stalled client can't hold t
 Same seed means same audio only when everything else is the same too:
 
 - the text, `language`, voice (`voice_clone_id` or `speaker`; Qwen's `voice_description`, `instruction`,
-  `emotion`; Miso's `temperature`, `topk`, `context`) and XTTS's `speed`;
+  `emotion`; Miso's `temperature`, `topk`, `context`) and `speed`;
 - the weights: compare `/health` `weights` (file hashes), since `/admin/load` can change them;
 - the engine's sampling settings (`XTTS_TEMPERATURE`, `XTTS_STREAM_CHUNK_SIZE`, `TTS_MAX_NEW_TOKENS`, ...);
 - the device: a CPU run and a GPU run draw different random numbers and compute in different precision. **XTTS can
@@ -163,13 +179,17 @@ a full one.
 
 ### Voices
 
+To clone a voice, use XTTS-v2: it is the suite's cloning engine (argus-echo#51; see
+[voice-cloning.md](voice-cloning.md)). Its weights are non-commercial (Coqui Public Model Licence).
+
 Built-in speakers (`GET /speakers` → `{"speakers": [{"id", "name", "language", "languages"}]}`):
 
 - **Miso** has no real built-in voices: `0` and `1` are conversation turns, and without a clone the voice is
   different every time (unless the request sends a `seed`). Clone a voice for anything you keep.
-- **XTTS-v2** has its studio speakers (`Claribel Dervla`, …).
+- **XTTS-v2** has 58 studio speakers (`Claribel Dervla`, …), each able to speak any of its 17 languages.
 - **Qwen3-TTS** has the CustomVoice model's speakers, which the 1.7b model steers by an `instruction` or a
-  `voice_description`.
+  `voice_description`. Each speaker's `language` is its native one (`zh`, `en`, `ja`, `ko`; `null` if
+  unknown); all of them speak every language in `languages`.
 
 On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 
@@ -184,8 +204,9 @@ clone-management routes (`/clones/{companion_id}/download`, `DELETE /clones/{com
 own bucket. Every engine's download archive holds `prompt.safetensors` + `meta.json`, with the engine's own
 tensors inside, and its import refuses an archive with only a pickled `prompt.pt` (a download from an older
 version; re-export it from a current engine), because unpickling an upload can run code. `POST /clones/import`
-answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, and `422` for
-an archive that is not this engine's format. Qwen checks both the archive's `meta.json` `engine` and the prompt
+answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, `404` when
+another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format or
+has a member compressed with anything but store or deflate (every engine's download is deflated). Qwen checks both the archive's `meta.json` `engine` and the prompt
 itself; see [qwen.md](qwen.md#clones). See
 [voice-cloning.md](voice-cloning.md) for what makes a good reference.
 
@@ -195,9 +216,43 @@ itself; see [qwen.md](qwen.md#clones). See
 `loading`, `cpu`, `gpu`, `error`), `busy`, `idle_s`, and a `gpu` memory block, plus `engine`, `model`,
 `device` and `capabilities`. `engine` is exactly one of `miso`, `xtts-v2`, `qwen-tts` or `whisper`, and clients
 may key on it. `capabilities` lists the contracts the engine serves (`["tts"]` or `["stt"]`; `argus-echo check`
-runs only those suites, and treats an engine that names none as `tts`). It answers `503 {"status": "loading"}` while a model loads. XTTS also answers `503` with
+runs only those suites, and treats an engine that names none as `tts`).
+
+Beside `capabilities`, two lists say what the engine supports, so a client needn't keep a per-engine table
+(`EngineSupport` in [contract/tts.py](../src/argus_echo/contract/tts.py); `argus-echo check` reports them):
+
+| Field | Engines | Value |
+| --- | --- | --- |
+| `languages` | every engine | The `language` codes it accepts, as it names them. Miso `["en"]`; XTTS its 17 (Chinese is `zh-cn`, though `zh` is accepted too); Qwen its 10; Grok xAI's 20, with their regions (`pt-BR`, `es-MX`, `ar-EG`, ...; a bare `pt` is accepted too); Whisper every language it can transcribe (none given still means detect) |
+| `honoured_fields` | TTS engines | The optional request fields it applies; it accepts and ignores the contract's others. Miso `voice_clone_id`, `speaker`, `language`, `speed`, `seed`, `temperature`, `topk`, `context`. XTTS `voice_clone_id`, `speaker`, `language`, `speed`, `device`, `seed`. Qwen `voice_clone_id`, `speaker`, `language`, `voice_description`, `instruction`, `emotion`, `speed`, `seed`, less the three instruction fields on the 0.6b CustomVoice model (read from the loaded model, else `QWEN_MODEL_SIZE`). Grok `voice_clone_id`, `speaker`, `language`, `speed`, `text_normalization`, `replace`, `optimize_streaming_latency` (not `seed`) |
+
+An engine from before these fields were added sends neither: treat that as unknown, not as empty. The Wyoming TTS bridge advertises
+`languages` to Home Assistant (unless `WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine
+without it.
+
+The same `200` body is argus-cortex's `ServiceHealth`, the shape every Argus service answers `/health` with:
+
+| Field | Value |
+| --- | --- |
+| `service_version` | The health contract's version (`1.1`) |
+| `service` | `argus-echo`, on every engine; `engine` says which one |
+| `version` | The echo release the image was built from (`image.version`), or `0.0.0+unknown` for a local build |
+| `build` | The git commit (`image.revision`), or `null` |
+| `status` | `ok`, or `degraded` when a required check failed. Both are `200` |
+| `checks` | `{"model": {"ok", "detail", "latency_ms", "required"}}`: `ok` is false while `model_state` is `error` (the last load failed; the next request tries again) |
+| `started_at` | When the process started (UTC) |
+| `peer` | The container's `argus.peer` label (`miso`, `xtts`, `tts` for Qwen, `whisper`), which compose passes as `ARGUS_PEER`; `null` when it was not told |
+| `capabilities` | As above |
+| `wire`, `read_only` | `{}` and `false`: echo's contracts carry no version number, and no engine has a read-only mode |
+
+`GET /health?checks=0` skips the check. The route is not listed in the engine's `/openapi.json`.
+
+It answers `503 {"status": "loading"}` while a model loads. XTTS also answers `503` with
 `"status": "gpu_error"` after a CUDA error that is not an out-of-memory: such an error breaks the process's GPU
 context, so the worker needs a restart. (An out-of-memory is a `503 GPU OOM` on the request and can be retried.)
+Miso answers `503` with `"status": "stuck"` ([miso-api.md](miso-api.md#get-health)). These `503` bodies are the
+engines' own, not `ServiceHealth` (whose `status` is only `ok`, `degraded` or `starting`): the ones with fields
+keep every field above except the `ServiceHealth` ones.
 
 Two blocks identify what is running, so a client (argus-proof's run manifest) can pin it:
 
@@ -318,14 +373,54 @@ compare checkpoints fairly clone the reference under each.
 
 ## Security
 
-- `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `bearer`). With the token unset
-  the routes answer `503`; `ARGUS_ADMIN_INSECURE=1` opens them for local development only.
-- **No other route is authenticated.** Anyone who can reach an engine can synthesise, and can create, replace,
-  download and delete clones. The engines have no idea who is calling, so nothing stops one caller from using or
-  deleting another's clone. Keep the ports on loopback or a trusted network (`ECHO_BIND`), or put a gateway in
-  front that authenticates callers and owns the `companion_id` namespace.
+- `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `admin_bearer`). With the token
+  unset the routes answer `503`, and the answer says what is missing. The only way past that is the suite's one
+  development opt-out: `ARGUS_ADMIN_INSECURE` exactly `1`, on a server listening on loopback
+  (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` set to a loopback address.
+  The images listen on every interface, so under compose the token is always required.
+- **Grok spends money, so its synthesis needs a token.** Every utterance on the grok engine is billed to the
+  operator's xAI team. On that engine `POST /synthesise` and `POST /synthesise/stream` take the clone routes'
+  guard (next item): a named consumer's `ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
+  configured. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
+  `GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
+- **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
+  `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and
+  `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ECHO_CLONE_TOKENS`
+  (environment or suite file): comma- or space-separated `consumer:token` pairs such as
+  `argus-mask:<hex>,agent-composer:<hex>`. A consumer name is lower case (`a-z`, `0-9`, `.`, `_`, `-`), a token at
+  least 16 characters; a malformed entry, or a token already given to another consumer, is skipped with a warning
+  naming its position. The engine logs the consumer's name on every call (`clone_route_call`; never the token) and
+  stores it as the clone's `owner` in `meta.json` on create and import (an imported archive's own `owner` is
+  ignored). A missing or unknown token is `401`. **With no token configured the routes are closed (`503`)**, unless
+  `ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them; their clones then have
+  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
+  ([Clone owners](#clone-owners)).
+- Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
+- **No other route is authenticated**: synthesis on Miso, XTTS and Qwen, `GET /clones` (a clone's id, name, owner and metadata, which the
+  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach those can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
+  defaults to `127.0.0.1`, so by default only the host itself reaches them. Widen it only to a trusted network, or
+  put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
+  another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
+  network in cleartext.
+- **A GPU engine never hands a token to a plain-http broker** (argus-cortex's broker client). With
+  `ARGUS_GPU_BROKER_URL` plain `http://` to a host that is not loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`:
+  a broker token is never sent, the broker counts as unreachable and leases come from
+  `ARGUS_GPU_BROKER_FALLBACK` (default `lease`); with no broker token, the engine registers without its admin
+  token, so the broker can't unload its models. A warning names the variable, never a token.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
+
+### Clone owners
+
+An owned clone is its owner's (Miso, XTTS and Qwen; #141). Another caller gets `404 Voice clone not found` from
+its download, from `DELETE`, and from anything that would overwrite it:
+`/clone-voice` under its id (with or without Qwen's `replace`) and `/clones/import` onto it, `replace=true` or
+not. Nothing is written, and the owner stays. "Another caller" includes an anonymous one under
+`ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
+before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
+importing it records the caller as its owner. The check runs under the clone's write lock, so it holds for the
+write it guards. Unchanged for now: `GET /clones` lists every clone, synthesis takes any `voice_clone_id`, and
+Grok keeps no metadata, so it only logs the consumer. A per-user login (argus-cortex#327) revisits these.
 
 ## Speech to text
 
@@ -341,7 +436,7 @@ client (Home Assistant) reaches it through the `wyoming-whisper` bridge, which p
 | POST | `/transcribe` | One clip in, one transcript out |
 | POST | `/transcriptions` | agent-composer's JSON route: a URL or base64 clip in, composer's transcript shape out |
 | WS | `/transcribe/stream` | Live PCM in, partial and final transcripts out |
-| GET | `/health` | `ResidentHealth` plus `engine`, `model`, `revision`, `device`, `capabilities`, `streams` |
+| GET | `/health` | `ResidentHealth` and `ServiceHealth`, plus `engine`, `model`, `revision` (the model's), `device`, `streams` |
 | POST | `/admin/{evict,unload,wake}` | As above; evict moves the weights to host RAM |
 
 ### `POST /transcribe`
@@ -350,7 +445,7 @@ client (Home Assistant) reaches it through the `wyoming-whisper` bridge, which p
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), 8 to 96 kHz; or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz (open_audio refuses any other rate, 12 kHz say); or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
@@ -413,8 +508,8 @@ The audio gets the same caps as a `/transcribe` upload before anything is decode
 base64 size of `STT_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
 download, the format and the duration (`STT_MAX_SECONDS`) are checked as on `/transcribe`. At most
 `STT_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `STT_QUEUE_TIMEOUT_S`, then get
-`503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the ones it
-takes, such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
+`503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the list under `/transcribe`,
+such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
 ffmpeg CLI (in the image): the bytes go in on a pipe, and `-protocol_whitelist pipe` stops anything inside them (a
 playlist, a reference) from opening a file or the network. MP4/M4A/MOV is the exception, because its index often
 comes after the audio (ffmpeg's and most recorders' default without faststart) and the demuxer must seek back to it,

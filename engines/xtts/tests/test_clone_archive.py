@@ -11,6 +11,7 @@ import os
 import pickle
 import struct
 import sys
+import threading
 import types
 import zipfile
 
@@ -112,6 +113,20 @@ def test_round_trip_through_download(env):
     assert np.array_equal(stored["gpt_cond_latent"], GPT) and np.array_equal(stored["speaker_embedding"], SPK)
 
 
+def test_the_importing_consumer_is_the_owner_whatever_the_archive_says(env, monkeypatch):
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "agent-composer:composer-token-0123456789abcdef")
+    data = _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"name": "Eve", "owner": "someone-else"})})
+    r = env.client.post(
+        "/clones/import",
+        files={"archive": ("a.zip", data, "application/zip")},
+        data={"companion_id": "eve"},
+        headers={"Authorization": "Bearer composer-token-0123456789abcdef"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["owner"] == "agent-composer"
+    assert json.loads(env.s3.objects["voice_clones/eve/meta.json"])["owner"] == "agent-composer"
+
+
 def test_a_legacy_prompt_pt_is_refused_unread(env):
     """GHSA-63cw-57p8-fm3p: torch.load(weights_only=True) on an upload can run code on torch < 2.10."""
     marker = "/tmp/xtts_archive_pwned_marker"
@@ -141,6 +156,12 @@ def test_a_legacy_prompt_pt_is_refused_unread(env):
         (_prompt(arrays={"gpt_cond_latent": GPT.astype(np.int32), "speaker_embedding": SPK}), "float"),
         (_prompt(arrays={"gpt_cond_latent": np.zeros((0,), np.float32), "speaker_embedding": SPK}), "non-empty"),
         (_prompt(arrays={"gpt_cond_latent": np.full((2,), np.nan, np.float32), "speaker_embedding": SPK}), "finite"),
+        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": SPK.reshape(512)}), "speaker_embedding"),
+        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": np.ones((1, 256, 1), np.float32)}), "(1, 512, 1)"),
+        (_prompt(arrays={"gpt_cond_latent": GPT[0], "speaker_embedding": SPK}), "gpt_cond_latent"),
+        (_prompt(arrays={"gpt_cond_latent": GPT[..., :512].copy(), "speaker_embedding": SPK}), "(1, T, 1024)"),
+        (_prompt(arrays={"gpt_cond_latent": np.ones((2, 32, 1024), np.float32), "speaker_embedding": SPK}), "(1, T"),
+        (_prompt(arrays={"gpt_cond_latent": np.ones((1, 1025, 1024), np.float32), "speaker_embedding": SPK}), "at most"),
     ],
 )
 def test_bad_prompts_are_422_and_store_nothing(env, prompt, needle):
@@ -150,7 +171,86 @@ def test_bad_prompts_are_422_and_store_nothing(env, prompt, needle):
     assert env.s3.objects == {}
 
 
+def test_a_replaced_clone_is_the_newest_in_the_cache(env, monkeypatch):
+    monkeypatch.setattr(xs, "_CLONE_CACHE_MAX", 2)
+    archive = _zip({"prompt.safetensors": _prompt()})
+    for cid in ("alice", "bob"):
+        assert _import(env, archive, companion_id=cid).status_code == 200
+    assert _import(env, archive, companion_id="alice", replace="true").status_code == 200
+    assert _import(env, archive, companion_id="carol").status_code == 200
+    assert list(xs._clone_cache) == ["voice_clones/alice/prompt.pt", "voice_clones/carol/prompt.pt"]
+
+
 def test_an_archive_with_no_prompt_is_422(env):
     r = _import(env, _zip({"meta.json": "{}"}))
     assert r.status_code == 422
     assert "prompt.safetensors" in r.json()["error"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"name": ["x"], "num_clips": "3", "total_seconds": "long"},
+        {"name": {"a": 1}, "num_clips": -2, "total_seconds": -1.5},
+        {"name": 7, "num_clips": True, "total_seconds": True},
+        {"name": None, "num_clips": 2.5, "total_seconds": float("nan")},
+        {"name": "\ud800", "num_clips": [], "total_seconds": float("inf")},
+        {"name": " ", "num_clips": 10**400, "total_seconds": 10**400},
+    ],
+)
+def test_sidecar_fields_of_the_wrong_type_are_not_stored(env, bad):
+    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps(bad)}), companion_id="bob")
+    assert r.status_code == 200, r.text
+    stored = json.loads(env.s3.objects["voice_clones/bob/meta.json"])
+    for meta in (r.json(), stored):
+        assert (meta["name"], meta["num_clips"], meta["total_seconds"]) == ("bob", 0, 0)
+    assert r.json()["duration"] == 0
+
+
+def test_valid_sidecar_fields_are_kept(env):
+    meta = {"name": " Bob ", "num_clips": 3, "total_seconds": 7}
+    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps(meta)}), companion_id="bob")
+    assert (r.json()["name"], r.json()["num_clips"], r.json()["duration"]) == ("Bob", 3, 7.0)
+
+
+def test_deeply_nested_json_is_not_a_server_error(env):
+    nested = b"[" * 50_000
+    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": nested}), companion_id="bob")
+    assert r.status_code == 200, r.text
+    prompt = len(nested).to_bytes(8, "little") + nested
+    assert _import(env, _zip({"prompt.safetensors": prompt}), companion_id="al").status_code == 422
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_concurrent_imports_of_one_id_do_not_interleave(env, monkeypatch, replace):
+    """The first import pauses inside its prompt upload until the second has had its chance to run."""
+    first_uploading, release = threading.Event(), threading.Event()
+    uploads = []
+
+    def upload(data, key, ct=""):
+        uploads.append((threading.current_thread().name, key.rsplit("/", 1)[-1]))
+        if len(uploads) == 1:
+            first_uploading.set()
+            release.wait(10)
+        env.s3.objects[key] = data
+
+    monkeypatch.setattr(xs, "_upload_to_s3", upload)
+    results = {}
+
+    def run(name):
+        try:
+            results[name] = xs._import_clone(_zip({"prompt.safetensors": _prompt()}), "bob", name, replace)["name"]
+        except xs.CloneExistsError:
+            results[name] = "exists"
+
+    a, b = (threading.Thread(target=run, args=(n,), name=n) for n in ("A", "B"))
+    a.start()
+    assert first_uploading.wait(10)
+    b.start()
+    b.join(0.5)  # without a lock B finishes here, between A's check and A's writes
+    release.set()
+    a.join(10)
+    b.join(10)
+    assert results == {"A": "A", "B": "B" if replace else "exists"}
+    owners = ["A", "A", "B", "B"] if replace else ["A", "A"]
+    assert uploads == [(n, f) for n, f in zip(owners, ["prompt.pt", "meta.json"] * 2)]

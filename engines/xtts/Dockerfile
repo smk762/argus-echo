@@ -40,20 +40,40 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # (VAD silence trimming, LUFS loudness normalisation, and stationary denoise of
 # HVAC hum seeded from the VAD gaps). The silero-vad wheel bundles its model, so
 # no network/torch.hub fetch is needed at runtime.
+#
+# spacy: xtts_server.py synthesises with enable_text_splitting=True, and coqui-tts splits text longer than the
+# language's character limit (250 for English) into sentences with spaCy, which it doesn't declare as a dependency
+# (only its zh/languages extras pull spaCy in). Without it, any utterance over the limit fails with
+# "enable_text_splitting=True requires Spacy". The sentencizer needs no downloaded language model.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
-        coqui-tts "transformers==4.57.5" boto3 soundfile safetensors \
-        silero-vad pyloudnorm noisereduce "argus-cortex[server]>=0.8,<0.10"
+        coqui-tts "transformers==4.57.5" boto3 soundfile safetensors spacy \
+        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.22,<0.23"
 
 # Accept the Coqui Public Model License non-interactively so the model can be
 # fetched at build time and at runtime without a TTY prompt.
 ENV COQUI_TOS_AGREED=1
 ENV XTTS_MODEL=tts_models/multilingual/multi-dataset/xtts_v2
 
-# Bake the XTTS-v2 weights into the image so first-run is instant.
+# Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
+RUN groupadd --gid 1000 echo \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/echo --shell /usr/sbin/nologin echo
+ENV HOME=/home/echo
+USER echo
+
+# Bake the XTTS-v2 weights into the image so first-run is instant (as echo: under its home).
+# The Coqui registry name is mutable. Fetch one Hugging Face commit and refuse the layer
+# unless every weight file matches the SHA-256s recorded in xtts_v2.sha256.
+ARG XTTS_HF_REPO=coqui/XTTS-v2
+ARG XTTS_HF_REVISION=6c2b0d75eae4b7047358e3b6bd9325f857d43f77
+ENV XTTS_WEIGHTS_DIR=/home/echo/.local/share/xtts-v2 \
+    XTTS_HF_REPO=${XTTS_HF_REPO} \
+    XTTS_HF_REVISION=${XTTS_HF_REVISION}
+COPY xtts_v2.sha256 verify_xtts_weights.py /tmp/
 RUN python -c "\
-from TTS.utils.manage import ModelManager; \
-ModelManager().download_model('${XTTS_MODEL}')"
+from huggingface_hub import snapshot_download; \
+snapshot_download('${XTTS_HF_REPO}', revision='${XTTS_HF_REVISION}', local_dir='${XTTS_WEIGHTS_DIR}')" \
+ && python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}"
 
 COPY xtts_server.py .
 
@@ -68,4 +88,7 @@ EXPOSE 8031
 
 ENV XTTS_DEVICE=cuda:0
 
-CMD ["uvicorn", "xtts_server:app", "--host", "0.0.0.0", "--port", "8031"]
+# uvicorn takes its listen address from UVICORN_HOST, which the admin gate reads too (admin_bearer's listen_host):
+# one value, so the gate can't believe in a loopback listener the server doesn't have.
+ENV UVICORN_HOST=0.0.0.0
+CMD ["uvicorn", "xtts_server:app", "--port", "8031"]
