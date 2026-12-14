@@ -212,7 +212,7 @@ def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, 
 
 
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
-    assert gs.DATA_DIR == tmp_path  # the 404s below are the name check's, not a media root that is somewhere else
+    assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
     (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
     assert client.get("/media/" + "a" * 32 + ".wav").content == b"RIFF"
     (tmp_path / "secret.txt").write_text("x")
@@ -451,6 +451,30 @@ def test_delete_clone(xai, client):
     xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(200, json={"deleted": True})
     assert client.delete("/clones/nlbqfwie").json()["status"] == "deleted"
     assert client.delete("/clones/gone1234").status_code == 404
+
+
+def test_delete_takes_any_2xx_as_done(xai, client):
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    r = client.delete("/clones/nlbqfwie")
+    assert r.status_code == 200 and r.json()["status"] == "deleted"
+
+
+@pytest.mark.parametrize("path", ["/clone-voice", "/synthesise", "/synthesise/stream"])
+def test_a_body_over_the_cap_is_413_before_the_token_check(xai, client, monkeypatch, path):
+    # FastAPI reads a body before the token dependency runs: the cap stops it first, declared or streamed.
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
+    monkeypatch.setattr(gs, "_FORM_SLACK", 0)
+    monkeypatch.setattr(gs, "MAX_CLIP_BYTES", 64)
+    monkeypatch.setattr(gs, "MAX_CHARS", 8)
+    declared = client.post(path, content=b"x" * 65, headers={"Content-Type": "application/json"})
+    assert declared.status_code == 413
+    streamed = client.post(
+        path, content=iter([b"x" * 16] * 10), headers={"Content-Type": "multipart/form-data; boundary=b"}
+    )
+    assert streamed.status_code == 413
+    assert client.post(path, content=b"{}", headers={"Content-Type": "application/json"}).status_code == 401
+    assert xai.seen == []
 
 
 def test_every_route_gives_its_slot_back(xai, client):

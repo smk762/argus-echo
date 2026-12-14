@@ -334,7 +334,7 @@ REF_PREPROCESS = os.getenv("MISO_PREPROCESS", "1") == "1"
 # Miso supports English only.
 SUPPORTED_LANGS = ["en"]
 # The optional /synthesise fields Miso applies, listed in /health as `honoured_fields`; it accepts and ignores the
-# contract's others (voice_description, instruction, emotion, speed, device).
+# contract's others (voice_description, instruction, emotion, device).
 HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "speed", "seed", "temperature", "topk", "context"]
 
 
@@ -2582,8 +2582,19 @@ async def clone_voice(
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
                 f.write(clip_bytes)
                 raw_paths.append(f.name)
+
+        def _owned_now() -> bool:
+            with _clone_write_lock(companion_id):
+                return _owned_by_another(companion_id, consumer)
+
+        # Early, once the upload is known to be in bounds: another consumer's id costs no preprocessing or STT.
+        # _store checks again under the lock before writing.
+        if await asyncio.to_thread(_owned_now):
+            return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
+
+        for clip, raw_path in zip(clips, raw_paths):
             try:
-                samples, report = await asyncio.to_thread(_preprocess_reference, raw_paths[-1])
+                samples, report = await asyncio.to_thread(_preprocess_reference, raw_path)
                 report["name"] = clip.filename
                 segments.append(samples)
                 reports.append(report)

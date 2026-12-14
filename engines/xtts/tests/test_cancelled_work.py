@@ -84,9 +84,10 @@ def test_a_cancelled_clone_keeps_the_lease_and_files_until_its_thread_ends(monke
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(xs, "PREPROCESS", False)
     monkeypatch.setattr(xs, "_audio_duration", lambda path: 10.0)
+    monkeypatch.setattr(xs, "_owned_by_another", lambda companion_id, consumer: False)  # no S3 here
     _run(
         monkeypatch,
         "/clone-voice",
         "_conditioning_latents",
-        lambda: xs.clone_voice(audio=_clips(2), reference_text="", companion_id="abc", voice_name=""),
+        lambda: xs.clone_voice(audio=_clips(2), reference_text="", companion_id="abc", voice_name="", consumer=None),
     )

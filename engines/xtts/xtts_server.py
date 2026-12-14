@@ -1281,6 +1281,76 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Voice Stack — XTTS-v2", version="1.0.0", lifespan=lifespan)
 
+# Request body caps per upload route: FastAPI parses a body (multipart spooled to
+# disk) before any dependency runs, so without this a caller with no token can
+# send an unlimited body before the 401. Same guard as Miso's _UploadBodyCap.
+_FORM_SLACK = 1024 * 1024
+_UPLOAD_BODY_CAPS = {
+    "/analyze-clips": lambda: MAX_CLIPS * CLIP_MAX_BYTES + _FORM_SLACK,
+    "/clone-voice": lambda: MAX_CLIPS * CLIP_MAX_BYTES + _FORM_SLACK,
+    "/clones/import": lambda: _MAX_ARCHIVE_BYTES + _FORM_SLACK,
+}
+
+
+class _BodyOverCap(Exception):
+    pass
+
+
+class _UploadBodyCap:
+    """Pure ASGI: 413 for a POST body over its route's cap (``_UPLOAD_BODY_CAPS``), 400 for a malformed Content-Length.
+
+    A declared Content-Length over the cap is refused before the body is read; a
+    chunked body is counted as it streams, so at most the cap reaches the parser."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        cap_for = _UPLOAD_BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
+        if cap_for is None or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        cap = cap_for()
+        raw = dict(scope["headers"]).get(b"content-length")
+        if raw is not None:
+            raw = raw.strip()
+            if not raw.isdigit():
+                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+            if int(raw) > cap:
+                return await self._refuse(scope, receive, send, cap)
+        seen = 0
+        over = False
+
+        async def counted():
+            nonlocal seen, over
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > cap:
+                    over = True
+                    raise _BodyOverCap()
+            return message
+
+        async def guarded(message):
+            if not over:
+                await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except _BodyOverCap:
+            pass
+        if over:
+            await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _refuse(scope, receive, send, cap):
+        logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
+        body = {"error": f"upload is larger than {cap} bytes"}
+        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
+
+
+app.add_middleware(_UploadBodyCap)
+
+
 
 @app.exception_handler(GpuUnavailable)
 async def _gpu_unavailable(_request, exc: GpuUnavailable) -> JSONResponse:
@@ -2222,6 +2292,15 @@ async def clone_voice(
             await _save_clips(clips, raw_paths)
         except _ClipTooLarge as exc:
             return JSONResponse(status_code=413, content={"error": str(exc)})
+
+        def _owned_now() -> bool:
+            with _clone_write_lock(companion_id):
+                return _owned_by_another(companion_id, consumer)
+
+        # Early, once the upload is known to be in bounds: another consumer's id costs no preprocessing or GPU
+        # time. _store checks again under the lock.
+        if await asyncio.to_thread(_owned_now):
+            return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
         total_duration = 0.0
         unmeasured = False  # some clip going to the model has no known duration
         for clip, raw_path in zip(clips, raw_paths):

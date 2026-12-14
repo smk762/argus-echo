@@ -5,6 +5,7 @@ Run from engines/wyoming/: python -m pytest tests -q
 """
 
 import asyncio
+import json
 import os
 import sys
 import unittest
@@ -224,6 +225,36 @@ class CloneCacheTests(_CacheCase):
             listed = await tts_bridge._fetch_clones()
         self.assertEqual(len(listed), 2)
         self.assertEqual(tts_bridge._CLONE_KEYS, {"a": "k"})
+
+
+class UnknownCloneTests(_CacheCase):
+    async def test_an_unlisted_clone_is_looked_up_before_its_key_is_guessed(self):
+        # After a restart HA can send Synthesize for a clone with no Describe first. Grok's key is its own voice id,
+        # not voice_clones/<id>/prompt.pt, so the bridge asks the engine before falling back to that layout.
+        import httpx
+        import numpy as np
+
+        sent = []
+        listing = {"clones": [{"companion_id": "abcd1234", "voice_clone_id": "nlbqfwie"}]}
+        body = np.zeros(160, dtype="<f4").tobytes()
+
+        def engine(request):
+            if request.url.path.endswith("/clones"):
+                return httpx.Response(200, json=listing)
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, content=body, headers={"X-Sample-Rate": "24000"})
+
+        real = httpx.AsyncClient
+
+        def client(**kwargs):
+            kwargs["transport"] = httpx.MockTransport(engine)
+            return real(**kwargs)
+
+        handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+        handler.write_event = mock.AsyncMock()
+        with mock.patch.object(tts_bridge.httpx, "AsyncClient", client):
+            await handler._synthesize(Synthesize(text="hello", voice=SynthesizeVoice(name="clone:abcd1234")))
+        self.assertEqual([b.get("voice_clone_id") for b in sent], ["nlbqfwie"])
 
 
 class SpeakerCacheTests(_CacheCase):

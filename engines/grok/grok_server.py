@@ -594,6 +594,69 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="argus-echo — Grok Voice TTS (xAI)", version="1.0.0", lifespan=lifespan)
 
+# FastAPI reads a route's body (JSON into memory, a multipart upload spooled to disk) before it runs the route's
+# dependencies, so the consumer-token check comes after the whole body is in. Bound each POST route's body here,
+# before the app sees it: by Content-Length when given, else counted as it streams.
+_FORM_SLACK = 1024 * 1024
+_BODY_CAPS = {
+    "/clone-voice": lambda: MAX_CLIP_BYTES + _FORM_SLACK,
+    "/synthesise": lambda: 8 * MAX_CHARS + _FORM_SLACK,
+    "/synthesise/stream": lambda: 8 * MAX_CHARS + _FORM_SLACK,
+}
+
+
+class _BodyOverCap(Exception):
+    pass
+
+
+class _BodyCap:
+    """Pure ASGI: 413 for a POST body over its route's cap (``_BODY_CAPS``), 400 for a malformed Content-Length."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        cap_for = _BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
+        if cap_for is None or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        cap = cap_for()
+        raw = dict(scope["headers"]).get(b"content-length")
+        if raw is not None:
+            raw = raw.strip()
+            if not raw.isdigit():
+                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+            if int(raw) > cap:
+                return await self._refuse(scope, receive, send, cap)
+        seen, over = 0, False
+
+        async def counted():
+            nonlocal seen, over
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > cap:
+                    over = True
+                    raise _BodyOverCap()
+            return message
+
+        async def guarded(message):
+            if not over:
+                await send(message)
+
+        with suppress(_BodyOverCap):
+            await self.app(scope, counted, guarded)
+        if over:
+            await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _refuse(scope, receive, send, cap: int) -> None:
+        logger.warning("request_body_too_large", path=scope.get("path"), cap_bytes=cap)
+        body = {"error": f"request body is larger than {cap} bytes"}
+        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
+
+
+app.add_middleware(_BodyCap)
+
 
 @app.exception_handler(ApiError)
 async def _api_error_handler(_request, exc: ApiError):
@@ -948,7 +1011,7 @@ async def delete_clone(voice_id: str):
         r = await _client().delete(f"/custom-voices/{voice_id}", headers=_auth())
     except httpx.HTTPError as exc:
         raise _transport_error(exc) from None
-    if r.status_code != 200:
+    if not 200 <= r.status_code < 300:  # a 204 No Content is a delete done, not an error
         raise _upstream_error(r, r.content, what="delete")
     logger.info("grok_voice_deleted", voice_id=voice_id)
     return {"status": "deleted", "companion_id": voice_id, "objects": 1}

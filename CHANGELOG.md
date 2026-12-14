@@ -72,6 +72,13 @@
   host in `ARGUS_PLAIN_HTTP_KEY_HOSTS`.
 - **Miso's `GET /media` serves generated audio only.** A clone's files (`voice_clones/...`: `prompt.pt`,
   `meta.json`) were readable through it on the local backend by anyone who could reach the port.
+- **XTTS, Qwen and Grok cap a request body before parsing it.** FastAPI reads a body (spooling multipart to disk)
+  before the token check runs, so a caller with no token could make the engine take in a body of any size before
+  the `401`. As on Miso, a POST to `/clone-voice`, `/analyze-clips` or `/clones/import` (XTTS, Qwen), and to
+  `/clone-voice`, `/synthesise` or `/synthesise/stream` (Grok), over its cap is `413` from its `Content-Length`,
+  or as soon as a chunked body passes the cap; a malformed `Content-Length` is `400`.
+- `/clone-voice` on Miso and XTTS checks the clone's owner once the clips are read, before preprocessing, STT or
+  the GPU, so another consumer's id answers `404` without costing that work. The check before writing stays.
 
 ### Changed
 
@@ -185,6 +192,11 @@
 
 ### Fixed
 
+- The Grok Wyoming bridge refreshes its clone list when asked for a `clone:` voice it hasn't seen (after a
+  restart, with Home Assistant's voice list cached), instead of guessing XTTS's storage key, which Grok refused,
+  leaving the clip silent.
+- Grok's `DELETE /clones/{id}` treats any `2xx` from xAI as done; a `204` was answered `502`.
+- Grok is linted under the full ruff rules like the other new engines.
 - XTTS releases a stream's model lease when the event loop has closed under it (the lease leaked), and
   `/clone-voice` removes its temporary file when a preprocessed clip fails to write (each
   failing upload left a WAV behind).

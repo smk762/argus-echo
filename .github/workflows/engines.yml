@@ -36,13 +36,13 @@ jobs:
         working-directory: .
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      # Engines are held to the root pyproject's full ruff rules; these four are linted for errors only (and excluded
+      # Engines are held to the root pyproject's full ruff rules; these three are linted for errors only (and excluded
       # in pyproject.toml) until each is cleaned up (#8). A new engine gets the full rules.
       - name: ruff (errors only)
-        if: contains(fromJSON('["miso", "xtts", "qwen", "grok"]'), matrix.engine)
+        if: contains(fromJSON('["miso", "xtts", "qwen"]'), matrix.engine)
         run: uvx ruff@0.15.16 check --select E9,F63,F7,F82 .
       - name: ruff (full, root config)
-        if: ${{ !contains(fromJSON('["miso", "xtts", "qwen", "grok"]'), matrix.engine) }}
+        if: ${{ !contains(fromJSON('["miso", "xtts", "qwen"]'), matrix.engine) }}
         run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: pytest (miso)
         if: matrix.engine == 'miso'
