@@ -322,11 +322,14 @@ def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
         def closed(*a, **k):
             raise RuntimeError("Event loop is closed")
 
-        monkeypatch.setattr(loop, "call_soon_threadsafe", closed)  # the loop went away mid-stream
-        for _ in range(100):
-            if mgr.active == 0:
-                break
-            await asyncio.sleep(0.05)
+        # The loop went away mid-stream. The patch is undone before run() returns: asyncio.run closes the
+        # default executor through call_soon_threadsafe and would wait forever on one that raises.
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_soon_threadsafe", closed)
+            for _ in range(100):
+                if mgr.active == 0:
+                    break
+                await asyncio.sleep(0.05)
         assert mgr.active == 0
 
     asyncio.run(asyncio.wait_for(run(), 30))
