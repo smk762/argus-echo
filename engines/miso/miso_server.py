@@ -194,6 +194,7 @@ def _configure(*args, **kwargs):
 structlog.configure = _configure
 
 from argus_cortex.auth import admin_bearer, check_bearer
+from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
 from argus_cortex.peers import peer_url
@@ -2464,7 +2465,7 @@ async def analyze_clips(request: Request):
 # such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
 # token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
 # With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
 # rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
 # checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
 _CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
@@ -2474,8 +2475,14 @@ _clone_tokens_warned: set[str] = set()
 
 
 def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed.
-    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
+    # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
+    # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
+    # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
+    if os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() not in ("1", "true", "yes"):
+        return False
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
+    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
+    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
 
 
 def _clone_tokens() -> list[tuple[str, str]]:

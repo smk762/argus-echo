@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Security
+
+- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind.** On every TTS engine it opened the clone routes (and
+  Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
+  server listening on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` set and loopback; otherwise the routes
+  stay closed (`503`) until `ECHO_CLONE_TOKENS` names a consumer.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security
