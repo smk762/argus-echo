@@ -48,7 +48,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
         coqui-tts "transformers==4.57.5" boto3 soundfile safetensors spacy \
-        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.19,<0.20"
+        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.21,<0.22"
 
 # Accept the Coqui Public Model License non-interactively so the model can be
 # fetched at build time and at runtime without a TTY prompt.
@@ -88,4 +88,7 @@ EXPOSE 8031
 
 ENV XTTS_DEVICE=cuda:0
 
-CMD ["uvicorn", "xtts_server:app", "--host", "0.0.0.0", "--port", "8031"]
+# uvicorn takes its listen address from UVICORN_HOST, which the admin gate reads too (admin_bearer's listen_host):
+# one value, so the gate can't believe in a loopback listener the server doesn't have.
+ENV UVICORN_HOST=0.0.0.0
+CMD ["uvicorn", "xtts_server:app", "--port", "8031"]

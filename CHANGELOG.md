@@ -56,9 +56,29 @@
   upstream) or gradio, which brought it in. Only qwen-tts's demo CLI imports gradio; the engine never did.
 - **Grok stops at a daily character budget.** The engine counts the characters it sends to xAI each UTC day and
   answers `429` (with `Retry-After` until midnight UTC) once `GROK_DAILY_CHARS` would be passed, without calling
-  xAI. The default is 1,000,000 characters, about $15 a day; `0` removes the limit. Synthesis is unauthenticated, so
-  until now only the network bounded what a caller could bill. `/health` gains `daily_chars` (`limit`, `used`).
-  **Migration:** a deployment that speaks more than a million characters a day raises `GROK_DAILY_CHARS`.
+  xAI. The default is 250,000 characters, about $3.75 a day (#139); `0` removes the limit. Until now only the
+  network bounded what a caller could bill. `/health` gains `daily_chars` (`limit`, `used`).
+  **Migration:** a deployment that speaks more than 250,000 characters a day raises `GROK_DAILY_CHARS`.
+- **Breaking: Grok's synthesis needs a named consumer's token** (#140). `POST /synthesise` and
+  `POST /synthesise/stream` on the Grok engine were open to anyone who could reach the port, and every utterance
+  is billed to the operator's xAI team. They now take the clone routes' guard: `Authorization: Bearer <token>`
+  with a token from `ECHO_CLONE_TOKENS`, `401` without one, closed (`503`) while none is configured unless
+  `ECHO_CLONE_INSECURE=1`. The consumer's name is logged on each call. `/health` gains
+  `synthesis_token_required`. Synthesis on Miso, XTTS and Qwen is unchanged. **Migration:** give each Grok client
+  (argus-mask, agent-composer) a `consumer:token` pair in `ECHO_CLONE_TOKENS` and have it send the token; a
+  client that only switched its TTS URL to Grok now gets `401` or `503`. The Wyoming bridge takes the token as
+  `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose) and keeps it off plain http to a host that is not loopback or in
+  `ARGUS_PLAIN_HTTP_KEY_HOSTS` (compose lists `grok:8031`); `argus-echo check --speak` takes `--token` or
+  `ARGUS_ECHO_TOKEN`.
+- **Breaking: `/admin/*` uses argus-cortex's `admin_bearer`; `ARGUS_ADMIN_INSECURE` no longer works in a
+  container.** Miso, XTTS, Qwen and Whisper drop their hand-written opt-out. With `ARGUS_ADMIN_TOKEN` unset the
+  routes stay `503` unless `ARGUS_ADMIN_INSECURE` is exactly `1` (`true` and `yes` no longer count), the server
+  listens on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` is set and loopback; the `503` says which is
+  missing. The images set `UVICORN_HOST=0.0.0.0`, and compose no longer passes `ARGUS_ADMIN_INSECURE` through.
+  **Migration:** set `ARGUS_ADMIN_TOKEN` for every compose deployment; a server run by hand for development sets
+  `UVICORN_HOST=127.0.0.1 ARGUS_PUBLISHED_BIND=127.0.0.1 ARGUS_ADMIN_INSECURE=1`.
+- `filelock` 4.3.3 in the Miso lock and the XTTS and Qwen image constraints (was 4.2.12 and 4.2.4), which clears
+  30 advisories fixed in 4.3.0.
 - docs/grok.md and docs/api.md state that compose publishes every port on `ECHO_BIND`, `127.0.0.1` by default; a repo
   rule keeps it so.
 - Miso's image copies uv 0.11.9 from `ghcr.io/astral-sh/uv`, pinned by digest, instead of piping astral's live install
@@ -80,16 +100,22 @@
      on `/clone-voice`, `/clones/import`, `/clones/{id}/download` and `DELETE /clones/{id}`. Until they do, their
      clone management fails with `503` (no tokens set) or `401`.
   3. For local development only, `ECHO_CLONE_INSECURE=1` keeps the routes open while no token is set.
-- **A GPU engine never hands a token to a plain-http broker.** argus-cortex 0.19 sends `ARGUS_GPU_BROKER_TOKEN` and
-  the admin token to `ARGUS_GPU_BROKER_URL` however it is written. With a plain `http://` URL to a host that is not
-  loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`, and either token set, Miso, XTTS, Qwen and Whisper now register
-  nothing, log `gpu_broker_plain_http_refused` and use `ARGUS_GPU_BROKER_FALLBACK`. **Migration:** point
-  `ARGUS_GPU_BROKER_URL` at iris's https address, or list a trusted LAN host in `ARGUS_PLAIN_HTTP_KEY_HOSTS`.
+- **A GPU engine never hands a token to a plain-http broker**, by argus-cortex 0.21's broker client (0.19 sent
+  `ARGUS_GPU_BROKER_TOKEN` and the admin token to `ARGUS_GPU_BROKER_URL` however it was written). With a plain
+  `http://` URL to a host that is not loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`: a broker token is never
+  sent, the broker counts as unreachable and Miso, XTTS, Qwen and Whisper take leases from
+  `ARGUS_GPU_BROKER_FALLBACK`; with no broker token they register without the admin token, so the broker can't
+  unload their models. **Migration:** point `ARGUS_GPU_BROKER_URL` at iris's https address, or list a trusted LAN
+  host in `ARGUS_PLAIN_HTTP_KEY_HOSTS`.
 - **Miso's `GET /media` serves generated audio only.** A clone's files (`voice_clones/...`: `prompt.pt`,
   `meta.json`) were readable through it on the local backend by anyone who could reach the port.
 
 ### Changed
 
+- **argus-cortex 0.21** (`>=0.21,<0.22`, was 0.19) in the package, every engine and the Wyoming bridge, which now
+  installs it for the plain-http token rule. The engines' own copy of the plain-http broker rule is gone: cortex's
+  broker client holds it. **Migration:** cortex 0.20 reads a root-owned suite file only as `root:argus` mode `640`
+  (argus-cortex's changelog has the host steps).
 - CI calls argus-ci at its `v1.0.0` release, pinned by commit SHA, instead of the moving `@v1` tag; Dependabot proposes each later argus-ci release as a PR.
 - Package metadata: Trove `Topic ::` classifiers, so PyPI lists the package under its subject. They reach PyPI with the next release.
 

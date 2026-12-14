@@ -143,6 +143,41 @@ class SynthesizeStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0].data["rate"], 16000)
         self.assertEqual(events[1].data["rate"], 16000)
 
+    async def _sent_authorization(self, url, token, allowed=""):
+        import httpx
+
+        seen = []
+
+        def engine(request):
+            seen.append(request.headers.get("authorization"))
+            return httpx.Response(200, content=b"", headers={"X-Sample-Rate": "24000"})
+
+        with (
+            mock.patch.object(tts_bridge, "XTTS_URL", url),
+            mock.patch.object(tts_bridge, "TTS_TOKEN", token),
+            mock.patch.object(tts_bridge, "_token_refusal_logged", False),
+            mock.patch.dict("os.environ", {"ARGUS_ENV_FILE": "off", "ARGUS_PLAIN_HTTP_KEY_HOSTS": allowed}),
+        ):
+            await self._synth(engine)
+        return seen
+
+    async def test_the_token_is_sent_as_a_bearer_and_nothing_is_sent_without_one(self):
+        self.assertEqual(
+            await self._sent_authorization("https://grok.test", "tok-0123456789abcdef"), ["Bearer tok-0123456789abcdef"]
+        )
+        self.assertEqual(
+            await self._sent_authorization("http://127.0.0.1:8145", "tok-0123456789abcdef"),
+            ["Bearer tok-0123456789abcdef"],
+        )
+        self.assertEqual(await self._sent_authorization("https://grok.test", ""), [None])
+
+    async def test_the_token_never_crosses_plain_http_to_a_host_nobody_allowed(self):
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertEqual(await self._sent_authorization("http://grok:8031", "tok-0123456789abcdef"), [None])
+        self.assertNotIn("tok-0123456789abcdef", "\n".join(logs.output))
+        sent = await self._sent_authorization("http://grok:8031", "tok-0123456789abcdef", allowed="grok:8031")
+        self.assertEqual(sent, ["Bearer tok-0123456789abcdef"])
+
     async def test_a_failed_request_still_answers_with_an_empty_clip(self):
         import httpx
 

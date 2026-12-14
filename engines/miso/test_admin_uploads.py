@@ -31,8 +31,21 @@ class AdminAuthTest(unittest.TestCase):
             for route in ("/admin/evict", "/admin/unload", "/admin/wake"):
                 self.assertEqual(self.client.post(route).status_code, 503, route)
 
-    def test_insecure_opens_when_token_unset(self):
-        with mock.patch.dict("os.environ", {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1"}):
+    def test_the_dev_opt_out_opens_only_on_a_loopback_listener_published_on_loopback(self):
+        # argus-cortex's admin_bearer: the flag alone opens nothing (the image listens on every interface).
+        flag = {"ARGUS_ADMIN_TOKEN": "", "ARGUS_ADMIN_INSECURE": "1", "UVICORN_HOST": "", "ARGUS_PUBLISHED_BIND": ""}
+        loopback = {"UVICORN_HOST": "127.0.0.1", "ARGUS_PUBLISHED_BIND": "127.0.0.1"}
+        closed = (
+            flag,
+            {**flag, "UVICORN_HOST": "0.0.0.0", "ARGUS_PUBLISHED_BIND": "127.0.0.1"},
+            {**flag, "UVICORN_HOST": "127.0.0.1"},
+            {**flag, **loopback, "ARGUS_ADMIN_INSECURE": "true"},
+        )
+        for env in closed:
+            with mock.patch.dict("os.environ", env):
+                for route in ("/admin/evict", "/admin/unload", "/admin/wake"):
+                    self.assertEqual(self.client.post(route).status_code, 503, (route, env))
+        with mock.patch.dict("os.environ", {**flag, **loopback}):
             for route in ("/admin/evict", "/admin/unload", "/admin/wake"):
                 self.assertEqual(self.client.post(route).status_code, 200, route)
 

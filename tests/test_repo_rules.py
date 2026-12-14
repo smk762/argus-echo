@@ -617,6 +617,13 @@ def test_every_clone_route_takes_the_clone_token() -> None:
         assert all(routes.values()), f"{path}: unguarded clone routes {sorted(r for r, ok in routes.items() if not ok)}"
 
 
+def test_groks_synthesis_routes_take_the_consumer_token() -> None:
+    # xAI bills every utterance to the operator, so Grok's synthesis is closed to callers nobody named (#140).
+    source = (ENGINES / "grok/grok_server.py").read_text()
+    for route in ("/synthesise", "/synthesise/stream"):
+        assert f'@app.post("{route}", dependencies=[Depends(_clone_consumer)])' in source, route
+
+
 def test_the_clone_route_scan_bites() -> None:
     guarded = '@app.delete("/clones/{x}", dependencies=[Depends(_clone_consumer)])\nasync def d(x):\n    pass\n'
     assert _clone_routes(guarded) == {"/clones/{x}": True}
@@ -715,17 +722,13 @@ def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
     assert "_clone_consumer" in next(iter(blocks.values()))
 
 
-def test_every_gpu_engine_carries_the_same_plain_http_broker_guard() -> None:
-    blocks = {
-        path: _block(
-            (ENGINES / path).read_text(), "# ── GPU broker: no token over plain http", "# ── end of the GPU broker"
-        )
-        for path in GPU_SERVERS
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
+def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
+    # argus-cortex's broker client drops a token bound for a plain-http host nobody allowed (0.20). The engines
+    # carried their own copy of that rule until then; a second copy would drift from cortex's.
     for path in GPU_SERVERS:
         source = (ENGINES / path).read_text()
-        assert "aregistered(_gpu_coordinator())" in source and "aregistered(coordinator_from_env())" not in source, path
+        assert "aregistered(coordinator_from_env())" in source, path
+        assert "_plaintext_broker_host" not in source and "build_coordinator" not in source, path
 
 
 _LOOPBACK_PORT = re.compile(r'- "\$\{ECHO_BIND:-127\.0\.0\.1\}:[^"\n]+"')

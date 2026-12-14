@@ -375,8 +375,8 @@ directly).
 ## Admin
 
 These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
-`401` without it. While `ARGUS_ADMIN_TOKEN` is empty they answer `503`, unless
-`ARGUS_ADMIN_INSECURE=1` opens them for local development. The clone routes
+`401` without it. While `ARGUS_ADMIN_TOKEN` is empty they answer `503`; the only
+opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The clone routes
 (`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
 `DELETE /clones/{companion_id}`) need a named consumer's token from
 `ECHO_CLONE_TOKENS` and are closed (503) while none is configured; no other

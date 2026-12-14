@@ -76,7 +76,6 @@ import gc
 import io
 import json
 import math
-import ipaddress
 import os
 import re
 import sys
@@ -95,8 +94,8 @@ from typing import Literal, Optional
 from urllib.parse import quote, urlsplit
 
 import structlog
-from argus_cortex.auth import bearer, check_bearer
-from argus_cortex.gpu import aregistered, build_coordinator, coordinator_from_env
+from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
+from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
@@ -1257,64 +1256,12 @@ def _list_speakers() -> list[str]:
 # ── App lifecycle ─────────────────────────────────────────────────────────────
 
 
-# ── GPU broker: no token over plain http ─────────────────────────────────────
-# argus-cortex 0.19's coordinator sends ARGUS_GPU_BROKER_TOKEN and the admin token to the broker however its URL is
-# written. Over plain http to a host that is neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (comma-
-# separated host or host:port, as argus-cortex reads it), the engine registers nothing and falls back to the local
-# coordinator, with an error in the log. Drop this once echo pins an argus-cortex that refuses it itself (0237caa).
-# The same block is in every argus-echo GPU engine (tests/test_repo_rules.py checks they match).
-def _plaintext_broker_host() -> str | None:
-    """``host:port`` of ARGUS_GPU_BROKER_URL when a token would cross the network to it in cleartext, else None."""
-    url = suite_settings.get("ARGUS_GPU_BROKER_URL") or ""
-    parts = urlsplit(url)
-    if parts.scheme.lower() != "http":
-        return None
-    token_env = os.environ.get("ARGUS_GPU_ADMIN_TOKEN_ENV", "ARGUS_ADMIN_TOKEN").strip()
-    if not suite_settings.get("ARGUS_GPU_BROKER_TOKEN") and not (token_env and suite_settings.get(token_env)):
-        return None
-    host = (parts.hostname or "").lower().rstrip(".")
-    try:
-        port = parts.port or 80
-    except ValueError:
-        return host or "?"
-    try:
-        if host == "localhost" or ipaddress.ip_address(host).is_loopback:
-            return None
-    except ValueError:
-        pass
-    for entry in (suite_settings.get("ARGUS_PLAIN_HTTP_KEY_HOSTS") or "").split(","):
-        entry = entry.strip().lower()
-        allowed_host, _, allowed_port = entry.rpartition(":") if entry.count(":") == 1 else (entry, "", "")
-        if allowed_host == host and (not allowed_port or allowed_port == str(port)):
-            return None
-    return f"{host}:{port}"
-
-
-def _gpu_coordinator():
-    """``coordinator_from_env()``, unless that would hand a token to a plain-http broker."""
-    refused = _plaintext_broker_host()
-    if refused is None:
-        return coordinator_from_env()
-    fallback = suite_settings.get("ARGUS_GPU_BROKER_FALLBACK", "lease")
-    logger.error(
-        "gpu_broker_plain_http_refused",
-        broker=refused,
-        fallback=fallback,
-        hint="use an https:// ARGUS_GPU_BROKER_URL, or list the host in ARGUS_PLAIN_HTTP_KEY_HOSTS",
-    )
-    device = suite_settings.get("ARGUS_GPU_DEVICE")
-    return build_coordinator(fallback, lock_path=suite_settings.get("ARGUS_GPU_LEASE_PATH"), device=int(device or 0))
-
-
-# ── end of the GPU broker guard ──────────────────────────────────────────────
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _require_s3_credentials()  # fail at startup, not on the first upload
     # Registers gpu-tenant.yaml with argus-iris when ARGUS_GPU_BROKER_URL is set (a no-op otherwise), renews it, and
     # signs off on the way out. It never blocks startup or fails on the broker's account.
-    async with aregistered(_gpu_coordinator()):
+    async with aregistered(coordinator_from_env()):
         if PRELOAD:
             try:
                 await _mgr.ensure_gpu()
@@ -2899,35 +2846,25 @@ install_health(
 # /health carries a ``gpu`` block (loaded, model_state, idle_s, free_vram_mb),
 # POST /admin/evict demotes to CPU, /admin/unload frees the model, /admin/wake
 # preloads it. The admin routes need ``Authorization: Bearer <ARGUS_ADMIN_TOKEN>``.
-# They fail closed: with the token unset they answer 503, unless
-# ARGUS_ADMIN_INSECURE=1 explicitly opens them (local dev only). Same rule as tts_server.
+# They fail closed: with the token unset they answer 503 (see _require_admin below).
 
 
-# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's bearer). With the
-# token unset the routes are closed (503), unless ARGUS_ADMIN_INSECURE=1 opens them for local
-# development. The same rule holds on every argus-echo engine. Read per request, so rotating
-# the token needs no restart.
-def _admin_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed.
-    return os.environ.get("ARGUS_ADMIN_INSECURE", "").strip().lower() in ("1", "true", "yes")
+# /admin/* needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's admin_bearer). With the token unset the
+# routes are closed (503) unless the suite's one dev opt-out applies: ARGUS_ADMIN_INSECURE is exactly 1, the server
+# listens on loopback (UVICORN_HOST; unset counts as every interface, which is what the image sets) and
+# ARGUS_PUBLISHED_BIND is set and loopback. It never applies in a container. A set token always wins. All of it is
+# read per request, so rotating the token needs no restart. The same rule holds on every argus-echo engine.
+def _listen_host() -> str:
+    return os.environ.get("UVICORN_HOST", "0.0.0.0")
 
 
-_admin_closed = bearer("ARGUS_ADMIN_TOKEN", open_when_unset=False)
-
-
-async def _require_admin(conn: HTTPConnection) -> None:
-    # No module-level fail-open bearer. The opt-in allows this request only while no token
-    # is configured (environment or suite file). A token wins, and the closed bearer reads it
-    # on this call, so rotating the token needs no restart.
-    if _admin_insecure() and not suite_settings.get("ARGUS_ADMIN_TOKEN"):
-        return
-    await _admin_closed(conn)
+_require_admin = admin_bearer(listen_host=_listen_host)
 
 
 if not os.environ.get("ARGUS_ADMIN_TOKEN", "").strip():
     logger.warning(
         "admin_token_unset",
-        admin_routes="open (ARGUS_ADMIN_INSECURE)" if _admin_insecure() else "refused with 503",
+        admin_routes="open (ARGUS_ADMIN_INSECURE)" if admin_insecure_refusal(_listen_host()) is None else "refused with 503",
         hint="set ARGUS_ADMIN_TOKEN to the suite's shared value",
     )
 

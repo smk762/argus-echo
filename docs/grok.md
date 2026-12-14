@@ -13,14 +13,16 @@ Grok's custom voices are a hosted extra.
 
 ```sh
 echo 'XAI_API_KEY=...' >> .env            # from console.x.ai; or put it in the suite file
+echo "ECHO_CLONE_TOKENS=me:$(openssl rand -hex 32)" >> .env   # synthesis needs a named consumer's token
 docker compose --profile grok up -d       # published on 127.0.0.1:8145
+export ARGUS_ECHO_TOKEN=...               # that token, for the check's --speak
 uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker ara
 ```
 
 Compose publishes the port on `ECHO_BIND`, which defaults to `127.0.0.1`: only this host reaches the engine until
-you set `ECHO_BIND` to a LAN address or `0.0.0.0`. Synthesis is unauthenticated and billed, so widen it only to a
-network you trust. Whoever can reach the port can spend up to `GROK_DAILY_CHARS` characters a day
-([The key and login](#the-key-and-login)).
+you set `ECHO_BIND` to a LAN address or `0.0.0.0`. Synthesis is billed, so it needs a consumer's token from
+`ECHO_CLONE_TOKENS` wherever the port is, and all consumers together can spend up to `GROK_DAILY_CHARS`
+characters a day ([The key and login](#the-key-and-login)).
 
 The peer name is `grok` (`ARGUS_GROK_URL`). Point a client's TTS URL at the engine's https front, e.g. `https://<service>.smk.dog/synthesise/stream`
 (`http://<host>:8145` only on loopback or a network you trust). For argus-mask, set `ARGUS_GROK_URL` to that base in `~/.config/argus/mask-editor.env` (or the suite file).
@@ -97,16 +99,23 @@ Cloning a real person's voice needs their consent, as on every engine ([api.md#s
 
 The engine authenticates as the operator's xAI team with `XAI_API_KEY` (`Authorization: Bearer`). The key is read
 for each request (a new key applies on the next request, without a restart), sent only to `GROK_API_BASE`
-(redirects aren't followed), and never logged or returned in an answer. Like every echo synthesis route,
-synthesis is unauthenticated (only `/clone-voice` and `DELETE /clones/{voice_id}` take a consumer's
-`ECHO_CLONE_TOKENS` bearer), so **anyone who can reach port 8145 spends your xAI credit**. Two things bound that:
+(redirects aren't followed), and never logged or returned in an answer. Every utterance spends your xAI credit,
+so three things bound who can spend it and how much:
 
-- **The bind.** Compose publishes the port on `ECHO_BIND`, `127.0.0.1` by default. Keep it on loopback or a trusted
-  network, or put an authenticating gateway in front of it.
+- **A consumer's token.** Unlike the GPU engines' synthesis routes, `POST /synthesise` and
+  `POST /synthesise/stream` need `Authorization: Bearer <token>` with one of `ECHO_CLONE_TOKENS`
+  (`consumer:token` pairs, the same list `/clone-voice` and `DELETE /clones/{voice_id}` take;
+  [api.md](api.md#security)). A missing or unknown token is `401`. With no token configured they answer `503`,
+  unless `ECHO_CLONE_INSECURE=1` opens them for local development. The engine logs the consumer's name on each
+  call, never the token. `/health` reports `synthesis_token_required`. A client that switches engines by URL has
+  to send the token to this one: the Wyoming bridge takes it as `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose),
+  `argus-echo check --speak` as `ARGUS_ECHO_TOKEN` or `--token`.
+- **The bind.** Compose publishes the port on `ECHO_BIND`, `127.0.0.1` by default. From another machine, reach
+  it over https so the token never crosses the network in cleartext.
 - **The daily budget.** The engine counts the characters it sends to xAI each UTC day and refuses synthesis with
-  `429` once `GROK_DAILY_CHARS` (default 1,000,000, about $15) would be passed, until midnight UTC. Characters xAI
+  `429` once `GROK_DAILY_CHARS` (default 250,000, about $3.75) would be passed, until midnight UTC. Characters xAI
   refused or never received aren't counted. `/health` reports `daily_chars` (`limit`, `used`). The count is kept in
-  memory, so a restart clears it, and it is per engine process, not per caller: one caller can use all of it.
+  memory, so a restart clears it, and it is per engine process, not per consumer: one consumer can use all of it.
   `GROK_DAILY_CHARS=0` removes the limit.
 
 There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from
@@ -121,7 +130,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_API_BASE` | `https://api.x.ai/v1` | |
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
-| `GROK_DAILY_CHARS` | `1000000` | Most characters sent to xAI per UTC day, over all callers; past it synthesis is `429` until midnight UTC. `0` means no limit |
+| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day, over all callers; past it synthesis is `429` until midnight UTC. `0` means no limit |
 | `GROK_MAX_AUDIO_S` | `1800` | Most audio `/synthesise` holds in memory from one xAI reply; past it the request is a `502` |
 | `GROK_TIMEOUT_S` | `120` | One xAI call |
 | `GROK_KEEPALIVE_S` | `300` | How long an idle connection to xAI is kept for the next request. Requests share a pool of connections, so only the first one after an idle spell pays for DNS and TLS |

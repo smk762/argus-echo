@@ -80,11 +80,13 @@ def check(
     timeout: float = 30.0,
     speak_timeout: float = 600.0,
     transcribe: bool | str | Path = False,
+    token: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> Report:
     """Run the checks against the engine at *url* and return what each found.
 
     *transcribe* posts a clip to an ``stt`` engine: ``True`` for the bundled one, or a path to a WAV or FLAC file.
+    *token* is sent as the bearer token of the *speak* request only, for an engine whose synthesis needs one (Grok).
     """
     url = url.rstrip("/")
     report = Report(url)
@@ -115,7 +117,9 @@ def check(
                 _check_identity(report, extra)
 
         if "tts" in capabilities:
-            _check_tts(client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout)
+            _check_tts(
+                client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout, token=token
+            )
         if "stt" in capabilities:
             if transcribe:
                 clip = None if transcribe is True else Path(transcribe)
@@ -208,7 +212,14 @@ def _check_identity(report: Report, health: dict) -> None:
 
 
 def _check_tts(
-    client: httpx.Client, report: Report, *, loaded: bool, speak: str | None, speaker: str | None, speak_timeout: float
+    client: httpx.Client,
+    report: Report,
+    *,
+    loaded: bool,
+    speak: str | None,
+    speaker: str | None,
+    speak_timeout: float,
+    token: str | None = None,
 ) -> None:
     # On XTTS and Qwen, /speakers takes a model lease, so it would load an unloaded model.
     if loaded or speak:
@@ -238,7 +249,7 @@ def _check_tts(
             report.add("GET /clones", ok, f"{len(items)} clone(s)" if ok else "no `clones` list")
 
     if speak:
-        _check_stream(client, report, SynthesiseRequest(text=speak, speaker=speaker), speak_timeout)
+        _check_stream(client, report, SynthesiseRequest(text=speak, speaker=speaker), speak_timeout, token)
 
 
 def _check_transcribe(client: httpx.Client, report: Report, clip: Path | None, timeout: float) -> None:
@@ -280,17 +291,25 @@ def _check_transcribe(client: httpx.Client, report: Report, clip: Path | None, t
     )
 
 
-def _check_stream(client: httpx.Client, report: Report, req: SynthesiseRequest, timeout: float) -> None:
+def _check_stream(
+    client: httpx.Client, report: Report, req: SynthesiseRequest, timeout: float, token: str | None = None
+) -> None:
     name = "POST /synthesise/stream"
     payload = req.model_dump(exclude_none=True)
     start = time.monotonic()
     first: float | None = None
     n_bytes = 0
     try:
-        with client.stream("POST", "/synthesise/stream", json=payload, timeout=timeout) as r:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        with client.stream("POST", "/synthesise/stream", json=payload, timeout=timeout, headers=headers) as r:
             if r.status_code != 200:
                 r.read()
-                report.add(name, False, f"HTTP {r.status_code}: {r.text[:200]}")
+                hint = (
+                    " (this engine's synthesis needs a consumer token: --token)"
+                    if r.status_code == 401 and not token
+                    else ""
+                )
+                report.add(name, False, f"HTTP {r.status_code}: {r.text[:200]}{hint}")
                 return
             try:
                 fmt = StreamFormat.from_headers(r.headers)

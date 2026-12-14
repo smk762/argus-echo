@@ -338,3 +338,36 @@ def test_speak_reports_the_streams_weights() -> None:
 def test_synthesise_response_model() -> None:
     body = {"audio_url": "u", "seed": 1, "model": "base", "checkpoint": None, "weights_fingerprint": BASE_FP, "x": 1}
     assert SynthesiseResponse.model_validate(body).weights_fingerprint == BASE_FP
+
+
+def _token_gated_engine(seen: dict[str, str | None]) -> httpx.MockTransport:
+    """An engine whose synthesis needs a bearer token (Grok); records the Authorization header each path was sent."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        seen[path] = request.headers.get("authorization")
+        if path == "/health":
+            return httpx.Response(200, json=HEALTH)
+        if path == "/speakers":
+            return httpx.Response(200, json={"speakers": []})
+        if path == "/clones":
+            return httpx.Response(200, json={"clones": []})
+        if seen[path] != "Bearer consumer-token-0123456789":
+            return httpx.Response(401, json={"detail": "a consumer's bearer token is required"})
+        return httpx.Response(200, headers=STREAM_HEADERS, content=PCM)
+
+    return httpx.MockTransport(handler)
+
+
+def test_speak_sends_the_token_to_the_stream_and_to_nothing_else() -> None:
+    seen: dict[str, str | None] = {}
+    report = check("http://e", speak="Hello.", token="consumer-token-0123456789", transport=_token_gated_engine(seen))
+    assert report.ok, report.findings
+    assert seen.pop("/synthesise/stream") == "Bearer consumer-token-0123456789"
+    assert set(seen.values()) == {None}, seen
+
+
+def test_speak_without_a_token_says_one_is_needed() -> None:
+    report = check("http://e", speak="Hello.", transport=_token_gated_engine({}))
+    stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
+    assert not stream.ok and "HTTP 401" in stream.detail and "--token" in stream.detail

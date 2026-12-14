@@ -10,6 +10,7 @@ The bridge is engine-agnostic: it targets whatever sidecar ``TTS_URL`` (or the
 legacy ``XTTS_URL``) points at, and the advertised program name/attribution are
 configurable, so one module powers the `wyoming-xtts`, `wyoming-miso` and `wyoming-qwen`
 services. Every engine streams float32 PCM; the rate is read from X-Sample-Rate.
+``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token (Grok needs one).
 
 Voices advertised in the Wyoming `info` response:
   * one built-in studio speaker (``XTTS_DEFAULT_SPEAKER``)
@@ -31,6 +32,7 @@ from typing import Any
 
 import httpx
 import numpy as np
+from argus_cortex.net import plaintext_credential_host
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
@@ -49,6 +51,9 @@ _LOGGER = logging.getLogger(f"wyoming_{PROGRAM_NAME}")
 # Upstream sidecar URL. Prefer the engine-neutral TTS_URL; fall back to the
 # legacy XTTS_URL for back-compat with the original wyoming-xtts config.
 XTTS_URL = (os.getenv("TTS_URL") or os.getenv("XTTS_URL") or "http://xtts:8031").rstrip("/")
+# Bearer token for the engine's synthesis route, for an engine that asks for one (Grok: one of its consumers'
+# ECHO_CLONE_TOKENS tokens). Unset: no header is sent.
+TTS_TOKEN = os.getenv("TTS_TOKEN", "").strip()
 DEFAULT_SPEAKER = os.getenv("XTTS_DEFAULT_SPEAKER", "Claribel Dervla")
 DEFAULT_VOICE = os.getenv("WYOMING_TTS_DEFAULT_VOICE", "").strip()
 DEFAULT_LANGUAGE = os.getenv("WYOMING_TTS_LANGUAGE", "en").strip() or "en"
@@ -307,7 +312,7 @@ class XttsEventHandler(AsyncEventHandler):
         try:
             async with (
                 httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client,
-                client.stream("POST", f"{XTTS_URL}/synthesise/stream", json=payload) as resp,
+                client.stream("POST", f"{XTTS_URL}/synthesise/stream", json=payload, headers=_auth_headers()) as resp,
             ):
                 resp.raise_for_status()
                 rate = _stream_rate(resp.headers)
@@ -337,6 +342,26 @@ class XttsEventHandler(AsyncEventHandler):
             if rate is None:  # failed before the headers: still answer with an (empty) clip
                 await self.write_event(AudioStart(rate=SAMPLE_RATE, width=SAMPLE_WIDTH, channels=CHANNELS).event())
             await self.write_event(AudioStop(timestamp=timestamp).event())
+
+
+_token_refusal_logged = False
+
+
+def _auth_headers() -> dict[str, str]:
+    """The synthesis request's ``Authorization`` header, or nothing. The token never crosses plain http to a host that
+    is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401."""
+    global _token_refusal_logged
+    if not TTS_TOKEN:
+        return {}
+    if host := plaintext_credential_host(XTTS_URL):
+        if not _token_refusal_logged:
+            _token_refusal_logged = True
+            _LOGGER.error(
+                "not sending TTS_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
+                host,
+            )
+        return {}
+    return {"Authorization": f"Bearer {TTS_TOKEN}"}
 
 
 def _stream_rate(headers: Any) -> int:

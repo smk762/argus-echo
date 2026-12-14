@@ -85,11 +85,9 @@ services:
       MISO_STT_TIMEOUT_S: ${MISO_STT_TIMEOUT_S:-60}
       ARGUS_PEER: miso  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
-      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
-      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
-      ARGUS_ADMIN_TOKEN:
-      ARGUS_ADMIN_INSECURE:
+      ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
@@ -141,11 +139,9 @@ services:
       XTTS_CHECKPOINT_ROOT: /checkpoints
       ARGUS_PEER: xtts  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
-      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
-      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
-      ARGUS_ADMIN_TOKEN:
-      ARGUS_ADMIN_INSECURE:
+      ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
@@ -194,11 +190,9 @@ services:
       TTS_CHECKPOINT_ROOT: /checkpoints
       ARGUS_PEER: tts  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
-      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
-      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
-      ARGUS_ADMIN_TOKEN:
-      ARGUS_ADMIN_INSECURE:
+      ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_INSECURE:
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
@@ -249,11 +243,9 @@ services:
       STT_DECODE_TIMEOUT: ${WHISPER_DECODE_TIMEOUT:-120}
       ARGUS_PEER: whisper  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
-      # on every start (a presence check of ARGUS_ADMIN_INSECURE would then open /admin/*, and
-      # "unset" would no longer be unset). An omitted host value stays unset, so
+      # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
-      ARGUS_ADMIN_TOKEN:
-      ARGUS_ADMIN_INSECURE:
+      ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -286,12 +278,12 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${GROK_PORT:-8145}:8031"
     environment:
       XAI_API_KEY: ${XAI_API_KEY:-}
-      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
       ECHO_CLONE_INSECURE:
       GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
       GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
       GROK_MAX_CHARS: ${GROK_MAX_CHARS:-5000}
-      GROK_DAILY_CHARS: ${GROK_DAILY_CHARS:-1000000}
+      GROK_DAILY_CHARS: ${GROK_DAILY_CHARS:-250000}
       GROK_CONCURRENCY: ${GROK_CONCURRENCY:-8}
       GROK_TEXT_NORMALIZATION: ${GROK_TEXT_NORMALIZATION:-0}
       GROK_STREAM_LATENCY: ${GROK_STREAM_LATENCY:-1}
@@ -375,6 +367,11 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
     environment:
       TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
+      # Grok's synthesis needs a consumer's token: give the bridge one of ECHO_CLONE_TOKENS' (e.g. the token of a
+      # `wyoming:<token>` pair). It is not sent over plain http to a host this list doesn't name; the default
+      # names the engine on this compose network.
+      TTS_TOKEN: ${WYOMING_GROK_TOKEN:-}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_PLAIN_HTTP_KEY_HOSTS:-grok:8031}
       XTTS_DEFAULT_SPEAKER: ${WYOMING_GROK_SPEAKER:-eve}
       WYOMING_TTS_LIST_SPEAKERS: "1"
       WYOMING_TTS_PROGRAM_NAME: grok

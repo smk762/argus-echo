@@ -3,6 +3,8 @@ argus-echo's hosted text-to-speech engine: Grok Voice (xAI's ``/v1/tts``) behind
 
 Serves the ``tts`` contract (docs/api.md) by calling xAI. Nothing runs locally: no model, no GPU, no iris lease.
 
+Synthesis and the clone routes (POST, DELETE) need a consumer's bearer token (ECHO_CLONE_TOKENS): xAI bills each call.
+
   POST   /synthesise          — xAI renders the utterance; stored as a WAV under GROK_DATA_DIR, served at /media/{name}
   POST   /synthesise/stream   — xAI's PCM (s16le) relayed as the contract's 24 kHz mono pcm_f32le, as it arrives
   GET    /speakers            — xAI's built-in voices (GET /v1/tts/voices), cached GROK_VOICES_TTL_S
@@ -26,11 +28,13 @@ xAI's status and a truncated message body, never request headers.
 
 Env vars:
   XAI_API_KEY             — the xAI API key (required to serve; read per request, so a restart picks up a new one)
+  ECHO_CLONE_TOKENS       — `consumer:token` pairs. Synthesis and the clone routes need one as a bearer token;
+                            with none set they are closed (503) unless ECHO_CLONE_INSECURE=1 (local development)
   GROK_API_BASE           — default https://api.x.ai/v1
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
   GROK_DAILY_CHARS        — most characters sent to xAI per UTC day; past it synthesis is 429 until midnight UTC
-                            (default 1000000, about $15 a day; 0 means no limit). Counted in memory: a restart clears it
+                            (default 250000, about $3.75 a day; 0 means no limit). Counted in memory: a restart clears it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -103,7 +107,7 @@ def _env_float(name: str, default: float) -> float:
 API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
 DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
 MAX_CHARS = suite_settings.get_int("GROK_MAX_CHARS", 5000)
-DAILY_CHARS = max(0, suite_settings.get_int("GROK_DAILY_CHARS", 1_000_000))  # 0: no limit
+DAILY_CHARS = max(0, suite_settings.get_int("GROK_DAILY_CHARS", 250_000))  # 0: no limit
 TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
 KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
 CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
@@ -495,7 +499,7 @@ def _error(exc: ApiError) -> JSONResponse:
 
 # ── Daily budget ──────────────────────────────────────────────────────────────
 
-# Synthesis is unauthenticated and every character is billed, so the engine bounds what a day can cost itself:
+# Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
 # GROK_MAX_CHARS limits one request, this limits their sum. One process, one event loop: no await between the check
 # and the add, so concurrent requests can't both take the last of it.
 _spent_day = -1  # days since the epoch (UTC) that _spent_chars counts
@@ -596,7 +600,85 @@ async def _api_error_handler(_request, exc: ApiError):
     return _error(exc)
 
 
-@app.post("/synthesise/stream")
+# ── Clone routes: named consumer tokens ──────────────────────────────────────
+# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
+# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
+# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
+# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
+# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
+_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
+_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CLONE_TOKEN_MIN_LEN = 16
+_clone_tokens_warned: set[str] = set()
+
+
+def _clone_insecure() -> bool:
+    # Value check, not presence: blank or anything but 1/true/yes stays closed.
+    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _clone_tokens() -> list[tuple[str, str]]:
+    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
+    listed earlier; each is warned about once, by its position, never its content."""
+    pairs: list[tuple[str, str]] = []
+    taken: set[str] = set()
+    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    for number, entry in enumerate(entries, start=1):
+        name, sep, token = entry.partition(":")
+        problem = None
+        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
+            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
+        elif token in taken:
+            problem = "its token is already another entry's"
+        if problem:
+            if f"{number}:{problem}" not in _clone_tokens_warned:
+                _clone_tokens_warned.add(f"{number}:{problem}")
+                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+            continue
+        taken.add(token)
+        pairs.append((name, token))
+    return pairs
+
+
+async def _clone_consumer(conn: HTTPConnection) -> str | None:
+    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    route = f"{conn.scope.get('method', '')} {conn.url.path}"
+    tokens = _clone_tokens()
+    if not tokens:
+        if _clone_insecure():
+            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
+            return None
+        raise StarletteHTTPException(
+            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+        )
+    header = conn.headers.get("authorization")
+    consumer = None
+    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    if consumer is None:
+        logger.warning("clone_route_refused", route=route)
+        raise StarletteHTTPException(
+            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
+        )
+    logger.info("clone_route_call", consumer=consumer, route=route)
+    return consumer
+
+
+# ── end of the clone routes' guard ───────────────────────────────────────────
+
+
+# ── Synthesis: the same named consumer tokens ────────────────────────────────
+# Every utterance is billed to XAI_API_KEY's team, so on this engine /synthesise and /synthesise/stream take the
+# guard the clone routes take (the block above): a consumer's ECHO_CLONE_TOKENS bearer, 401 without one, closed (503)
+# while none is configured unless ECHO_CLONE_INSECURE=1. The GPU engines' synthesis routes stay open (docs/api.md).
+
+
+@app.post("/synthesise/stream", dependencies=[Depends(_clone_consumer)])
 async def synthesise_stream(req: SynthesiseRequest):
     body = _tts_body(req, stream=True)
     slot = _slot()
@@ -642,7 +724,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     return _RelayResponse(relay(), on_close=release, media_type="application/octet-stream", headers=headers)
 
 
-@app.post("/synthesise")
+@app.post("/synthesise", dependencies=[Depends(_clone_consumer)])
 async def synthesise(req: SynthesiseRequest):
     body = _tts_body(req, stream=False)
     pcm = bytearray()
@@ -807,78 +889,6 @@ CLONE_FORBIDDEN = (
 )
 
 
-# ── Clone routes: named consumer tokens ──────────────────────────────────────
-# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
-# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
-# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
-# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
-# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
-# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
-# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
-_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
-_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_CLONE_TOKEN_MIN_LEN = 16
-_clone_tokens_warned: set[str] = set()
-
-
-def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed.
-    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
-
-
-def _clone_tokens() -> list[tuple[str, str]]:
-    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
-    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
-    listed earlier; each is warned about once, by its position, never its content."""
-    pairs: list[tuple[str, str]] = []
-    taken: set[str] = set()
-    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
-    for number, entry in enumerate(entries, start=1):
-        name, sep, token = entry.partition(":")
-        problem = None
-        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
-            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
-        elif token in taken:
-            problem = "its token is already another entry's"
-        if problem:
-            if f"{number}:{problem}" not in _clone_tokens_warned:
-                _clone_tokens_warned.add(f"{number}:{problem}")
-                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
-            continue
-        taken.add(token)
-        pairs.append((name, token))
-    return pairs
-
-
-async def _clone_consumer(conn: HTTPConnection) -> str | None:
-    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
-    route = f"{conn.scope.get('method', '')} {conn.url.path}"
-    tokens = _clone_tokens()
-    if not tokens:
-        if _clone_insecure():
-            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
-            return None
-        raise StarletteHTTPException(
-            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
-        )
-    header = conn.headers.get("authorization")
-    consumer = None
-    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
-        if check_bearer(header, token) and consumer is None:
-            consumer = name
-    if consumer is None:
-        logger.warning("clone_route_refused", route=route)
-        raise StarletteHTTPException(
-            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
-        )
-    logger.info("clone_route_call", consumer=consumer, route=route)
-    return consumer
-
-
-# ── end of the clone routes' guard ───────────────────────────────────────────
-
-
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
@@ -978,6 +988,9 @@ def _health_fields() -> dict:
         "default_voice": DEFAULT_VOICE,
         "model_state": "cpu" if ready else "error",
         "daily_chars": {"limit": DAILY_CHARS or None, "used": _spent_today()},
+        # Whether /synthesise and /synthesise/stream need a consumer's bearer token right now (they are 503 while
+        # this is true and no token is configured).
+        "synthesis_token_required": bool(_clone_tokens()) or not _clone_insecure(),
         "busy": _active > 0,
         "idle_s": round(time.time() - _last_used, 1) if _last_used and not _active else None,
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},
