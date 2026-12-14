@@ -1,23 +1,9 @@
 """The upload routes refuse an oversized body with 413 before it is parsed, so a caller with no clone token can't make
 the engine spool an unlimited multipart body before the 401 (_UploadBodyCap)."""
 
-import os
-import sys
-import types
-
 import pytest
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-if "torch" not in sys.modules:
-    _torch = types.ModuleType("torch")
-    _torch.device = lambda d: d
-    _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
-    sys.modules["torch"] = _torch
-
-from fastapi.testclient import TestClient  # noqa: E402
-
-import xtts_server as SERVER  # noqa: E402
+import xtts_server as SERVER
+from fastapi.testclient import TestClient
 
 ROUTES = ("/clone-voice", "/analyze-clips", "/clones/import")
 
