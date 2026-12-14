@@ -309,6 +309,31 @@ def test_stream_disconnect_stops_producer_and_releases(monkeypatch, mgr):
     asyncio.run(asyncio.wait_for(run(), 30))
 
 
+def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
+    mgr.fake.n_chunks = 10_000
+    _install(monkeypatch, mgr)
+    mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, -1
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        await xs.synthesise_stream(xs.SynthesiseRequest(text="hi"))
+
+        def closed(*a, **k):
+            raise RuntimeError("Event loop is closed")
+
+        # The loop went away mid-stream. The patch is undone before run() returns: asyncio.run closes the
+        # default executor through call_soon_threadsafe and would wait forever on one that raises.
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_soon_threadsafe", closed)
+            for _ in range(100):
+                if mgr.active == 0:
+                    break
+                await asyncio.sleep(0.05)
+        assert mgr.active == 0
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+
+
 def test_stream_bad_clone_is_422_and_releases(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
 
