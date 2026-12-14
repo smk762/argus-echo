@@ -203,7 +203,8 @@ own bucket. Every engine's download archive holds `prompt.safetensors` + `meta.j
 tensors inside, and its import refuses an archive with only a pickled `prompt.pt` (a download from an older
 version; re-export it from a current engine), because unpickling an upload can run code. `POST /clones/import`
 answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, `404` when
-another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format. Qwen checks both the archive's `meta.json` `engine` and the prompt
+another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format or
+has a member compressed with anything but store or deflate (every engine's download is deflated). Qwen checks both the archive's `meta.json` `engine` and the prompt
 itself; see [qwen.md](qwen.md#clones). See
 [voice-cloning.md](voice-cloning.md) for what makes a good reference.
 

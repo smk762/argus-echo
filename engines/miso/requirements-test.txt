@@ -28,3 +28,4 @@ noisereduce==3.0.3
 soundfile
 httpx
 pytest
+hypothesis
