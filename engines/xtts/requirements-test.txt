@@ -1,6 +1,8 @@
-# What the server and its tests need. The tests stub torch and the model, so neither is
-# listed. CI (engines.yml) and ai-code-auditor's validate_patch install this file; the
-# Dockerfile installs the runtime packages itself.
+# What the server and its tests need. CI (engines.yml) and ai-code-auditor's validate_patch
+# install this file; the Dockerfile installs the runtime packages itself. The model is
+# faked, so Coqui TTS isn't listed. torch is: tests/test_xtts_server.py saves and loads
+# real tensors. Any build will do; engines.yml picks the CPU one (PyPI's Linux wheel
+# brings CUDA with it).
 argus-cortex[server,remote,yaml]>=0.19,<0.20
 fastapi
 httpx
@@ -13,3 +15,4 @@ pydantic
 pytest
 safetensors
 hypothesis
+torch
