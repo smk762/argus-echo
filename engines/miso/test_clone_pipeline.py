@@ -197,6 +197,13 @@ class CloneVoiceTest(_LocalStorageCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_companion_id_that_is_not_a_plain_id_is_refused_and_writes_nothing(self):
+        for bad in ("../media", "a/b", "voice_clones/../x", "..", "a.b", "x" * 65):
+            resp = self._post(companion_id=bad)
+            self.assertEqual(resp.status_code, 422, bad)
+            self.assertIn("companion_id must match", resp.json()["error"])
+        self.assertEqual(self.storage.list_keys(""), [])
+
     def test_transcript_and_clip_count_follow_the_stored_reference(self):
         self._preprocess(torch.full((3 * SR,), 0.25), torch.full((3 * SR,), -0.5))
         texts = ["first clip says this.", "second clip says that."]
