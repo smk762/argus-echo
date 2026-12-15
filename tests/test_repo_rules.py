@@ -797,6 +797,16 @@ def test_every_published_port_binds_to_loopback_by_default() -> None:
     assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]
 
 
+def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
+    # Compose publishes on ECHO_BIND; argus-cortex's admin opt-out reads ARGUS_PUBLISHED_BIND, which compose never
+    # sets. Both places in the doc must say how the two relate, or an operator reads the guard as checking ECHO_BIND.
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    row = next(line for line in doc.splitlines() if line.startswith("| `ARGUS_ADMIN_INSECURE`"))
+    assert "ECHO_BIND" in row and "ARGUS_PUBLISHED_BIND" in row, row
+    compose = re.search(r"^Under Docker Compose(?P<body>.*?)\n\n", doc, re.M | re.S)
+    assert compose and "ARGUS_PUBLISHED_BIND" in compose["body"] and "ARGUS_ADMIN_INSECURE" in compose["body"]
+
+
 def test_the_miso_s3_docs_keep_voice_clones_private() -> None:
     """Clone prompts are a voice identity: the docs must not ask for a publicly readable bucket."""
     doc = (ROOT / "docs" / "miso-config.md").read_text()
