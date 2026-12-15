@@ -94,7 +94,7 @@ from typing import Literal, Optional
 from urllib.parse import quote, urlsplit
 
 import structlog
-from argus_cortex.auth import PUBLISHED_BIND, admin_bearer, admin_insecure_refusal, check_bearer
+from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
 from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
@@ -2136,15 +2136,50 @@ def _no_usable_speech(report: dict) -> bool:
     return "vad_no_speech" in report.get("warnings", ()) or (kept is not None and kept < _MIN_CLIP_SPEECH_S)
 
 
+def _read_s3_bytes(key: str) -> bytes | None:
+    """Raw bytes of an S3 object, or None when it does not exist."""
+    from botocore.exceptions import ClientError
+
+    buf = io.BytesIO()
+    try:
+        _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    return buf.getvalue()
+
+
 def _store_clone(companion_id: str, prompt: dict, meta: dict) -> None:
-    """Write a clone's prompt.pt and meta.json and cache its latents. Hold ``_clone_write_lock(companion_id)``."""
+    """Write a clone's meta.json and prompt.pt and cache its latents. Hold ``_clone_write_lock(companion_id)``.
+
+    ``meta.json`` (which records the owner) goes first and ``prompt.pt`` is the commit point, so a failed write never
+    leaves a prompt.pt with no owner. If ``meta.json`` fails, S3 and ``_clone_cache`` are untouched. If ``prompt.pt``
+    fails, ``meta.json`` is restored to its previous bytes (or deleted when there were none) and the cached latents
+    are evicted."""
     import torch
 
     buf = io.BytesIO()
     torch.save(prompt, buf)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
-    _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
-    _upload_to_s3(json.dumps(meta).encode("utf-8"), f"voice_clones/{companion_id}/meta.json", "application/json")
+    meta_key = f"voice_clones/{companion_id}/meta.json"
+    prev_meta = _read_s3_bytes(meta_key)
+    _upload_to_s3(json.dumps(meta).encode("utf-8"), meta_key, "application/json")
+    try:
+        _upload_to_s3(buf.getvalue(), s3_key, "application/octet-stream")
+    except Exception:
+        with _clone_cache_lock:
+            _clone_cache.pop(s3_key, None)
+        try:
+            if prev_meta is not None:
+                _upload_to_s3(prev_meta, meta_key, "application/json")
+            else:
+                resp = _get_s3_client().delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]})
+                if (resp or {}).get("Errors"):
+                    logger.error("clone_meta_rollback_failed", companion_id=companion_id, errors=resp["Errors"])
+        except Exception as exc:
+            logger.error("clone_meta_rollback_failed", companion_id=companion_id, error=str(exc))
+        raise
     with _clone_cache_lock:
         _clone_cache[s3_key] = prompt
         _clone_cache.move_to_end(s3_key)  # a re-clone keeps its old place otherwise, and is evicted first
@@ -2181,9 +2216,7 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
 # such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
 # token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
 # With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development, and only on the bind argus-cortex's ARGUS_ADMIN_INSECURE needs: the server listens on loopback
-# (UVICORN_HOST; unset counts as every interface) and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens
-# them in a container or to the network. A configured token wins over it. A wrong or missing token is 401. Read per request, so
+# local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
 # rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
 # checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
 _CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
@@ -2193,11 +2226,14 @@ _clone_tokens_warned: set[str] = set()
 
 
 def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed, as does a non-loopback bind.
+    # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
+    # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
+    # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
     if os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() not in ("1", "true", "yes"):
         return False
-    listen, published = os.environ.get("UVICORN_HOST", "0.0.0.0"), suite_settings.get(PUBLISHED_BIND)
-    return is_loopback_host(listen) and bool(published) and is_loopback_host(published)
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
+    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
+    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
 
 
 def _clone_tokens() -> list[tuple[str, str]]:

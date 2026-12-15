@@ -393,8 +393,9 @@ compare checkpoints fairly clone the reference under each.
   stores it as the clone's `owner` in `meta.json` on create and import (an imported archive's own `owner` is
   ignored). A missing or unknown token is `401`. **With no token configured the routes are closed (`503`)**, unless
   `ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them, and only on a loopback bind:
-  the server listens on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` is set and loopback, the rule
-  `ARGUS_ADMIN_INSECURE` follows, so it never applies in a container. Their clones then have `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
+  the server listens on loopback (`UVICORN_HOST`; unset is every interface) and `ARGUS_PUBLISHED_BIND` is set and
+  loopback, as for `ARGUS_ADMIN_INSECURE`, so it never opens them in a container. Their clones then have
+  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
   ([Clone owners](#clone-owners)).
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
 - **No other route is authenticated**: synthesis on Miso, XTTS and Qwen, `GET /clones` (a clone's id, name, owner and metadata, which the

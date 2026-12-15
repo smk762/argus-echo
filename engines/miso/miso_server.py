@@ -193,7 +193,7 @@ def _configure(*args, **kwargs):
 
 structlog.configure = _configure
 
-from argus_cortex.auth import PUBLISHED_BIND, admin_bearer, check_bearer
+from argus_cortex.auth import admin_bearer, check_bearer
 from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
@@ -1176,6 +1176,42 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
         return False
     owner = meta.get("owner") if isinstance(meta, dict) else None
     return owner is not None and owner != consumer
+
+
+def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, prompt: dict) -> None:
+    """Write ``meta.json`` and ``prompt.pt`` and update ``_clone_cache``. Hold ``_clone_write_lock(companion_id)``.
+
+    ``meta.json`` is written before ``prompt.pt`` so a failed write can never commit ``prompt.pt`` without its
+    owner record. If ``meta.json`` fails, ``prompt.pt`` and ``_clone_cache`` are untouched. If ``prompt.pt``
+    fails, ``meta.json`` is restored to its previous bytes (or deleted when there were none) and ``_clone_cache``
+    is evicted so it cannot hold a stale prompt.
+    """
+    meta_key = f"voice_clones/{companion_id}/meta.json"
+    prev_meta = _storage.get(meta_key) if _storage.exists(meta_key) else None
+
+    _storage.put(meta_key, json.dumps(meta).encode("utf-8"), "application/json")
+    try:
+        _storage.put(s3_key, prompt_bytes, "application/octet-stream")
+    except Exception:
+        _clone_cache.pop(s3_key, None)
+        try:
+            if prev_meta is not None:
+                _storage.put(meta_key, prev_meta, "application/json")
+            else:
+                _storage.delete(meta_key)
+        except Exception as rollback_exc:
+            logger.warning(
+                "clone_meta_rollback_failed",
+                companion_id=companion_id,
+                key=meta_key,
+                error=str(rollback_exc),
+            )
+        raise
+
+    _clone_cache[s3_key] = prompt
+    _clone_cache.move_to_end(s3_key)
+    if len(_clone_cache) > _CLONE_CACHE_MAX:
+        _clone_cache.popitem(last=False)
 
 
 # ── Length budget (#3) ───────────────────────────────────────────────────────
@@ -2465,9 +2501,7 @@ async def analyze_clips(request: Request):
 # such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
 # token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
 # With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development, and only on the bind argus-cortex's ARGUS_ADMIN_INSECURE needs: the server listens on loopback
-# (UVICORN_HOST; unset counts as every interface) and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens
-# them in a container or to the network. A configured token wins over it. A wrong or missing token is 401. Read per request, so
+# local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
 # rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
 # checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
 _CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
@@ -2477,11 +2511,14 @@ _clone_tokens_warned: set[str] = set()
 
 
 def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed, as does a non-loopback bind.
+    # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
+    # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
+    # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
     if os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() not in ("1", "true", "yes"):
         return False
-    listen, published = os.environ.get("UVICORN_HOST", "0.0.0.0"), suite_settings.get(PUBLISHED_BIND)
-    return is_loopback_host(listen) and bool(published) and is_loopback_host(published)
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
+    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
+    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
 
 
 def _clone_tokens() -> list[tuple[str, str]]:
@@ -2701,11 +2738,7 @@ async def clone_voice(
                 return False  # another consumer's clone: never overwritten, never taken over
             # Re-cloning overwrites meta.json; keep any pinned temperature/top-k.
             meta.update(_sampling_meta_fields(_load_clone_meta(s3_key)))
-            _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
-            _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
-            _clone_cache[s3_key] = prompt
-            if len(_clone_cache) > _CLONE_CACHE_MAX:
-                _clone_cache.popitem(last=False)
+            _store_clone_objects(companion_id, s3_key, buf.getvalue(), meta, prompt)
             return True
 
     if not await asyncio.to_thread(_store):
@@ -3116,11 +3149,7 @@ def _import_clone(
             raise FileNotFoundError(f"Voice clone not found: {companion_id}")
         if not replace and _storage.exists(s3_key):
             raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
-        _storage.put(s3_key, buf.getvalue(), "application/octet-stream")
-        _storage.put(f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode("utf-8"), "application/json")
-        _clone_cache[s3_key] = prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+        _store_clone_objects(companion_id, s3_key, buf.getvalue(), meta, prompt)
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}
 
