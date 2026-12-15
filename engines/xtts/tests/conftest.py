@@ -7,6 +7,9 @@ os.environ["ARGUS_ENV_FILE"] = "off"
 # The clone routes are closed until ECHO_CLONE_TOKENS names a consumer. Tests that exercise what a clone route does
 # run with the development opt-in; test_clone_auth.py sets the tokens itself and checks the closed behaviour.
 os.environ["ECHO_CLONE_INSECURE"] = "1"
+# The opt-in counts only on a loopback bind (listen and published), as a developer runs the server.
+os.environ["UVICORN_HOST"] = "127.0.0.1"
+os.environ["ARGUS_PUBLISHED_BIND"] = "127.0.0.1"
 os.environ.pop("ECHO_CLONE_TOKENS", None)
 
 # Property tests (hypothesis): CI runs a fixed set of examples, so a red run is the same run on a re-try and a green

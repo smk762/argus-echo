@@ -61,6 +61,22 @@ def test_the_insecure_opt_in_opens_them_while_no_token_is_configured(monkeypatch
         assert _call(client, route).status_code == OPEN_STATUS[route], route
 
 
+def test_the_insecure_opt_in_counts_only_on_a_loopback_bind(monkeypatch, client):
+    # ECHO_CLONE_INSECURE used to open the routes on any bind, a container on 0.0.0.0 included. Like the suite's
+    # ARGUS_ADMIN_INSECURE, it now needs the server listening on loopback and published on loopback.
+    monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    for listen, published in (("0.0.0.0", "127.0.0.1"), ("127.0.0.1", ""), ("127.0.0.1", "0.0.0.0"), ("", "")):
+        monkeypatch.setenv("UVICORN_HOST", listen)
+        monkeypatch.setenv("ARGUS_PUBLISHED_BIND", published)
+        for route in ROUTES:
+            assert _call(client, route).status_code == 503, (listen, published, route)
+    monkeypatch.delenv("UVICORN_HOST")  # unset listens on every interface, as the image does
+    monkeypatch.setenv("ARGUS_PUBLISHED_BIND", "127.0.0.1")
+    for route in ROUTES:
+        assert _call(client, route).status_code == 503, route
+
+
 def test_each_named_consumer_gets_in_and_nobody_else(monkeypatch, client):
     monkeypatch.setenv("ECHO_CLONE_TOKENS", TOKENS)
     monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")  # a configured token wins over the opt-in
