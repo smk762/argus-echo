@@ -131,3 +131,87 @@ class CloneOwnerTest(_LocalStorageCase):
             for call in (self.download, self.import_, self.clone, self.delete):
                 self.assertEqual(call(COMPOSER).status_code, 404)
         self.assertEqual(held, [True] * 4)
+
+    def _fail_put_for(self, target_key):
+        real_put = self.storage.put
+
+        def failing_put(key, data, content_type="application/octet-stream"):
+            if key == target_key:
+                raise RuntimeError(f"boom on {key}")
+            return real_put(key, data, content_type)
+
+        return mock.patch.object(self.storage, "put", side_effect=failing_put)
+
+    def _clone_raw(self, client, token, cid="alice"):
+        return client.post(
+            "/clone-voice",
+            files=[("audio", ("a.wav", b"clip-0", "audio/wav"))],
+            data={"companion_id": cid, "reference_text": "my own words"},
+            headers=self.auth(token),
+        )
+
+    def test_failed_meta_write_leaves_no_unowned_clone_on_create_or_import(self):
+        client = TestClient(srv.app, raise_server_exceptions=False)
+        with self._fail_put_for("voice_clones/new-clone/meta.json"):
+            r = self._clone_raw(client, MASK, "new-clone")
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.stored(), {})
+        self.assertEqual(self.download(COMPOSER, "new-clone").status_code, 404)
+        self.assertNotIn("voice_clones/new-clone/prompt.pt", srv._clone_cache)
+
+        with self._fail_put_for("voice_clones/new-import/meta.json"):
+            r = self.import_(MASK, "new-import", replace=False)
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.stored(), {})
+        self.assertEqual(self.download(COMPOSER, "new-import").status_code, 404)
+        self.assertNotIn("voice_clones/new-import/prompt.pt", srv._clone_cache)
+
+    def test_failed_prompt_write_rolls_back_meta_on_new_clone_and_import(self):
+        client = TestClient(srv.app, raise_server_exceptions=False)
+        with self._fail_put_for("voice_clones/new-clone/prompt.pt"):
+            r = self._clone_raw(client, MASK, "new-clone")
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.stored(), {})
+        self.assertEqual(self.client.get("/clones").json()["clones"], [])
+        self.assertNotIn("voice_clones/new-clone/prompt.pt", srv._clone_cache)
+
+        with self._fail_put_for("voice_clones/new-import/prompt.pt"):
+            r = self.import_(MASK, "new-import", replace=False)
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.stored(), {})
+        self.assertEqual(self.client.get("/clones").json()["clones"], [])
+        self.assertNotIn("voice_clones/new-import/prompt.pt", srv._clone_cache)
+
+    def test_failed_write_on_replace_preserves_existing_clone_and_owner(self):
+        self.own("alice")
+        key = "voice_clones/alice/prompt.pt"
+        cached = srv._load_clone("alice")
+        before = self.stored()
+        client = TestClient(srv.app, raise_server_exceptions=False)
+
+        # Failed meta.json write leaves existing prompt.pt, meta.json and cache untouched.
+        for call in (
+            lambda: self._clone_raw(client, MASK, "alice"),
+            lambda: self.import_(MASK, "alice", replace=True),
+        ):
+            with self._fail_put_for("voice_clones/alice/meta.json"):
+                r = call()
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(self.stored(), before)
+            self.assertIs(srv._clone_cache[key], cached)
+            self.assertEqual(self.download(COMPOSER, "alice").status_code, 404)
+
+        # Failed prompt.pt write restores previous meta.json and evicts _clone_cache.
+        for call in (
+            lambda: self._clone_raw(client, MASK, "alice"),
+            lambda: self.import_(MASK, "alice", replace=True),
+        ):
+            srv._load_clone("alice")
+            self.assertIn(key, srv._clone_cache)
+            with self._fail_put_for(key):
+                r = call()
+            self.assertEqual(r.status_code, 500)
+            self.assertEqual(self.stored(), before)
+            self.assertNotIn(key, srv._clone_cache)
+            self.assertEqual(self.download(COMPOSER, "alice").status_code, 404)
+            self.assertEqual(self.download(MASK, "alice").status_code, 200)
