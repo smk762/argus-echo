@@ -11,7 +11,7 @@ with every route and status code, is ``docs/api.md``.
 - ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. ``POST /clone-voice``,
   ``POST /clones/import``, ``GET /clones/{id}/download`` and ``DELETE /clones/{id}`` take ``Authorization: Bearer``
   with a named consumer's token from ``ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
-  ``ECHO_CLONE_INSECURE=1``); the consumer is the clone's ``owner`` in its metadata.
+  ``ECHO_CLONE_INSECURE=1`` on a loopback bind); the consumer is the clone's ``owner`` in its metadata.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
   (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
   as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines
