@@ -17,6 +17,7 @@ jobs:
   ci:
     uses: smk762/argus-ci/.github/workflows/python-ci.yml@228c93a6f330f26e4f96ef218b03997186a502de # v1.2.0
     with:
+      python-versions: '["3.11", "3.12", "3.13"]'
       ruff-version: "0.15.16"
       test-extras: "dev"
       # mypy on src/; a file with an error would go in .typecheck-baseline.txt, which may only shrink.
