@@ -227,8 +227,10 @@ def _check_tts(
         speakers = _get_json(client, report, "/speakers")
         if speakers is not None:
             items = speakers.get("speakers") if isinstance(speakers, dict) else None
-            ok = isinstance(items, list)
-            report.add("GET /speakers", ok, f"{len(items)} speaker(s)" if ok else "no `speakers` list")
+            if isinstance(items, list):
+                report.add("GET /speakers", True, f"{len(items)} speaker(s)")
+            else:
+                report.add("GET /speakers", False, "no `speakers` list")
     else:
         report.add("GET /speakers", True, "skipped: the model is not loaded, and listing speakers may load it")
 
@@ -246,8 +248,10 @@ def _check_tts(
                 items = r.json().get("clones")
             except (ValueError, AttributeError):
                 items = None
-            ok = isinstance(items, list)
-            report.add("GET /clones", ok, f"{len(items)} clone(s)" if ok else "no `clones` list")
+            if isinstance(items, list):
+                report.add("GET /clones", True, f"{len(items)} clone(s)")
+            else:
+                report.add("GET /clones", False, "no `clones` list")
 
     if speak:
         _check_stream(client, report, SynthesiseRequest(text=speak, speaker=speaker), speak_timeout, token)
