@@ -70,6 +70,11 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]
 
+[tool.mypy]
+# python-ci runs mypy on src/ (typecheck: true). The plugin reads pydantic models' defaults, so
+# SynthesiseRequest(text=...) is not a missing-argument error.
+plugins = ["pydantic.mypy"]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 120

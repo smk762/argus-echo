@@ -19,6 +19,10 @@ jobs:
     with:
       ruff-version: "0.15.16"
       test-extras: "dev"
+      # mypy on src/; a file with an error would go in .typecheck-baseline.txt, which may only shrink.
+      typecheck: true
+      # Total coverage was 93.27% when this went on. Raise it as tests are added.
+      cov-fail-under: 93
 
 
   suite-rules:
