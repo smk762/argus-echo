@@ -195,7 +195,7 @@ Request: `multipart/form-data`:
 | Field | Required | Notes |
 | --- | --- | --- |
 | `audio` | yes, one or more | Reference clips. Each is converted to mono 24 kHz, high-passed, VAD-trimmed (when `MISO_PREPROCESS=1`) and loudness-normalised, then all are joined and capped at `MISO_REF_MAX_SECONDS` |
-| `companion_id` | yes | Storage id. Used as given in `voice_clones/<companion_id>/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json`. Another consumer's clone is not replaced: `404` ([owners](api.md#clone-owners)) |
+| `companion_id` | yes | Storage id, stored as `voice_clones/<companion_id>/`. Must match `^[A-Za-z0-9_-]{1,64}$` (no `/`, `.` or `..`; surrounding whitespace is trimmed), else `422`, so it can't leave `voice_clones/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json`. Another consumer's clone is not replaced: `404` ([owners](api.md#clone-owners)) |
 | `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
@@ -272,8 +272,12 @@ longer be imported; see below.
 
 ## DELETE /clones/{companion_id}
 
-`companion_id` can be the stored id, a full `voice_clones/<id>/…` key, or the
-clone's display name (matched case-insensitively, and also as a slug).
+`companion_id` can be the stored id, a `voice_clones/<id>` or
+`voice_clones/<id>/prompt.pt` key, or the clone's display name (matched
+case-insensitively, and also as a slug). Whatever matches must resolve to one
+stored id that matches `^[A-Za-z0-9_-]{1,64}$`; a key with any other path, an
+empty segment or `..` matches nothing (`404`), and only that clone's
+`voice_clones/<id>/` objects are deleted.
 
 Response `200`: `{"status": "deleted", "companion_id": "<as given>"}`. `404` if nothing matched.
 
