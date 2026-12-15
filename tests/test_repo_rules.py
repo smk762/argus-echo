@@ -795,3 +795,12 @@ def test_every_published_port_binds_to_loopback_by_default() -> None:
     # The hosted engine's doc says so where it says how to start it, not only further down.
     run_it = re.search(r"^## Run it\n(?P<body>.*?)^## ", (ROOT / "docs" / "grok.md").read_text(), re.M | re.S)
     assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]
+
+
+def test_the_miso_s3_docs_keep_voice_clones_private() -> None:
+    """Clone prompts are a voice identity: the docs must not ask for a publicly readable bucket."""
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    assert "The objects must be readable there" not in doc
+    assert "Only `generated/voice/` must be readable there; keep `voice_clones/` private" in doc
+    policy = re.search(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', doc)
+    assert policy is not None and policy.group(1) == "generated/voice/*"
