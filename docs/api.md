@@ -398,8 +398,12 @@ compare checkpoints fairly clone the reference under each.
   `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
   ([Clone owners](#clone-owners)).
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
-- **No other route is authenticated**: synthesis on Miso, XTTS and Qwen, `GET /clones` (a clone's id, name, owner and metadata, which the
-  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach those can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
+- **Miso speaks in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
+  with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
+  included, gets the `422 Voice clone not found` a missing clone gets ([Clone owners](#clone-owners)).
+- **No other route is authenticated**: synthesis on XTTS and Qwen, Miso synthesis without a clone or with an unowned
+  one, `GET /clones` (a clone's id, name, owner and metadata, which the
+  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach XTTS or Qwen can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
   defaults to `127.0.0.1`, so by default only the host itself reaches them. Widen it only to a trusted network, or
   put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
   another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
@@ -421,7 +425,9 @@ not. Nothing is written, and the owner stays. "Another caller" includes an anony
 `ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
 before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
 importing it records the caller as its owner. The check runs under the clone's write lock, so it holds for the
-write it guards. Unchanged for now: `GET /clones` lists every clone, synthesis takes any `voice_clone_id`, and
+write it guards. On Miso, synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs the owner's bearer too;
+anyone else gets `422 Voice clone not found`, as for a missing clone. Unchanged for now: `GET /clones` lists every
+clone, XTTS and Qwen synthesis take any `voice_clone_id`, and
 Grok keeps no metadata, so it only logs the consumer. A per-user login (argus-cortex#327) revisits these.
 
 ## Speech to text
