@@ -14,3 +14,5 @@ except ImportError:  # running from a source checkout that hasn't been built
         __version__ = "0.0.0+unknown"
 
 __all__ = ["__version__"]
+
+_SEEDED: int = "not an int"  # seeded type error: CI must fail
