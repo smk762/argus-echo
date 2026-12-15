@@ -223,7 +223,7 @@ def test_deeply_nested_json_is_not_a_server_error(env):
 
 @pytest.mark.parametrize("replace", [False, True])
 def test_concurrent_imports_of_one_id_do_not_interleave(env, monkeypatch, replace):
-    """The first import pauses inside its prompt upload until the second has had its chance to run."""
+    """The first import pauses inside its first upload (meta.json) until the second has had its chance to run."""
     first_uploading, release = threading.Event(), threading.Event()
     uploads = []
 
@@ -253,4 +253,4 @@ def test_concurrent_imports_of_one_id_do_not_interleave(env, monkeypatch, replac
     b.join(10)
     assert results == {"A": "A", "B": "B" if replace else "exists"}
     owners = ["A", "A", "B", "B"] if replace else ["A", "A"]
-    assert uploads == [(n, f) for n, f in zip(owners, ["prompt.pt", "meta.json"] * 2)]
+    assert uploads == [(n, f) for n, f in zip(owners, ["meta.json", "prompt.pt"] * 2)]
