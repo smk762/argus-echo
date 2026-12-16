@@ -45,7 +45,7 @@ sends the token over https, to loopback, or over plain http only to a host in `W
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
 | `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
-| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}` |
+| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. No owner is recorded, so any consumer's token deletes any of the team's custom voices ([api.md](api.md#security)) |
 | `GET /health` | `ResidentHealth` and `ServiceHealth`, `capabilities: ["tts"]`, `engine: grok`, `device: remote`, `hosted: true` |
 
 Not served: `/analyze-clips`, `/clones/{id}/download`, `/clones/import` (xAI keeps the voices) and `/admin/*`
