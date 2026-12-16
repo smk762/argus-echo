@@ -421,8 +421,11 @@ not. Nothing is written, and the owner stays. "Another caller" includes an anony
 `ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
 before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
 importing it records the caller as its owner. The check runs under the clone's write lock, so it holds for the
-write it guards. Unchanged for now: `GET /clones` lists every clone, synthesis takes any `voice_clone_id`, and
-Grok keeps no metadata, so it only logs the consumer. A per-user login (argus-cortex#327) revisits these.
+write it guards. Grok keeps no clone archive, so it records the consumer that made each voice through
+`/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}` answers `404` to every other caller
+under the same rule (a voice made in the xAI console has no owner and stays open). xAI assigns every new voice its
+own id, so Grok's `/clone-voice` never overwrites one. Unchanged for now: `GET /clones` lists every clone and
+synthesis takes any `voice_clone_id`. A per-user login (argus-cortex#327) revisits these.
 
 ## Speech to text
 

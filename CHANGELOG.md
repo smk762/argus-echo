@@ -9,6 +9,10 @@
   server listening on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` set and loopback; otherwise the routes
   stay closed (`503`) until `ECHO_CLONE_TOKENS` names a consumer. Compose no longer passes
   `ECHO_CLONE_INSECURE` through: it can't apply in a container.
+- **A Grok voice is its owner's.** Grok's `DELETE /clones/{voice_id}` took any consumer's token, so one consumer
+  could delete a voice another made. Grok now records the consumer that made each voice through `/clone-voice` in
+  `GROK_DATA_DIR/owners.json` and answers `404` to every other caller on `DELETE`, under a lock, as Miso, XTTS and
+  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release) stays open.
 
 ## [0.4.0] - 2026-12-14
 
