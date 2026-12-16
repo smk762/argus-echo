@@ -17,7 +17,10 @@ unless the name ends in `_MS`.
 Under Docker Compose the container always listens on `8031`. `compose.yaml`
 publishes it as `${ECHO_BIND:-127.0.0.1}:${MISO_PORT:-8140}`, so on the host
 `MISO_PORT` is the published port and `ECHO_BIND` the address it listens on. Because the server cannot see the
-published address, set `MISO_PUBLIC_URL` (see [Storage](#storage)).
+published address, set `MISO_PUBLIC_URL` (see [Storage](#storage)). For the same reason the
+`ARGUS_ADMIN_INSECURE` opt-out (see [Admin](#admin)) cannot check `ECHO_BIND`: it reads `ARGUS_PUBLISHED_BIND`
+instead, which compose never sets and which describes a server started by hand. So the opt-out never applies
+under compose, whatever `ECHO_BIND` is: set `ARGUS_ADMIN_TOKEN` there.
 
 [engines/miso/generator.py](../engines/miso/generator.py) reads a few more:
 
@@ -94,7 +97,7 @@ on for the full 30 s.
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
 | `UVICORN_HOST` | `0.0.0.0` | The address the server listens on |
-| `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. Never in a container |
+| `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. `ARGUS_PUBLISHED_BIND` is argus-cortex's name for the address you publish a hand-started server on; it is not compose's `ECHO_BIND`, which the guard never reads. Compose passes neither variable and the container listens on every interface, so the opt-out never applies in a container, whatever `ECHO_BIND` is |
 
 ## Idle lifecycle
 
