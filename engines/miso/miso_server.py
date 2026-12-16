@@ -132,7 +132,6 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
 
-import logging
 
 import structlog
 
@@ -145,14 +144,18 @@ _structlog_get_logger = structlog.get_logger
 
 
 def _call_with_name(fn, args, kwargs):
-    name = args[0] if args and isinstance(args[0], str) else None
+    # Choose the calling convention from fn's signature, then call it once: a TypeError raised inside fn is a real
+    # error and propagates (never swapped for a fallback logger).
+    import inspect
+
+    call_args = (args[0],) if args and isinstance(args[0], str) else ()
     try:
-        return fn(name, **kwargs) if name is not None else fn(**kwargs)
-    except TypeError:
-        try:
-            return fn(name) if name is not None else fn()
-        except TypeError:
-            return logging.getLogger(name)
+        inspect.signature(fn).bind(*call_args, **kwargs)
+    except ValueError:  # no signature to read (some builtins): pass the keywords as given
+        pass
+    except TypeError:  # fn doesn't take the keywords: forward only the name
+        kwargs = {}
+    return fn(*call_args, **kwargs)
 
 
 def _tolerant_get_logger(*args, **kwargs):
