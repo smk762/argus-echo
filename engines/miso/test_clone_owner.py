@@ -215,3 +215,26 @@ class CloneOwnerTest(_LocalStorageCase):
             self.assertNotIn(key, srv._clone_cache)
             self.assertEqual(self.download(COMPOSER, "alice").status_code, 404)
             self.assertEqual(self.download(MASK, "alice").status_code, 200)
+
+    def speak(self, path, token, cid="alice"):
+        return self.client.post(path, json={"text": "hello", "voice_clone_id": cid}, headers=self.auth(token))
+
+    def test_only_the_owner_synthesises_in_an_owned_clones_voice(self):
+        # /synthesise and /synthesise/stream speak in an owned clone's voice only for its owner's bearer; anyone else
+        # gets the answer a missing clone gets. A clone with no recorded owner stays open to every caller.
+        self.own("alice")
+        self.own("bob", "-")
+        reached = ValueError("reached generation")
+        with (
+            mock.patch.object(srv._mgr, "ensure_ready", mock.AsyncMock()),
+            mock.patch.object(srv, "_prepare_generation", side_effect=reached),
+        ):
+            for path in ("/synthesise", "/synthesise/stream"):
+                with self.subTest(path=path):
+                    for token in (None, COMPOSER, "not-a-token-0123456789"):
+                        r = self.speak(path, token)
+                        self.assertEqual(r.status_code, 422, r.text)
+                        self.assertEqual(r.json()["error"], "Voice clone not found: alice")
+                    self.assertEqual(self.speak(path, None, "voice_clones/alice/prompt.pt").status_code, 422)
+                    self.assertEqual(self.speak(path, MASK).json()["error"], "reached generation")
+                    self.assertEqual(self.speak(path, None, "bob").json()["error"], "reached generation")

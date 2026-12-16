@@ -2109,14 +2109,43 @@ def _load_failed_response(exc: BaseException) -> JSONResponse:
     return JSONResponse(status_code=503, content={"error": f"Model load failed: {exc}"})
 
 
+def _bearer_consumer(header: str | None) -> str | None:
+    """The ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
+    Every token is compared, so the time taken doesn't say which one matched."""
+    consumer = None
+    for name, token in _clone_tokens():
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    return consumer
+
+
+def _clone_refused(clone_id: str | None, header: str | None) -> JSONResponse | None:
+    """Refuse synthesis in an owned clone's voice to every caller but its owner (docs/api.md#clone-owners): the
+    owner's ECHO_CLONE_TOKENS bearer is required. The answer is the one a missing clone gets (422 "not found"), so
+    it doesn't say the clone exists. A clone with no recorded owner stays open to every caller."""
+    if not clone_id:
+        return None
+    try:
+        companion_id = _clone_prompt_key(clone_id).split("/")[1]
+    except ValueError as exc:
+        return JSONResponse(status_code=422, content={"error": str(exc)})
+    if _owned_by_another(companion_id, _bearer_consumer(header)):
+        logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+        return JSONResponse(status_code=422, content={"error": f"Voice clone not found: {clone_id}"})
+    return None
+
+
 @app.post("/synthesise")
-async def synthesise(req: SynthesiseRequest):
+async def synthesise(req: SynthesiseRequest, request: Request = None):
     """Generate speech, store the WAV, return its URL (XTTS-compatible shape)."""
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
     if not (req.text or "").strip():
         return JSONResponse(status_code=422, content={"error": "text is required"})
     if (refused := _language_refused(req.language)) is not None:
+        return refused
+    auth = request.headers.get("authorization") if request is not None else None
+    if (refused := await asyncio.to_thread(_clone_refused, req.voice_clone_id, auth)) is not None:
         return refused
 
     # In flight from here until run_locked() owns the GPU lock: the idle
@@ -2189,7 +2218,7 @@ class StreamAborted(RuntimeError):
 
 
 @app.post("/synthesise/stream")
-async def synthesise_stream(req: SynthesiseRequest):
+async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM (pcm_f32le) with low first-byte latency.
 
     Instead of decoding the whole clip up front, Mimi frames are decoded
@@ -2219,6 +2248,9 @@ async def synthesise_stream(req: SynthesiseRequest):
     if not (req.text or "").strip():
         return JSONResponse(status_code=422, content={"error": "text is required"})
     if (refused := _language_refused(req.language)) is not None:
+        return refused
+    auth = request.headers.get("authorization") if request is not None else None
+    if (refused := await asyncio.to_thread(_clone_refused, req.voice_clone_id, auth)) is not None:
         return refused
 
     # In flight until run_locked() owns the GPU lock (see /synthesise).
