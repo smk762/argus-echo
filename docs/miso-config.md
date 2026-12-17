@@ -11,8 +11,15 @@ unless the name ends in `_MS`.
 | --- | --- | --- |
 | `MISO_MODEL` | `MisoLabs/MisoTTS` | Hugging Face repo id or local path passed to `load_miso_8b` |
 | `MISO_DEVICE` | `cuda` | `cuda` (or `cuda:N`) or `cpu` |
-| `MISO_PORT` | `8034` | Listen port when started with `python miso_server.py`. Also used in the fallback `audio_url` |
+| `MISO_PORT` | `8034` standalone, `8140` under compose (see below) | Standalone: listen port when started with `python miso_server.py`, also used in the fallback `audio_url`. Under compose: the host port published for the container's `8031` |
 | `MISO_PRELOAD` | `0` | `1` loads the model at startup; otherwise the first request loads it |
+
+`MISO_PORT` means two different things by mode, so the defaults differ:
+
+| Mode | Listens on | `MISO_PORT` default | Clients reach Miso at |
+| --- | --- | --- | --- |
+| Standalone (`python miso_server.py`) | `MISO_PORT` | `8034` | `http://<host>:8034` |
+| Docker Compose | `8031` in the container, always | `8140` (host side) | `http://<host>:8140`; on the compose network, `http://miso:8031` |
 
 Under Docker Compose the container always listens on `8031`. `compose.yaml`
 publishes it as `${ECHO_BIND:-127.0.0.1}:${MISO_PORT:-8140}`, so on the host
@@ -139,7 +146,7 @@ One generation holds the GPU at a time.
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
 | `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
-| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>`. If both are empty the server uses the IP its hostname resolves to |
+| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty the server uses the IP its hostname resolves to |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
 default to a MinIO on `localhost`, which suits a quick local test only. The
