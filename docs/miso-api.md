@@ -55,7 +55,7 @@ Request (`application/json`):
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `text` | string | required | English only |
-| `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id` |
+| `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id`. An owned clone speaks only for its owner: send `Authorization: Bearer <token>` with the owner's `ECHO_CLONE_TOKENS` token. Anyone else gets the `422 Voice clone not found` a missing clone gets ([owners](api.md#clone-owners)); a clone with no recorded owner is open to every caller |
 | `speaker` | string | `null` | Integer speaker id as a string (`"0"`, `"1"`). Ignored when `voice_clone_id` is set. Default `MISO_DEFAULT_SPEAKER` |
 | `temperature` | number | `null` | Clamped to 0.1–1.5. Order of precedence: request, then the clone's `meta.json`, then `MISO_TEMPERATURE` |
 | `topk` | integer | `null` | At least 1 (0 or negative is 422). Above 200 is clamped to 200; the sampler also clamps to the codebook size. Same precedence, falling back to `MISO_TOPK` |
@@ -383,8 +383,9 @@ These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
 opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The clone routes
 (`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
 `DELETE /clones/{companion_id}`) need a named consumer's token from
-`ECHO_CLONE_TOKENS` and are closed (503) while none is configured; no other
-route has authentication: see [Security](api.md#security).
+`ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
+(`/synthesise`, `/synthesise/stream`) in an owned clone's voice needs its owner's token
+([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
 
 | Route | Effect | Response |
 | --- | --- | --- |

@@ -39,8 +39,8 @@ Each engine serves one delete route, `DELETE /clones/{id}`; there are no aliases
 `companion_id` on Miso, XTTS-v2 and Qwen3-TTS. On Grok it is `{voice_id}`, which is xAI's own id for the custom
 voice (the engine's `companion_id` for that clone, and the `voice_clone_id` to synthesise with). Grok forwards the
 delete to xAI's `DELETE /v1/custom-voices/{voice_id}`; that is xAI's API, not a route the engine serves, so a client
-calls only `DELETE /clones/{id}`. Grok's delete needs a consumer token like the other engines' (see
-[Security](#security)).
+calls only `DELETE /clones/{id}`. Grok's delete needs a consumer token like the other engines', but Grok records
+no owner, so any consumer's token deletes any custom voice of the operator's xAI team (see [Security](#security)).
 
 Every engine listens on `8031` inside its container. [compose.yaml](../compose.yaml) publishes Miso on `8140`,
 XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `8145`.
@@ -395,11 +395,18 @@ compare checkpoints fairly clone the reference under each.
   `ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them, and only on a loopback bind:
   the server listens on loopback (`UVICORN_HOST`; unset is every interface) and `ARGUS_PUBLISHED_BIND` is set and
   loopback, as for `ARGUS_ADMIN_INSECURE`, so it never opens them in a container. Their clones then have
-  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. Only a clone's owner may download, replace or delete it
-  ([Clone owners](#clone-owners)).
+  `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. On Miso, XTTS and Qwen only a clone's owner may download,
+  replace or delete it ([Clone owners](#clone-owners)).
+- **Grok does not check ownership.** It keeps no metadata, so it records no owner: any named consumer's token may
+  `DELETE /clones/{voice_id}` any custom voice of the operator's xAI team, including one another consumer made.
+  Give `ECHO_CLONE_TOKENS` on a Grok engine only to consumers trusted with every voice of that team.
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
-- **No other route is authenticated**: synthesis on Miso, XTTS and Qwen, `GET /clones` (a clone's id, name, owner and metadata, which the
-  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach those can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
+- **Miso speaks in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
+  with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
+  included, gets the `422 Voice clone not found` a missing clone gets ([Clone owners](#clone-owners)).
+- **No other route is authenticated**: synthesis on XTTS and Qwen, Miso synthesis without a clone or with an unowned
+  one, `GET /clones` (a clone's id, name, owner and metadata, which the
+  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach XTTS or Qwen can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
   defaults to `127.0.0.1`, so by default only the host itself reaches them. Widen it only to a trusted network, or
   put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
   another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
@@ -421,11 +428,13 @@ not. Nothing is written, and the owner stays. "Another caller" includes an anony
 `ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
 before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
 importing it records the caller as its owner. The check runs under the clone's write lock, so it holds for the
-write it guards. Grok keeps no clone archive, so it records the consumer that made each voice through
-`/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}` answers `404` to every other caller
-under the same rule (a voice made in the xAI console has no owner and stays open). xAI assigns every new voice its
-own id, so Grok's `/clone-voice` never overwrites one. Unchanged for now: `GET /clones` lists every clone and
-synthesis takes any `voice_clone_id`. A per-user login (argus-cortex#327) revisits these.
+write it guards. On Miso, synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs the owner's bearer too;
+anyone else gets `422 Voice clone not found`, as for a missing clone. Grok keeps no clone archive, so it records the
+consumer that made each voice through `/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}`
+answers `404` to every other caller under the same rule (a voice made in the xAI console has no owner and stays open).
+xAI assigns every new voice its own id, so Grok's `/clone-voice` never overwrites one. Unchanged for now: `GET /clones`
+lists every clone, and XTTS, Qwen and Grok synthesis take any `voice_clone_id`. A per-user login (argus-cortex#327)
+revisits these.
 
 ## Speech to text
 
