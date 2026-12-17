@@ -183,7 +183,7 @@ def test_slug_id_makes_a_valid_companion_id_and_leaves_one_alone_in_every_engine
 @given(data=st.one_of(malformed_prompts(), prompt_files()))
 @example(data=(5000).to_bytes(8, "little") + b"[" * 5000)  # nested past the JSON parser's recursion limit
 @example(data=(2).to_bytes(8, "little") + b"{}")
-@example(data=(22).to_bytes(8, "little") + b'{"__metadata__":{"a":1}}')
+@example(data=(24).to_bytes(8, "little") + b'{"__metadata__":{"a":1}}')  # the header length is the payload's 24 bytes
 def test_safetensors_metadata_is_a_string_map_or_value_error_in_every_engine(data):
     answers = {engine: _outcome(read, data) for engine, read in _copies("_safetensors_metadata").items()}
     for kind, metadata in answers.values():
