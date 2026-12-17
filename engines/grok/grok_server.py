@@ -995,7 +995,7 @@ def _write_owners(owners: dict[str, str]) -> None:
     tmp.replace(_owners_path())
 
 
-@app.post("/clone-voice")
+@app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     consumer: str | None = Depends(_clone_consumer),
     audio: list[UploadFile] = File(...),
@@ -1052,7 +1052,7 @@ async def clone_voice(
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
 
-@app.delete("/clones/{voice_id}")
+@app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_consumer)):
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
