@@ -1,5 +1,6 @@
 """Synthesis (xAI bills every utterance) and the clone routes that create or delete a stored voice take a named consumer's token from
-ECHO_CLONE_TOKENS (`consumer:token` pairs): closed (503) while none is configured unless ECHO_CLONE_INSECURE=1, 401
+ECHO_CLONE_TOKENS (`consumer:token` pairs): closed (503) while none is configured unless an opt-in opens them (ECHO_CLONE_INSECURE=1 the clone routes,
+GROK_SYNTHESIS_INSECURE=1 synthesis; loopback only), 401
 for a missing or unknown token, and the consumer's name (never the token) is logged. docs/api.md#security."""
 
 import os
@@ -49,6 +50,7 @@ def test_clone_routes_are_closed_while_no_consumer_token_is_configured(monkeypat
     monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
     for insecure in ("", "0", "no"):
         monkeypatch.setenv("ECHO_CLONE_INSECURE", insecure)
+        monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", insecure)
         for route in ROUTES:
             assert _call(client, route).status_code == 503, (insecure, route)
             assert _call(client, route, _bearer(MASK)).status_code == 503, (insecure, route)
@@ -57,6 +59,7 @@ def test_clone_routes_are_closed_while_no_consumer_token_is_configured(monkeypat
 def test_the_insecure_opt_in_opens_them_while_no_token_is_configured(monkeypatch, client):
     monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
     monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "1")
     for route in ROUTES:
         assert _call(client, route).status_code == OPEN_STATUS[route], route
 
@@ -66,6 +69,7 @@ def test_the_insecure_opt_in_counts_only_on_a_loopback_bind(monkeypatch, client)
     # ARGUS_ADMIN_INSECURE, it now needs the server listening on loopback and published on loopback.
     monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
     monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "1")
     for listen, published in (("0.0.0.0", "127.0.0.1"), ("127.0.0.1", ""), ("127.0.0.1", "0.0.0.0"), ("", "")):
         monkeypatch.setenv("UVICORN_HOST", listen)
         monkeypatch.setenv("ARGUS_PUBLISHED_BIND", published)
@@ -79,7 +83,8 @@ def test_the_insecure_opt_in_counts_only_on_a_loopback_bind(monkeypatch, client)
 
 def test_each_named_consumer_gets_in_and_nobody_else(monkeypatch, client):
     monkeypatch.setenv("ECHO_CLONE_TOKENS", TOKENS)
-    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")  # a configured token wins over the opt-in
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")  # a configured token wins over the opt-ins
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "1")
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "admin-token-0123456789abcdef")
     for route in ROUTES:
         r = _call(client, route)
@@ -115,3 +120,25 @@ def test_malformed_and_duplicate_entries_are_skipped_without_echoing_them(monkey
     skipped = sorted(e["entry"] for e in logs if e["event"] == "clone_token_entry_skipped")
     assert skipped == [1, 2, 3, 5]
     assert MASK not in repr(logs)
+
+
+def test_the_clone_opt_in_does_not_open_billed_synthesis(monkeypatch, client):
+    # ECHO_CLONE_INSECURE is named for cloning, but it also opened /synthesise and /synthesise/stream, which xAI bills
+    # to the operator. Synthesis has its own opt-out, GROK_SYNTHESIS_INSECURE, and each opens only its own routes.
+    monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
+    synthesis = [r for r in ROUTES if r[1].startswith("/synthesise")]
+    clone = [r for r in ROUTES if r not in synthesis]
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "")
+    for route in synthesis:
+        assert _call(client, route).status_code == 503, route
+    for route in clone:
+        assert _call(client, route).status_code == OPEN_STATUS[route], route
+    assert client.get("/health").json()["synthesis_token_required"] is True
+    monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "1")
+    for route in synthesis:
+        assert _call(client, route).status_code == OPEN_STATUS[route], route
+    for route in clone:
+        assert _call(client, route).status_code == 503, route
+    assert client.get("/health").json()["synthesis_token_required"] is False

@@ -97,10 +97,10 @@ def test_health_is_resident_and_service_health_and_advertises_tts(xai, client):
 def test_health_says_whether_synthesis_needs_a_token_and_the_default_daily_budget(xai, client, monkeypatch):
     assert gs.DAILY_CHARS == 250_000  # no GROK_DAILY_CHARS in the test environment: the default
     assert client.get("/health").json()["daily_chars"]["limit"] == 250_000
-    assert client.get("/health").json()["synthesis_token_required"] is False  # conftest's ECHO_CLONE_INSECURE=1
-    monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    assert client.get("/health").json()["synthesis_token_required"] is False  # conftest's GROK_SYNTHESIS_INSECURE=1
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "")
     assert client.get("/health").json()["synthesis_token_required"] is True
-    monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "1")
     monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
     assert client.get("/health").json()["synthesis_token_required"] is True  # a configured token wins
 
@@ -463,6 +463,7 @@ def test_delete_takes_any_2xx_as_done(xai, client):
 def test_a_body_over_the_cap_is_413_before_the_token_check(xai, client, monkeypatch, path):
     # FastAPI reads a body before the token dependency runs: the cap stops it first, declared or streamed.
     monkeypatch.setenv("ECHO_CLONE_INSECURE", "")
+    monkeypatch.setenv("GROK_SYNTHESIS_INSECURE", "")
     monkeypatch.setenv("ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef")
     monkeypatch.setattr(gs, "_FORM_SLACK", 0)
     monkeypatch.setattr(gs, "MAX_CLIP_BYTES", 64)

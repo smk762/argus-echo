@@ -621,7 +621,11 @@ def test_groks_synthesis_routes_take_the_consumer_token() -> None:
     # xAI bills every utterance to the operator, so Grok's synthesis is closed to callers nobody named (#140).
     source = (ENGINES / "grok/grok_server.py").read_text()
     for route in ("/synthesise", "/synthesise/stream"):
-        assert f'@app.post("{route}", dependencies=[Depends(_clone_consumer)])' in source, route
+        assert f'@app.post("{route}", dependencies=[Depends(_synthesis_consumer)])' in source, route
+    # _synthesis_consumer hands a configured token to the clone routes' check, and has its own opt-out: the clone
+    # routes' ECHO_CLONE_INSECURE must never open billed synthesis.
+    guard = source[source.index("async def _synthesis_consumer") :].split("\n\n\n", 1)[0]
+    assert "_clone_consumer(conn)" in guard and "_clone_insecure" not in guard
 
 
 def test_the_clone_route_scan_bites() -> None:

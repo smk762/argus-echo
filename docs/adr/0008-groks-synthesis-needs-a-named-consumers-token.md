@@ -39,9 +39,11 @@ For the budget default (#139): keep 1,000,000, lower it, or `0`. The owner chose
 
 ## Decision
 
-- On Grok, `POST /synthesise` and `POST /synthesise/stream` take the clone routes' guard: a bearer token from
-  `ECHO_CLONE_TOKENS`, `401` without one, `503` while none is configured unless `ECHO_CLONE_INSECURE=1`. `/health`
-  reports `synthesis_token_required`. `engines/grok/tests/test_clone_auth.py` and
+- On Grok, `POST /synthesise` and `POST /synthesise/stream` take the clone routes' named consumer tokens: a bearer
+  token from `ECHO_CLONE_TOKENS`, `401` without one, `503` while none is configured unless
+  `GROK_SYNTHESIS_INSECURE=1` (loopback only, like `ECHO_CLONE_INSECURE`). `ECHO_CLONE_INSECURE`, named for cloning,
+  never opens synthesis: an operator who sets it to try cloning locally must not also open billed synthesis
+  (amended 2026-12-17). `/health` reports `synthesis_token_required`. `engines/grok/tests/test_clone_auth.py` and
   `tests/test_repo_rules.py::test_groks_synthesis_routes_take_the_consumer_token` enforce it.
 - Synthesis on Miso, XTTS and Qwen stays open. docs/api.md says how Grok differs.
 - `GROK_DAILY_CHARS` defaults to 250,000 characters a UTC day (about $3.75), still one total for the engine.
@@ -55,7 +57,8 @@ For the budget default (#139): keep 1,000,000, lower it, or `0`. The owner chose
 - Bad: this narrows ADR-0007. A client that switches its TTS URL to Grok must also send a token; argus-mask,
   agent-composer and the Wyoming bridge each need one.
 - Bad: one variable, `ECHO_CLONE_TOKENS`, now opens both cloning and Grok's synthesis for a consumer; its name says
-  only the first.
+  only the first. The development opt-outs are separate: `ECHO_CLONE_INSECURE` for cloning,
+  `GROK_SYNTHESIS_INSECURE` for Grok's synthesis.
 - Bad: a compose deployment that relied on `ARGUS_ADMIN_INSECURE=1` must set `ARGUS_ADMIN_TOKEN`.
 - Gap: the budget is per engine, not per consumer, and is kept in memory (#139).
 
