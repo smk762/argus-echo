@@ -8,6 +8,7 @@ import subprocess
 import sys
 import wave
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -749,3 +750,121 @@ def test_a_stream_xai_cuts_after_the_200_is_aborted_not_ended_cleanly(xai):
     assert len(raised) == 1 and "StreamAborted" in repr(raised[0])
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
     assert tracked.closed
+
+
+# ── voice ids and stored media names ─────────────────────────────────────────
+# Attack strings the unanchored patterns would accept as a prefix. fullmatch already
+# rejects them; match/search must too, and none of them may reach xAI or the filesystem.
+
+_ATTACK_VOICE_IDS = ("abc/../../x", "abc?x=1", "abc\n")
+_MEDIA_STEM = "ab" * 16 + ".wav"  # 32 hex chars + .wav
+
+
+def test_voice_id_regex_rejects_a_prefix_of_an_attack():
+    for voice_id in _ATTACK_VOICE_IDS:
+        assert gs._VOICE_ID_RE.fullmatch(voice_id) is None
+        assert gs._VOICE_ID_RE.match(voice_id) is None, voice_id
+        assert gs._VOICE_ID_RE.search(voice_id) is None, voice_id
+    assert gs._VOICE_ID_RE.fullmatch("eve")
+    assert gs._VOICE_ID_RE.fullmatch("nlbqfwie")
+    assert gs._VOICE_ID_RE.fullmatch("a" * 64)
+
+
+def test_media_name_regex_rejects_a_prefix_of_an_attack():
+    attacks = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+    for name in attacks:
+        assert gs._MEDIA_NAME_RE.fullmatch(name) is None
+        assert gs._MEDIA_NAME_RE.match(name) is None, name
+        assert gs._MEDIA_NAME_RE.search(name) is None, name
+    assert gs._MEDIA_NAME_RE.fullmatch(_MEDIA_STEM)
+
+
+def test_attack_voice_ids_are_rejected_before_xai(xai, client):
+    for voice_id in _ATTACK_VOICE_IDS:
+        deleted = client.delete("/clones/" + quote(voice_id, safe=""))
+        assert 400 <= deleted.status_code < 500, (voice_id, deleted.status_code, deleted.text)
+        cloned = client.post(
+            "/clone-voice",
+            data={"companion_id": voice_id},
+            files={"audio": ("a.wav", b"RIFF", "audio/wav")},
+        )
+        assert cloned.status_code == 422, (voice_id, cloned.status_code, cloned.text)
+        for field in ("speaker", "voice_clone_id"):
+            for path in ("/synthesise", "/synthesise/stream"):
+                before = len(xai.seen)
+                spoken = client.post(path, json={"text": "hi", field: voice_id})
+                # An unknown voice is also 422, so the status alone does not prove xAI was not called.
+                assert spoken.status_code == 422, (path, field, voice_id, spoken.status_code, spoken.text)
+                assert len(xai.seen) == before, (path, field, voice_id)
+    assert xai.seen == []
+
+
+def test_a_valid_voice_id_is_still_deleted_and_spoken(xai, client):
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.delete("/clones/nlbqfwie").status_code == 200
+    assert xai.seen[0].url.raw_path == b"/v1/custom-voices/nlbqfwie"
+    spoken = client.post("/synthesise", json={"text": "hi", "speaker": "eve"})
+    assert spoken.status_code == 200
+    assert xai.bodies("/v1/tts")[-1]["voice_id"] == "eve"
+
+
+def test_delete_quotes_a_voice_id_before_it_can_retarget_xai(xai, monkeypatch):
+    # Validation already blocks these. With that check forced open, the path must still be quoted:
+    # an unquoted slash collapses to another xAI path, and an unquoted `?` becomes the query string.
+    # re.Pattern.fullmatch is read-only, so the whole pattern object is replaced.
+    class _AcceptAny:
+        @staticmethod
+        def fullmatch(_value: str) -> object:
+            return object()
+
+    monkeypatch.setattr(gs, "_VOICE_ID_RE", _AcceptAny())
+    for voice_id in _ATTACK_VOICE_IDS:
+        xai.seen.clear()
+        with pytest.raises(gs.ApiError):
+            asyncio.run(gs.delete_clone(voice_id))
+        assert xai.seen, voice_id
+        request = xai.seen[0]
+        assert request.url.raw_path == b"/v1/custom-voices/" + quote(voice_id, safe="").encode(), request.url.raw_path
+        assert request.url.query == b""
+
+
+def test_attack_media_keys_are_not_read(xai, client, tmp_path):
+    assert tmp_path == gs.DATA_DIR
+    (tmp_path / _MEDIA_STEM).write_bytes(b"RIFF-OK")
+    (tmp_path / (_MEDIA_STEM + ".bak")).write_bytes(b"BAK-SECRET")
+    (tmp_path / (_MEDIA_STEM + "\n")).write_bytes(b"NL-SECRET")
+    sentinel = tmp_path.parent / f"passwd-{tmp_path.name}"
+    sentinel.write_bytes(b"PASSWD-SECRET")
+    assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
+    keys = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+    for key in keys:
+        response = client.get("/media/" + quote(key, safe=""))
+        assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
+        assert b"BAK-SECRET" not in response.content
+        assert b"NL-SECRET" not in response.content
+        assert b"PASSWD-SECRET" not in response.content
+    literal = client.get("/media/" + _MEDIA_STEM + "/../../etc/passwd")
+    assert literal.status_code == 404
+    assert b"PASSWD-SECRET" not in literal.content
+    assert xai.seen == []
+
+
+def test_media_does_not_follow_a_symlink_outside_the_media_dir(xai, client, tmp_path):
+    secret = tmp_path.parent / f"linked-{tmp_path.name}.txt"
+    secret.write_bytes(b"LINK-SECRET")
+    link = tmp_path / ("cd" * 16 + ".wav")
+    link.symlink_to(secret)
+    response = client.get("/media/" + link.name)
+    assert response.status_code == 404
+    assert b"LINK-SECRET" not in response.content
+
+
+def test_media_does_not_open_a_resolved_path_outside_the_media_dir(xai, client, tmp_path, monkeypatch):
+    secret = tmp_path.parent / f"outside-{tmp_path.name}.txt"
+    secret.write_bytes(b"OUTSIDE-SECRET")
+    monkeypatch.setattr(gs, "safe_join", lambda *_args, **_kwargs: secret)
+    response = client.get("/media/" + _MEDIA_STEM)
+    assert response.status_code == 404
+    assert b"OUTSIDE-SECRET" not in response.content
+    assert secret.read_bytes() == b"OUTSIDE-SECRET"
