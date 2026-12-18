@@ -844,9 +844,44 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
         assert b"BAK-SECRET" not in response.content
         assert b"NL-SECRET" not in response.content
         assert b"PASSWD-SECRET" not in response.content
-    literal = client.get("/media/" + _MEDIA_STEM + "/../../etc/passwd")
-    assert literal.status_code == 404
-    assert b"PASSWD-SECRET" not in literal.content
+    # httpx collapses an unencoded "/media/<stem>/../../etc/passwd" to "/etc/passwd"
+    # before send, so client.get never reaches media() and a 404 would pass even if the
+    # handler joined those segments. Percent-encoded dots are not dot-segments; deliver
+    # them as raw ASGI path bytes (one segment, so /media/{name} matches) and require the
+    # handler's body, not the router's.
+    sent: list[dict] = []
+    raw_path = "/media/" + quote(_MEDIA_STEM + "/../../etc/passwd", safe="").replace(".", "%2E")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": raw_path,
+        "raw_path": raw_path.encode("ascii"),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        await gs.app(scope, receive, send)
+
+    asyncio.run(run())
+    assert sent[0]["status"] == 404, sent
+    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+    assert json.loads(body) == {"error": "not found"}
+    assert b"PASSWD-SECRET" not in body
+    assert b"BAK-SECRET" not in body
+    assert b"NL-SECRET" not in body
     assert xai.seen == []
 
 
