@@ -809,6 +809,17 @@ def test_a_valid_voice_id_is_still_deleted_and_spoken(xai, client):
     assert xai.bodies("/v1/tts")[-1]["voice_id"] == "eve"
 
 
+def test_custom_voice_path_rejects_dot_segments_before_quoting():
+    # quote(safe="") leaves ".". DELETE /clones/{voice_id} forwards that id into
+    # _custom_voice_path; httpx would then remove "." / ".." and send the key elsewhere.
+    for voice_id in ("", ".", ".."):
+        with pytest.raises(gs.ApiError) as caught:
+            gs._custom_voice_path(voice_id)
+        assert caught.value.status == 422, voice_id
+    assert gs._custom_voice_path("nlbqfwie") == "/custom-voices/nlbqfwie"
+    assert gs._custom_voice_path("eve") == "/custom-voices/eve"
+
+
 def test_delete_quotes_a_voice_id_before_it_can_retarget_xai(xai, monkeypatch):
     # Validation already blocks these. With that check forced open, the path must still be quoted:
     # an unquoted slash collapses to another xAI path, and an unquoted `?` becomes the query string.

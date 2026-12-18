@@ -1021,7 +1021,14 @@ async def clone_voice(
 
 
 def _custom_voice_path(voice_id: str) -> str:
-    """xAI path for one custom voice. Quoted so a slash, ``?`` or newline cannot retarget the request."""
+    """xAI path for one custom voice.
+
+    Quoted so a slash, ``?`` or newline cannot retarget the request. ``quote`` leaves ``.``
+    unencoded, and httpx removes ``.`` and ``..`` as dot-segments, so an id that is empty or
+    otherwise not one safe segment is rejected before the path is built.
+    """
+    if not _VOICE_ID_RE.fullmatch(voice_id):
+        raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
     return "/custom-voices/" + quote(voice_id, safe="")
 
 
