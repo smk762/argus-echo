@@ -91,12 +91,30 @@ class SampleTopkBoundsTest(unittest.TestCase):
         self.assertEqual(oversized.tolist(), full.tolist())
         self.assertTrue(0 <= oversized.item() < vocab)
 
-        for bad in (0, -3):
-            torch.manual_seed(1)
-            sample = models.sample_topk(logits, bad, 1.0)
-            torch.manual_seed(1)
-            only_max = models.sample_topk(logits, 1, 1.0)
-            self.assertEqual(sample.tolist(), only_max.tolist())
+    def test_nonpositive_topk_does_not_force_greedy(self):
+        """0 and negative disable top-k. 1 stays greedy. A k past the vocab is clamped, not a crash."""
+        logits = torch.tensor([[0.0, 0.5, 0.0, -0.5]])
+        vocab = logits.size(-1)
+        argmax = int(logits.argmax())
+
+        def draw(topk, seed):
+            torch.manual_seed(seed)
+            sample = models.sample_topk(logits, topk, 1.0)
+            token = int(sample.item())
+            self.assertTrue(0 <= token < vocab)
+            return token
+
+        self.assertEqual([draw(1, seed) for seed in range(8)], [argmax] * 8)
+
+        unfiltered = [draw(vocab, seed) for seed in range(32)]
+        self.assertTrue(any(token != argmax for token in unfiltered))
+        for disabled in (0, -1):
+            drawn = [draw(disabled, seed) for seed in range(32)]
+            # Filtering is off, so this is the full distribution, not argmax-only.
+            self.assertEqual(drawn, unfiltered)
+            self.assertNotEqual(set(drawn), {argmax})
+
+        self.assertEqual([draw(10_000, seed) for seed in range(8)], [draw(vocab, seed) for seed in range(8)])
 
 
 class BackboneConfigTest(unittest.TestCase):

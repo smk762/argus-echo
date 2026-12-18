@@ -3004,8 +3004,10 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
         raise ValueError("prompt.safetensors must contain a Miso clone (ref_audio)")
     if ref_audio.ndim < 1 or ref_audio.numel() == 0:
         raise ValueError("ref_audio is empty")
-    if ref_audio.is_complex():
-        raise ValueError("ref_audio must be real-valued")
+    # Integer and bool samples have no agreed scale (int16 full-scale is not 1.0).
+    # Refuse them, and complex, instead of casting and guessing the waveform.
+    if not ref_audio.is_floating_point():
+        raise ValueError(f"ref_audio must be floating-point (got {ref_audio.dtype})")
     speaker = _archive_int(metadata, "speaker", DEFAULT_SPEAKER)
     sample_rate = _archive_int(metadata, "sample_rate", SAMPLE_RATE)
     if sample_rate <= 0:
