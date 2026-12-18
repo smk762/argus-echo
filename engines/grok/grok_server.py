@@ -67,6 +67,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -177,9 +178,11 @@ HONOURED_FIELDS = [
 ]
 
 # A voice id the engine forwards into an xAI URL or body: xAI's ids are 8 lowercase characters, its built-in names
-# are words; nothing outside this reaches xAI.
-_VOICE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{32}\.wav")
+# are words; nothing outside this reaches xAI. `\A`/`\Z` (not `$`, which allows a trailing newline) so match,
+# search and fullmatch all require the whole string. Callers use fullmatch as well.
+_VOICE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+# A WAV this engine stored (uuid4().hex + ".wav"). Same anchors; the handler also confines the resolved path.
+_MEDIA_NAME_RE = re.compile(r"\A[0-9a-f]{32}\.wav\Z")
 
 
 class LanguageError(ValueError):
@@ -458,7 +461,8 @@ async def _slot() -> AsyncIterator[None]:
 
 
 def _voice(req: SynthesiseRequest) -> str:
-    voice = (req.voice_clone_id or req.speaker or DEFAULT_VOICE).strip()
+    # Not stripped: ``"abc\n".strip()`` is ``"abc"``, which would pass the check and be sent to xAI.
+    voice = req.voice_clone_id or req.speaker or DEFAULT_VOICE
     if not _VOICE_ID_RE.fullmatch(voice):
         raise ApiError(422, "voice_clone_id / speaker must match ^[A-Za-z0-9_-]{1,64}$")
     return voice
@@ -868,12 +872,18 @@ def _prune_media() -> None:
 @app.get("/media/{name}")
 async def media(name: str):
     try:
+        if not _MEDIA_NAME_RE.fullmatch(name):
+            raise PathRefused("media name: is not a safe name")
         path = safe_join(DATA_DIR, safe_name(name, pattern=_MEDIA_NAME_RE), label="media name")
+        root = Path(DATA_DIR).resolve()
+        resolved = path.resolve()
+        if resolved == root or not resolved.is_relative_to(root):
+            raise PathRefused("media name: is outside its root")
     except PathRefused:
         return JSONResponse(status_code=404, content={"error": "not found"})
-    if not path.is_file():
+    if not resolved.is_file():
         return JSONResponse(status_code=404, content={"error": "not found"})
-    return FileResponse(path, media_type="audio/wav")
+    return FileResponse(resolved, media_type="audio/wav")
 
 
 # ── Voices ────────────────────────────────────────────────────────────────────
@@ -1052,6 +1062,11 @@ async def clone_voice(
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
 
+def _custom_voice_path(voice_id: str) -> str:
+    """xAI path for one custom voice. Quoted so a slash, ``?`` or newline cannot retarget the request."""
+    return "/custom-voices/" + quote(voice_id, safe="")
+
+
 @app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_consumer)):
     if not _VOICE_ID_RE.fullmatch(voice_id):
@@ -1063,7 +1078,7 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
             logger.warning("grok_voice_delete_refused", voice_id=voice_id, consumer=consumer)
             raise ApiError(404, f"voice {voice_id!r} not found")
         try:
-            r = await _client().delete(f"/custom-voices/{voice_id}", headers=_auth())
+            r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
         except httpx.HTTPError as exc:
             raise _transport_error(exc) from None
         if not 200 <= r.status_code < 300:  # a 204 No Content is a delete done, not an error
