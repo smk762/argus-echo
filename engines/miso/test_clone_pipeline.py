@@ -690,6 +690,39 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
     def test_download_of_a_missing_clone_is_404(self):
         self.assertEqual(self.client.get("/clones/ghost/download").status_code, 404)
 
+    def test_non_floating_ref_audio_is_rejected(self):
+        """Integer and bool waveforms have no agreed scale; only floating-point ref_audio is imported."""
+        from safetensors.torch import save
+
+        rejected = (
+            torch.tensor([0, 1, -2], dtype=torch.int16),
+            torch.tensor([0, 1, 255], dtype=torch.uint8),
+            torch.tensor([False, True, False]),
+        )
+        for audio in rejected:
+            blob = save({"ref_audio": audio})
+            with self.assertRaisesRegex(ValueError, "floating-point"):
+                srv._prompt_from_safetensors(blob)
+            r = self._import(_zip({"prompt.safetensors": blob}), companion_id="bob")
+            self.assertEqual(r.status_code, 422, f"{audio.dtype}: {r.text}")
+            self.assertIn("floating-point", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+        # A complex tensor cannot be written by safetensors; the same check still refuses one.
+        real = save({"ref_audio": torch.zeros(4)})
+        with mock.patch("safetensors.torch.load", return_value={"ref_audio": torch.zeros(4, dtype=torch.complex64)}):
+            with self.assertRaisesRegex(ValueError, "floating-point"):
+                srv._prompt_from_safetensors(real)
+
+        for dtype, companion in ((torch.float32, "ok-f32"), (torch.float16, "ok-f16")):
+            audio = torch.tensor([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=dtype)
+            blob = save({"ref_audio": audio})
+            prompt = srv._prompt_from_safetensors(blob)
+            self.assertEqual(prompt["ref_audio"].dtype, torch.float32)
+            torch.testing.assert_close(prompt["ref_audio"], audio.to(torch.float32))
+            r = self._import(_zip({"prompt.safetensors": blob}), companion_id=companion)
+            self.assertEqual(r.status_code, 200, f"{dtype}: {r.text}")
+
 
 class ListClonesTest(_LocalStorageCase):
     def test_malformed_sidecars_do_not_break_the_listing(self):
