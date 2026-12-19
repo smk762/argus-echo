@@ -99,6 +99,19 @@ class SampleTopkBoundsTest(unittest.TestCase):
             self.assertEqual(sample.tolist(), only_max.tolist())
 
 
+class SampleTopkFiniteTest(unittest.TestCase):
+    def test_non_finite_logits_raise_before_sampling(self):
+        # A NaN logit compares false, so the mask used to keep it and the sampler
+        # received NaN probabilities. Reject non-finite logits at the source.
+        for dtype in (torch.float32, torch.float16):
+            base = torch.tensor([[1.0, 3.0, 0.5, -1.0]], dtype=dtype)
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                logits = base.clone()
+                logits[0, 1] = bad
+                with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
+                    models.sample_topk(logits, 2, 1.0)
+
+
 class BackboneConfigTest(unittest.TestCase):
     def test_no_attention_dropout(self):
         for name, build in models.FLAVORS.items():
