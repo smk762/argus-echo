@@ -1290,9 +1290,12 @@ def _fade_in(audio, start: int, fade_len: int):
 
     if fade_len <= 0 or start >= fade_len or audio.size == 0:
         return audio
-    end = min(fade_len, start + audio.size)
+    frames = audio.shape[0] if audio.ndim > 1 else audio.size
+    end = min(fade_len, start + frames)
     idx = np.arange(start, end, dtype=np.float64)
     gain = (0.5 - 0.5 * np.cos(np.pi * idx / fade_len)).astype(np.float32)
+    if audio.ndim > 1:
+        gain = gain[:, None]
     out = audio.copy()
     out[: end - start] *= gain
     return out
