@@ -1,9 +1,9 @@
 ---
-status: accepted
+status: superseded
 date: 2026-12-14
 deciders: [smk762]
 supersedes: []
-superseded-by: []
+superseded-by: [9]
 tags: [engines, hosted, security, api]
 ---
 
