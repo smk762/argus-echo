@@ -6,6 +6,7 @@ import ast
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,20 @@ def _install_commands(dockerfile: str, command: str) -> list[str]:
     return [line for line in joined.splitlines() if line.lstrip().startswith("RUN") and command in line]
 
 
+def _pin_lines(text: str) -> list[str]:
+    """A constraints file's requirement lines: full-line comments, trailing `# notes`, `\\` continuations and
+    `--hash` lines dropped (the pin on the line before a hash is still checked)."""
+    pins = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"\s+#.*$", "", line).rstrip("\\").strip()
+        if line and not line.startswith("--hash"):
+            pins.append(line)
+    return pins
+
+
 def test_every_image_install_is_pinned_to_exact_versions() -> None:
     # A revision must imply its library stack: an unconstrained install resolves whatever is newest at build time.
     for engine, (command, flag, constraints) in PINNED_IMAGES.items():
@@ -80,13 +95,28 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
         assert installs, f"{engine}: no `{command}` found"
         unpinned = [i for i in installs if flag not in i]
         assert unpinned == [], f"{engine}: install without {flag}: {unpinned}"
-        pins = [
-            line
-            for line in (ENGINES / engine / constraints).read_text().splitlines()
-            if line.strip() and not line.startswith("#")
-        ]
-        loose = [p for p in pins if not re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9.+!-]+", p.strip())]
+        pins = _pin_lines((ENGINES / engine / constraints).read_text())
+        loose = [p for p in pins if not re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9.+!-]+", p)]
         assert pins and loose == [], f"{engine}: {constraints} has entries that aren't exact pins: {loose}"
+
+
+def test_pin_check_accepts_indented_inline_and_hash_lines(tmp_path, monkeypatch) -> None:
+    # pip accepts indented comments, trailing `# notes` and hashed continuation lines; the pin check must too.
+    engine = tmp_path / "fake"
+    engine.mkdir()
+    (engine / "Dockerfile").write_text("RUN pip install -c /tmp/constraints.txt fastapi\n")
+    (engine / "constraints.txt").write_text(
+        "# header comment\n"
+        "    # indented comment\n"
+        "fastapi==0.110.0  # inline note\n"
+        "pydantic==2.7.1 \\\n"
+        "    --hash=sha256:0123456789abcdef\n"
+    )
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "ENGINES", tmp_path)
+    pinned = {"fake": ("pip install", "-c /tmp/constraints.txt", "constraints.txt")}
+    monkeypatch.setattr(module, "PINNED_IMAGES", pinned)
+    test_every_image_install_is_pinned_to_exact_versions()
 
 
 def test_no_image_pins_orjson_or_gradio() -> None:
