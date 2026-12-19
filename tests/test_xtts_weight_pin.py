@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import re
+from contextlib import redirect_stderr
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,3 +65,25 @@ def test_the_weight_verifier_rejects_a_substituted_file(tmp_path: Path) -> None:
     errors = verifier.verify(weights, pinned)
     assert len(errors) == 1 and errors[0].startswith("model.pth:")
     assert verifier.main(["--manifest", str(manifest), "--root", str(weights)]) == 1
+
+
+def test_conflicting_duplicate_manifest_pins_are_rejected(tmp_path: Path) -> None:
+    # A later line for the same filename used to overwrite the earlier pin. Put the
+    # conflicting digest first and the matching one last so, without the check, the
+    # CLI would accept the file.
+    verifier = _verifier()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    bodies = {name: f"bytes-of-{name}".encode() for name in WEIGHTS}
+    for name, body in bodies.items():
+        (weights / name).write_bytes(body)
+    real = {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()}
+    other = "ab" * 32
+    text = f"{other}  model.pth\n" + "".join(f"{real[name]}  {name}\n" for name in WEIGHTS)
+    manifest = tmp_path / "pin.sha256"
+    manifest.write_text(text)
+    captured = io.StringIO()
+    with redirect_stderr(captured):
+        code = verifier.main(["--manifest", str(manifest), "--root", str(weights)])
+    assert code == 1
+    assert "repeats model.pth" in captured.getvalue()
