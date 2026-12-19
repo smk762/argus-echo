@@ -248,6 +248,21 @@ TEMPERATURE_MAX = 1.5
 TOPK_MIN = 1
 TOPK_MAX = 200
 DEFAULT_SPEAKER = int(os.getenv("MISO_DEFAULT_SPEAKER", "0"))
+
+
+def _num_speakers_from_env() -> int:
+    """MISO_NUM_SPEAKERS is read once at import: a bad value stops startup rather than failing /speakers per request."""
+    raw = os.getenv("MISO_NUM_SPEAKERS", "2")
+    try:
+        n = int(raw)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise ValueError(f"MISO_NUM_SPEAKERS must be a non-negative integer, got {raw!r}")
+    return n
+
+
+NUM_SPEAKERS = _num_speakers_from_env()
 STREAM_CHUNK_MS = int(os.getenv("MISO_STREAM_CHUNK_MS", "240"))
 # Incremental decode granularity for /synthesise/stream. Each Miso frame is 80 ms
 # of audio; we decode the first few frames quickly for low first-byte latency,
@@ -3226,10 +3241,9 @@ async def list_speakers():
     """Miso is clone-first and has no named studio speakers; it uses integer
     speaker ids for multi-speaker dialogue. We advertise a couple so the UI's
     dropdown has sane built-ins; custom voices come from /clones."""
-    n = int(os.getenv("MISO_NUM_SPEAKERS", "2"))
     speakers = [
         {"id": str(i), "name": f"Speaker {i}", "language": "en", "languages": list(SUPPORTED_LANGS)}
-        for i in range(max(0, n))
+        for i in range(NUM_SPEAKERS)
     ]
     return {"speakers": speakers}
 
