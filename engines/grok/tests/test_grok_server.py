@@ -752,6 +752,30 @@ def test_a_stream_xai_cuts_after_the_200_is_aborted_not_ended_cleanly(xai):
     assert tracked.closed
 
 
+def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, monkeypatch):
+    # A voice made through /clone-voice is its creator's: another consumer's token must not delete it (#141).
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    xai.routes[("DELETE", "/v1/custom-voices/console1")] = httpx.Response(204)
+    r = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert r.status_code == 201
+    other = client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"})
+    assert other.status_code == 404
+    assert not any(req.method == "DELETE" for req in xai.seen)
+    # A voice with no recorded owner (made in the console) stays open to every consumer.
+    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {composer}"}).status_code == 200
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {mask}"}).status_code == 200
+    # Deleted: the owner record goes with it.
+    assert "nlbqfwie" not in gs._read_owners()
+
+
 # ── voice ids and stored media names ─────────────────────────────────────────
 # Attack strings the unanchored patterns would accept as a prefix. fullmatch already
 # rejects them; match/search must too, and none of them may reach xAI or the filesystem.
@@ -833,7 +857,7 @@ def test_delete_quotes_a_voice_id_before_it_can_retarget_xai(xai, monkeypatch):
     for voice_id in _ATTACK_VOICE_IDS:
         xai.seen.clear()
         with pytest.raises(gs.ApiError):
-            asyncio.run(gs.delete_clone(voice_id))
+            asyncio.run(gs.delete_clone(voice_id, consumer=None))
         assert xai.seen, voice_id
         request = xai.seen[0]
         assert request.url.raw_path == b"/v1/custom-voices/" + quote(voice_id, safe="").encode(), request.url.raw_path

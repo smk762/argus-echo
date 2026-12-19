@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import grok_server as SERVER  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-#: Grok keeps no clone archive, so it has no download or import route, and xAI keeps the voice: no owner is stored.
+#: Grok keeps no clone archive, so it has no download or import route. xAI keeps the voice; the engine records its
+#: owner in GROK_DATA_DIR/owners.json (test_grok_server.py checks the 404 to another consumer).
 ROUTES = (
     ("post", "/synthesise"),
     ("post", "/synthesise/stream"),
