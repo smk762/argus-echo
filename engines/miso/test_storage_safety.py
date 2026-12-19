@@ -4,6 +4,7 @@ a write survives a concurrent delete's pruning, and S3 has no default credential
 import os
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -66,6 +67,19 @@ class LocalStorageTest(unittest.TestCase):
         with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
             self.storage.put("generated/a.wav", b"data")
         self.assertEqual(self._all_files(), [])
+
+    def test_list_keys_keeps_real_keys_named_like_temp_files(self):
+        # Keys a client chooses through put() are listed; only put()'s own in-flight temp files are hidden.
+        self.storage.put("generated/report.tmp", b"a")
+        self.storage.put("generated/notes.tmp-draft", b"b")
+        self.storage.put("generated/a.wav", b"c")
+        leftover = f"generated/a.wav.tmp-{uuid.uuid4().hex}"
+        with open(os.path.join(self.root, leftover), "wb") as f:
+            f.write(b"partial")
+        self.assertEqual(
+            sorted(self.storage.list_keys("generated/")),
+            ["generated/a.wav", "generated/notes.tmp-draft", "generated/report.tmp"],
+        )
 
     def test_put_survives_a_delete_pruning_its_directory(self):
         real_makedirs = os.makedirs
