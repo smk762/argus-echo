@@ -98,6 +98,8 @@ _ENV_LANGS = [code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").sp
 SUPPORTED_LANGS = _ENV_LANGS or _XTTS_LANGS
 # The last list the engine's /health gave; kept when a later read fails (a 503 while loading).
 _HEALTH_LANGS: list[str] = []
+# Seconds to wait for /health when Describe reads the languages (it loads no model, so 2 s is ample).
+_LANGUAGE_TIMEOUT = 2.0
 
 
 def _attribution() -> Attribution:
@@ -121,7 +123,8 @@ async def _fetch_languages() -> list[str]:
     if _ENV_LANGS:
         return list(_ENV_LANGS)
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        # Describe waits on this read: a hung sidecar must fall back to the cached list quickly.
+        async with httpx.AsyncClient(timeout=_LANGUAGE_TIMEOUT) as client:
             resp = await client.get(f"{XTTS_URL}/health")
             resp.raise_for_status()
             body = resp.json()
