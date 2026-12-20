@@ -92,7 +92,28 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
 #: Leading distribution name on a constraints line. Version specifiers, extras and environment
 #: markers are not part of the name, so splitting on ``==`` is not enough to recognise it.
 _REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
+#: ``-e`` / ``--editable`` installs the requirement that follows. Other leading ``-`` lines are pip options.
+_EDITABLE_REQ = re.compile(r"^(?:-e|--editable)(?:[=\s]+)(?P<req>.+)$", re.IGNORECASE)
+#: ``#egg=name`` (or ``&egg=name``) on a VCS/URL requirement. Not a comment.
+_EGG_NAME = re.compile(r"[#&]egg=(?P<name>[A-Za-z0-9_.-]+)", re.IGNORECASE)
+#: PEP 508 direct reference on an editable line: the distribution is the name before ``@``.
+_NAME_BEFORE_AT = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*@")
 _BANNED_IMAGE_PACKAGES = frozenset({"orjson", "gradio"})
+
+
+def _editable_distribution(line: str) -> str | None:
+    """Distribution an ``-e`` / ``--editable`` line installs, from ``#egg=`` or the name before ``@``."""
+    match = _EDITABLE_REQ.match(line)
+    if not match:
+        return None
+    req = match.group("req").strip().strip("\"'")
+    if egg := _EGG_NAME.search(req):
+        return egg.group("name")
+    # A trailing ``# comment`` is not an egg fragment; strip it before looking for ``name @ url``.
+    req = req.split("#", 1)[0].strip().strip("\"'")
+    if name_at := _NAME_BEFORE_AT.match(req):
+        return name_at.group("name")
+    return None
 
 
 def _constraint_names(text: str) -> set[str]:
@@ -100,10 +121,20 @@ def _constraint_names(text: str) -> set[str]:
 
     ``orjson>=3.10``, ``gradio~=5.0``, ``orjson[extra]`` and ``gradio ; python_version >= "3.10"``
     are ``orjson`` or ``gradio``. A split on ``==`` keeps the specifier in the name, so the ban misses them.
+    ``-e`` / ``--editable`` still installs a distribution: the name is the ``#egg=`` fragment, or the name
+    before ``@``. Options that install nothing (``-r``, ``-c``, ``--index-url``, ``--hash``, ...) are skipped.
     """
     names: set[str] = set()
     for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if editable := _editable_distribution(line):
+            names.add(editable.lower())
+            continue
+        # An inline ``# comment`` is not part of the name. Editable lines are handled first so ``#egg=`` survives.
+        line = line.split("#", 1)[0].strip()
+        # ``-r``, ``-c``, ``--index-url``, ``--hash`` and other options name no distribution. ``-e`` was handled above.
         if not line or line.startswith("-"):
             continue
         if match := _REQUIREMENT_NAME.match(line):
@@ -145,6 +176,43 @@ def test_the_constraint_name_scan_bites(tmp_path: Path) -> None:
     assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
     with pytest.raises(AssertionError, match="vacuously"):
         _banned_constraint_hits([])
+
+
+def test_the_constraint_name_scan_sees_editable_installs(tmp_path: Path) -> None:
+    # Dropping every line that starts with ``-`` hides ``-e`` / ``--editable`` installs of a banned distribution.
+    for line, name in (
+        ("-e git+https://host/orjson.git#egg=orjson", "orjson"),
+        ("--editable git+https://host/gradio.git#egg=Gradio", "gradio"),
+        ("--editable=git+https://host/orjson.git#egg=orjson&subdirectory=src", "orjson"),
+        ('-e "git+https://host/gradio.git#egg=gradio"', "gradio"),
+        ("-e orjson @ git+https://host/orjson.git", "orjson"),
+        ("--editable gradio[standard] @ https://example.com/gradio.whl", "gradio"),
+        ("-e orjson@git+https://host/orjson.git", "orjson"),
+    ):
+        assert _constraint_names(line) == {name}, line
+    # Genuine options name no distribution, even when the argument text mentions a banned package.
+    for line in (
+        "-r other-requirements.txt",
+        "-c constraints.txt",
+        "--index-url https://pypi.org/simple",
+        "--extra-index-url https://download.pytorch.org/whl/cu124",
+        "--hash=sha256:abc",
+        "--hash sha256:abc",
+        "# -e git+https://host/orjson.git#egg=orjson",
+        "-e git+https://host/torch.git  # not a banned distribution",
+    ):
+        assert _constraint_names(line) == set(), line
+    # A comment that names a banned distribution is not an install of it.
+    assert _constraint_names("torch==2.6.0  # orjson was removed") == {"torch"}
+    banned = tmp_path / "constraints.txt"
+    banned.write_text(
+        "-c other.txt\n"
+        "-e git+https://host/orjson.git#egg=orjson\n"
+        "--editable gradio @ https://example.com/gradio.whl\n"
+        "--hash=sha256:deadbeef\n"
+        "--index-url https://pypi.org/simple\n"
+    )
+    assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
 
 
 def test_the_install_scan_joins_continuation_lines() -> None:
