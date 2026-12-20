@@ -4,7 +4,7 @@
 
 ### Security
 
-- **Grok's daily character budget survives a restart.** The per-UTC-day count of characters sent to xAI lived only
+- **Grok's daily character budget survives a restart** (ADR 0009). The per-UTC-day count of characters sent to xAI lived only
   in process memory, so a crash, redeploy or restart (a deploy, or anything that can restart the container) reset
   `daily_chars.used` to 0 and let synthesis pass `GROK_DAILY_CHARS` — another full allowance the same UTC day. The
   count is now stored under `GROK_DATA_DIR` (`daily-chars/<YYYY-MM-DD>.json`), keyed by the UTC date, read back
@@ -13,7 +13,7 @@
   process that shares that directory, not a per-consumer allowance. A record that cannot be read is treated as
   already spent, so a corrupt file cannot reset the cap. **Migration:** none. Deleting that file, or pointing
   `GROK_DATA_DIR` at an empty directory, starts the day again.
-- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind.** On every TTS engine it opened the clone routes (and
+- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
   server listening on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` set and loopback; otherwise the routes
   stay closed (`503`) until `ECHO_CLONE_TOKENS` names a consumer. Compose no longer passes
