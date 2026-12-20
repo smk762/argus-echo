@@ -4,6 +4,10 @@
 
 ### Security
 
+- **Grok's daily character budget survives a restart.** The per-UTC-day count was kept in memory, so a crash,
+  redeploy or restart cleared it and synthesis could pass `GROK_DAILY_CHARS`. It is now stored in `GROK_DATA_DIR`
+  (`daily-chars`) and reloaded on the next request. The limit stays one total for the engine, shared by every
+  consumer, not a per-consumer allowance.
 - **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind.** On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
   server listening on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` set and loopback; otherwise the routes

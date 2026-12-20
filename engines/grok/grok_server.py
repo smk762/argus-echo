@@ -33,8 +33,9 @@ Env vars:
   GROK_API_BASE           — default https://api.x.ai/v1
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
-  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day; past it synthesis is 429 until midnight UTC
-                            (default 250000, about $3.75 a day; 0 means no limit). Counted in memory: a restart clears it
+  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
+                            caller); past it synthesis is 429 until midnight UTC (default 250000, about $3.75 a day;
+                            0 means no limit). Stored in GROK_DATA_DIR (daily-chars) so a restart does not clear it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -505,22 +506,84 @@ def _error(exc: ApiError) -> JSONResponse:
 # ── Daily budget ──────────────────────────────────────────────────────────────
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
-# GROK_MAX_CHARS limits one request, this limits their sum. One process, one event loop: no await between the check
-# and the add, so concurrent requests can't both take the last of it.
-_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts
+# GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
+# one caller can spend all of it. One process, one event loop: no await between the check and the add, so concurrent
+# requests can't both take the last of it. The count is stored under GROK_DATA_DIR so a restart does not clear the day.
+_BUDGET_NAME = "daily-chars"  # "{utc_day} {chars}\n" in DATA_DIR; not a media name, so /media and prune ignore it
+_spent_day = -1  # -1 until loaded from disk; otherwise the UTC day (days since the epoch) _spent_chars counts
 _spent_chars = 0
+
+
+def _budget_path() -> Path:
+    return DATA_DIR / _BUDGET_NAME
+
+
+def _load_budget(today: int) -> None:
+    """Take today's spend from GROK_DATA_DIR. No record means a new day (zero). A record that cannot be read is
+    treated as already spent, so a corrupt file cannot reset the cap to zero."""
+    global _spent_day, _spent_chars
+    try:
+        with _budget_path().open("rb") as handle:
+            raw = handle.read(65)
+    except FileNotFoundError:
+        _spent_day, _spent_chars = today, 0
+        return
+    except OSError:
+        logger.warning("grok_daily_budget_unreadable")
+        _spent_day, _spent_chars = today, DAILY_CHARS
+        return
+    try:
+        day_s, chars_s = raw.decode("ascii").split()
+        day, chars = int(day_s), int(chars_s)
+        if day < 0 or chars < 0 or len(raw) > 64:
+            raise ValueError
+    except (UnicodeDecodeError, ValueError):
+        logger.warning("grok_daily_budget_unreadable")
+        _spent_day, _spent_chars = today, DAILY_CHARS
+        return
+    if day != today:
+        _spent_day, _spent_chars = today, 0
+        return
+    _spent_day, _spent_chars = today, chars
+
+
+def _save_budget(day: int, chars: int) -> None:
+    """Record the day's spend atomically. A crash mid-write leaves the previous record, never a zeroed one."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path = _budget_path()
+    tmp = DATA_DIR / f".{_BUDGET_NAME}.tmp"
+    try:
+        with tmp.open("w", encoding="ascii") as handle:
+            handle.write(f"{day} {chars}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        directory = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
 
 
 def _spent_today() -> int:
     global _spent_day, _spent_chars
     today = int(time.time() // 86400)
-    if today != _spent_day:
+    if _spent_day == -1:
+        _load_budget(today)
+    elif today != _spent_day:
         _spent_day, _spent_chars = today, 0
     return _spent_chars
 
 
 def _charge(chars: int) -> None:
-    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends."""
+    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends.
+
+    The new total is stored before it is kept in memory, so a crash cannot drop a charge that was allowed through.
+    """
     global _spent_chars
     spent = _spent_today()
     if DAILY_CHARS and spent + chars > DAILY_CHARS:
@@ -531,14 +594,28 @@ def _charge(chars: int) -> None:
             f"({spent} used, {chars} asked); it resets at midnight UTC",
             retry_after=int(86400 - time.time() % 86400) + 1,
         )
-    _spent_chars = spent + chars
+    updated = spent + chars
+    try:
+        _save_budget(_spent_day, updated)
+    except OSError:
+        logger.warning("grok_daily_budget_unrecorded", chars=chars)
+        raise ApiError(503, "the daily character budget could not be recorded; synthesis is refused") from None
+    _spent_chars = updated
 
 
 def _refund(chars: int, day: int) -> None:
     """Give back a charge xAI never rendered (it refused the request, or could not be reached)."""
     global _spent_chars
-    if day == _spent_day:
-        _spent_chars = max(0, _spent_chars - chars)
+    if day != _spent_day:
+        return
+    updated = max(0, _spent_chars - chars)
+    try:
+        _save_budget(day, updated)
+    except OSError:
+        # Keep the charge. Losing a refund over-counts; losing the record would let a restart spend again.
+        logger.warning("grok_daily_budget_unrefunded", chars=chars)
+        return
+    _spent_chars = updated
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:

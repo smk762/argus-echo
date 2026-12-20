@@ -332,6 +332,61 @@ def test_the_budget_is_read_from_the_environment_and_refuses_with_429(tmp_path):
     assert out.stdout.splitlines()[-1].split() == ["200", "429", "429", "1"]
 
 
+_RESTART_BUDGET_SCRIPT = """
+import os, httpx, grok_server as gs
+from fastapi.testclient import TestClient
+
+calls = []
+def xai(request):
+    calls.append(request)
+    code = int(os.environ["XAI_STATUS"])
+    body = b"\\x00\\x00\\x01\\x00" if code == 200 else b""
+    return httpx.Response(code, content=body, headers={"content-type": "audio/pcm"})
+
+gs.transport = httpx.MockTransport(xai)
+client = TestClient(gs.app)
+status = client.post("/synthesise/stream", json={"text": os.environ["SAY"]}).status_code
+used = client.get("/health").json()["daily_chars"]["used"]
+print(status, used, len(calls))
+"""
+
+
+def _run_budget_process(tmp_path, daily, say, xai_status="200"):
+    """One engine process: POST /synthesise/stream, then GET /health, then exit. A new process is a restart."""
+    env = dict(
+        os.environ,
+        ARGUS_ENV_FILE="off",
+        GROK_DATA_DIR=str(tmp_path),
+        XAI_API_KEY=KEY,
+        GROK_DAILY_CHARS=str(daily),
+        XAI_STATUS=str(xai_status),
+        SAY=say,
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", _RESTART_BUDGET_SCRIPT],
+        cwd=os.path.join(os.path.dirname(__file__), ".."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    return out.stdout.splitlines()[-1].split()
+
+
+def test_the_daily_budget_survives_a_restart(tmp_path):
+    # The cap is billed spend, so a crash, redeploy or restart must not hand the same UTC day a fresh allowance.
+    # Two processes, one GROK_DATA_DIR, through the routes only: the second must still refuse, and must not call xAI.
+    assert _run_budget_process(tmp_path, 5, "abcde") == ["200", "5", "1"]
+    assert _run_budget_process(tmp_path, 5, "a") == ["429", "5", "0"]
+
+
+def test_a_refused_utterance_is_not_counted_after_a_restart(tmp_path):
+    # A charge xAI never rendered is given back, and that refund has to be the record the next process loads.
+    assert _run_budget_process(tmp_path, 5, "abcde", xai_status="500") == ["503", "0", "1"]
+    assert _run_budget_process(tmp_path, 5, "abcde") == ["200", "5", "1"]
+
+
 def test_a_zero_budget_is_no_limit(xai, client, monkeypatch):
     monkeypatch.setattr(gs, "DAILY_CHARS", 0)
     xai.routes[("POST", "/v1/tts")] = _tts_ok()

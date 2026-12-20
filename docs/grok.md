@@ -21,8 +21,9 @@ uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker 
 
 Compose publishes the port on `ECHO_BIND`, which defaults to `127.0.0.1`: only this host reaches the engine until
 you set `ECHO_BIND` to a LAN address or `0.0.0.0`. Synthesis is billed, so it needs a consumer's token from
-`ECHO_CLONE_TOKENS` wherever the port is, and all consumers together can spend up to `GROK_DAILY_CHARS`
-characters a day ([The key and login](#the-key-and-login)).
+`ECHO_CLONE_TOKENS` wherever the port is. `GROK_DAILY_CHARS` is one engine-wide total, not an allowance per
+consumer: every caller shares it, and one consumer can spend all of it
+([The key and login](#the-key-and-login)).
 
 The peer name is `grok` (`ARGUS_GROK_URL`). Point a client's TTS URL at the engine's https front, e.g. `https://<service>.smk.dog/synthesise/stream`
 (`http://<host>:8145` only on loopback or a network you trust). For argus-mask, set `ARGUS_GROK_URL` to that base in `~/.config/argus/mask-editor.env` (or the suite file).
@@ -80,7 +81,7 @@ so the client sees a transport error, never a clean end of truncated audio.
 | xAI rejects the key (`401`/`403`) | `502` |
 | Unknown voice (`404`), bad request (`400`) | `422`, with xAI's message |
 | xAI rate limit (`429`) | `503`, with xAI's `Retry-After` or 5 s |
-| The day's `GROK_DAILY_CHARS` would be passed | `429`, with `Retry-After` set to the seconds until midnight UTC. xAI is not called |
+| The day's `GROK_DAILY_CHARS` would be passed | `429`, with `Retry-After` set to the seconds until midnight UTC. xAI is not called. The count survives a restart |
 | xAI is down (`5xx`), every `GROK_CONCURRENCY` slot busy for `GROK_QUEUE_TIMEOUT_S` | `503`, `Retry-After: 5` |
 | xAI doesn't answer within `GROK_TIMEOUT_S` | `504` |
 
@@ -119,9 +120,10 @@ so three things bound who can spend it and how much:
   it over https so the token never crosses the network in cleartext.
 - **The daily budget.** The engine counts the characters it sends to xAI each UTC day and refuses synthesis with
   `429` once `GROK_DAILY_CHARS` (default 250,000, about $3.75) would be passed, until midnight UTC. Characters xAI
-  refused or never received aren't counted. `/health` reports `daily_chars` (`limit`, `used`). The count is kept in
-  memory, so a restart clears it, and it is per engine process, not per consumer: one consumer can use all of it.
-  `GROK_DAILY_CHARS=0` removes the limit.
+  refused or never received aren't counted. `/health` reports `daily_chars` (`limit`, `used`). The count is one
+  total for the engine, shared by every consumer: it is not a per-consumer budget, so one consumer can use all of
+  it. It is stored in `GROK_DATA_DIR` as `daily-chars` and reloaded after a restart, crash or redeploy, so
+  restarting the process does not reset the day's spend. `GROK_DAILY_CHARS=0` removes the limit.
 
 There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from
 an X or SuperGrok login are often refused by the TTS endpoint. The engine therefore takes an API key only
@@ -135,7 +137,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_API_BASE` | `https://api.x.ai/v1` | |
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
-| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day, over all callers; past it synthesis is `429` until midnight UTC. `0` means no limit |
+| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day. One total for the engine, shared by every consumer (not per caller); past it synthesis is `429` until midnight UTC. The count is stored in `GROK_DATA_DIR` and survives a restart. `0` means no limit |
 | `GROK_MAX_AUDIO_S` | `1800` | Most audio `/synthesise` holds in memory from one xAI reply; past it the request is a `502` |
 | `GROK_TIMEOUT_S` | `120` | One xAI call |
 | `GROK_KEEPALIVE_S` | `300` | How long an idle connection to xAI is kept for the next request. Requests share a pool of connections, so only the first one after an idle spell pays for DNS and TLS |
@@ -145,7 +147,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_STREAM_LATENCY` | `1` | Default for `optimize_streaming_latency` |
 | `GROK_VOICES_TTL_S` | `3600` | How long `/speakers` is cached |
 | `GROK_MAX_CLIP_MB` | `25` | `/clone-voice` upload cap |
-| `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) |
+| `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) and where the day's character count (`daily-chars`) is stored. The volume has to outlive the process, or a restart clears the budget |
 | `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url` |
 | `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept (`0` keeps them) |
 | `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit) |
