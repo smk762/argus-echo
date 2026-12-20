@@ -573,7 +573,7 @@ def _charge(chars: int) -> None:
 
 
 def _refund(chars: int, day: int) -> None:
-    """Give back a charge xAI never rendered (it refused the request, or could not be reached)."""
+    """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
     global _spent_chars
     if day != _spent_day:
         return
@@ -587,15 +587,18 @@ def _refund(chars: int, day: int) -> None:
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     """Send POST /tts and return the open streaming response, or raise ApiError before any audio. The text is
-    charged to the day's budget first, and given back if xAI sends no audio."""
+    charged to the day's budget first, and given back if this raises. extensions["grok_charge"] is the (chars, day)
+    taken, so a caller that reads no audio gives it back too — this returns before the body is read."""
     chars = len(body["text"])
     _charge(chars)
     day = _spent_day
     try:
-        return await _send_tts(client, body)
+        response = await _send_tts(client, body)
     except BaseException:
         _refund(chars, day)
         raise
+    response.extensions["grok_charge"] = (chars, day)
+    return response
 
 
 async def _send_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
@@ -803,6 +806,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     await slot.__aenter__()
     try:
         upstream = await _open_tts(_client(), body)
+        charged = upstream.extensions["grok_charge"]
     except BaseException:
         await slot.__aexit__(None, None, None)
         raise
@@ -821,6 +825,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     async def relay() -> AsyncIterator[bytes]:
         carry = b""  # an odd byte split across chunks waits for its other half
         n_bytes = 0
+        finished = False
         try:
             async for chunk in upstream.aiter_bytes():
                 data = carry + chunk
@@ -829,6 +834,7 @@ async def synthesise_stream(req: SynthesiseRequest):
                 if cut:
                     n_bytes += cut
                     yield s16le_to_f32le(data[:cut])
+            finished = True
         except httpx.HTTPError as exc:
             # The 200 is sent, so the status can't change. Raising aborts the response: the connection closes without
             # the chunked body's terminator, and the client sees an incomplete response, not a clean end of truncated
@@ -836,6 +842,9 @@ async def synthesise_stream(req: SynthesiseRequest):
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
             raise StreamAborted(f"xAI's stream failed: {type(exc).__name__}") from None
         finally:
+            # A finished 200 with no samples is the same as /synthesise's empty-audio 502: xAI rendered nothing.
+            if finished and n_bytes == 0:
+                _refund(*charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
     headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
@@ -848,6 +857,7 @@ async def synthesise(req: SynthesiseRequest):
     pcm = bytearray()
     async with _slot():
         upstream = await _open_tts(_client(), body)
+        charged = upstream.extensions["grok_charge"]
         try:
             async for chunk in upstream.aiter_bytes():
                 pcm += chunk
@@ -860,6 +870,8 @@ async def synthesise(req: SynthesiseRequest):
     if len(pcm) % 2:
         pcm = pcm[:-1]
     if not pcm:
+        # 200 with no samples: xAI rendered nothing, so the characters charged before the call are given back.
+        _refund(*charged)
         raise ApiError(502, "xAI returned no audio")
     name = f"{uuid.uuid4().hex}.wav"
     await asyncio.to_thread(_store_wav, name, bytes(pcm))
