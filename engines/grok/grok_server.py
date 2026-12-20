@@ -34,7 +34,8 @@ Env vars:
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
   GROK_DAILY_CHARS        — most characters sent to xAI per UTC day; past it synthesis is 429 until midnight UTC
-                            (default 250000, about $3.75 a day; 0 means no limit). Counted in memory: a restart clears it
+                            (default 250000, about $3.75 a day; 0 means no limit). Stored under GROK_DATA_DIR,
+                            keyed by the UTC date, so a restart does not clear it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import math
 import os
 import re
@@ -506,16 +508,47 @@ def _error(exc: ApiError) -> JSONResponse:
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
 # GROK_MAX_CHARS limits one request, this limits their sum. One process, one event loop: no await between the check
-# and the add, so concurrent requests can't both take the last of it.
-_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts
+# and the add, so concurrent requests can't both take the last of it. The count is also written under DATA_DIR,
+# keyed by the UTC date, so a restart cannot spend the day's budget again.
+_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
 _spent_chars = 0
+
+
+def _utc_date(day: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(day * 86400))
+
+
+def _budget_path(day: int) -> Path:
+    return DATA_DIR / "daily-chars" / f"{_utc_date(day)}.json"
+
+
+def _load_spent(day: int) -> int:
+    """Characters already sent on this UTC day, from the data directory. Missing or unreadable is 0."""
+    try:
+        data = json.loads(_budget_path(day).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    date = _utc_date(day)
+    chars = data.get("chars") if isinstance(data, dict) and data.get("day") == date else None
+    if isinstance(chars, bool) or not isinstance(chars, int) or chars < 0:
+        return 0
+    return chars
+
+
+def _write_spent(day: int, chars: int) -> None:
+    """Record *chars* for this UTC day. Raises OSError if the data directory cannot be written."""
+    path = _budget_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.part")
+    tmp.write_text(json.dumps({"day": _utc_date(day), "chars": chars}), encoding="utf-8")
+    tmp.replace(path)
 
 
 def _spent_today() -> int:
     global _spent_day, _spent_chars
     today = int(time.time() // 86400)
     if today != _spent_day:
-        _spent_day, _spent_chars = today, 0
+        _spent_day, _spent_chars = today, _load_spent(today)
     return _spent_chars
 
 
@@ -531,14 +564,25 @@ def _charge(chars: int) -> None:
             f"({spent} used, {chars} asked); it resets at midnight UTC",
             retry_after=int(86400 - time.time() % 86400) + 1,
         )
+    try:
+        _write_spent(_spent_day, spent + chars)
+    except OSError as exc:
+        logger.warning("grok_daily_budget_persist_failed", error=type(exc).__name__)
+        raise ApiError(503, "the daily character budget could not be recorded under GROK_DATA_DIR") from None
     _spent_chars = spent + chars
 
 
 def _refund(chars: int, day: int) -> None:
     """Give back a charge xAI never rendered (it refused the request, or could not be reached)."""
     global _spent_chars
-    if day == _spent_day:
-        _spent_chars = max(0, _spent_chars - chars)
+    if day != _spent_day:
+        return
+    _spent_chars = max(0, _spent_chars - chars)
+    try:
+        _write_spent(day, _spent_chars)
+    except OSError as exc:
+        # Keep the in-memory refund. A failed write overcounts after a restart, which still holds the cap.
+        logger.warning("grok_daily_budget_persist_failed", error=type(exc).__name__)
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:

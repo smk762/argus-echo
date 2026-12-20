@@ -316,6 +316,49 @@ print(*statuses, len(calls))
 """
 
 
+_RESTART_BUDGET_SCRIPT = """
+import sys
+import httpx
+import grok_server as gs
+from fastapi.testclient import TestClient
+
+calls = []
+def xai(request):
+    calls.append(request)
+    return httpx.Response(200, content=b"\\x00\\x00\\x01\\x00", headers={"content-type": "audio/pcm"})
+
+gs.transport = httpx.MockTransport(xai)
+client = TestClient(gs.app)
+if sys.argv[1] == "spend":
+    status = client.post("/synthesise/stream", json={"text": "abcde"}).status_code
+    print(status, len(calls))
+else:
+    used = client.get("/health").json()["daily_chars"]["used"]
+    status = client.post("/synthesise/stream", json={"text": "f"}).status_code
+    print(status, used, len(calls))
+"""
+
+
+def _run_budget_process(tmp_path, phase: str) -> list[str]:
+    env = dict(os.environ, ARGUS_ENV_FILE="off", GROK_DATA_DIR=str(tmp_path), XAI_API_KEY=KEY, GROK_DAILY_CHARS="5")
+    out = subprocess.run(
+        [sys.executable, "-c", _RESTART_BUDGET_SCRIPT, phase],
+        cwd=os.path.join(os.path.dirname(__file__), ".."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    return out.stdout.splitlines()[-1].split()
+
+
+def test_a_restart_does_not_reset_the_daily_character_budget(tmp_path):
+    # Two processes, one data directory: a restart (the second process) must not spend GROK_DAILY_CHARS again.
+    assert _run_budget_process(tmp_path, "spend") == ["200", "1"]
+    assert _run_budget_process(tmp_path, "again") == ["429", "5", "0"]
+
+
 def test_the_budget_is_read_from_the_environment_and_refuses_with_429(tmp_path):
     # In a process of its own, through the setting and the routes only: an engine started with GROK_DAILY_CHARS=5
     # relays five characters, then answers 429 without calling xAI.
