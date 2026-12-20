@@ -480,6 +480,36 @@ class ImportTests(_Base):
         r = self._import(archive(prompt, {"companion_id": "../../etc"}))
         self.assertEqual(r.json()["companion_id"], "etc")
 
+    def test_a_caller_supplied_name_is_utf8_and_at_most_200_chars(self):
+        """voice_name is stored as the clone's name. The archive name is already stripped of lone surrogates and
+        capped; the caller-supplied name was not, so a later UTF-8 response naming the clone failed, and the
+        name could be arbitrarily long."""
+        prompt = packed([xvec_item()])
+        r = self._import(archive(prompt), voice_name="N" * 250, companion_id="capped")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["name"], "N" * 200)
+        stored = json.loads(self.s3.objects["voice_clones/capped/meta.json"])
+        self.assertEqual(stored["name"], "N" * 200)
+        json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+        # A form body is UTF-8, so it cannot carry a lone surrogate. POST /clones/import passes voice_name
+        # straight through to _store_imported_clone, which is what writes meta["name"].
+        raw = "Voice\ud800" + ("B" * 250)
+        expected = raw.encode("utf-8", "ignore").decode("utf-8").strip()[:200]
+        meta = tts_server._store_imported_clone("named", [xvec_item()], {"name": "From Archive"}, raw, False)
+        self.assertEqual(meta["name"], expected)
+        self.assertNotIn("\ud800", meta["name"])
+        self.assertLessEqual(len(meta["name"]), 200)
+        stored = json.loads(self.s3.objects["voice_clones/named/meta.json"])
+        self.assertEqual(stored["name"], expected)
+        json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        listed = self.client.get("/clones")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        names = {c["companion_id"]: c["name"] for c in listed.json()["clones"]}
+        self.assertEqual(names["named"], expected)
+        downloaded = self.client.get("/clones/named/download")
+        self.assertEqual(downloaded.status_code, 200, downloaded.text)
+
     def test_existing_id_is_409_unless_replace(self):
         self.store("alice", [icl_item()])
         data = archive(packed([xvec_item()]), {"companion_id": "alice"})
