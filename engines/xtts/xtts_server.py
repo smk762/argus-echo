@@ -1301,7 +1301,9 @@ class _UploadBodyCap:
     """Pure ASGI: 413 for a POST body over its route's cap (``_UPLOAD_BODY_CAPS``), 400 for a malformed Content-Length.
 
     A declared Content-Length over the cap is refused before the body is read; a
-    chunked body is counted as it streams, so at most the cap reaches the parser."""
+    chunked body is counted as it streams, so at most the cap reaches the parser.
+    If the app has already started a response, the connection is closed instead of
+    a second start."""
 
     def __init__(self, app):
         self.app = app
@@ -1320,6 +1322,8 @@ class _UploadBodyCap:
                 return await self._refuse(scope, receive, send, cap)
         seen = 0
         over = False
+        # A start already forwarded cannot be followed by the 413's start.
+        started = False
 
         async def counted():
             nonlocal seen, over
@@ -1332,14 +1336,23 @@ class _UploadBodyCap:
             return message
 
         async def guarded(message):
-            if not over:
-                await send(message)
+            nonlocal started
+            if over:
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
 
         try:
             await self.app(scope, counted, guarded)
         except _BodyOverCap:
             pass
         if over:
+            if started:
+                # Raising aborts the response: the server drops the connection, and
+                # the body is left unfinished. A 413 would be a second start.
+                logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
+                raise _BodyOverCap("response already started")
             await self._refuse(scope, receive, send, cap)
 
     @staticmethod

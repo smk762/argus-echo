@@ -35,6 +35,8 @@ def parse_manifest(text: str) -> dict[str, str]:
         digest, name = parts
         if name != Path(name).name or name.startswith("."):
             raise ValueError(f"manifest line {lineno} names a path, not a file: {name}")
+        if name in pinned:
+            raise ValueError(f"manifest line {lineno} repeats {name}")
         pinned[name] = digest
     missing = [name for name in REQUIRED if name not in pinned]
     if missing:
