@@ -300,6 +300,23 @@ def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai,
     assert gs._spent_today() == 3
 
 
+def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatch):
+    # xAI can answer 200 and send no PCM. That rendered nothing, so the characters charged before the call come back
+    # and a later utterance of the same size still fits the day's budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([])
+    text = "abcdefgh"
+    buffered = client.post("/synthesise", json={"text": text})
+    assert buffered.status_code == 502 and "no audio" in buffered.json()["error"]
+    assert client.get("/health").json()["daily_chars"] == {"limit": 8, "used": 0}
+    streamed = client.post("/synthesise/stream", json={"text": text})
+    assert streamed.status_code == 200 and streamed.content == b""
+    assert client.get("/health").json()["daily_chars"]["used"] == 0
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": text}).status_code == 200
+    assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
 _BUDGET_SCRIPT = """
 import httpx, grok_server as gs
 from fastapi.testclient import TestClient
