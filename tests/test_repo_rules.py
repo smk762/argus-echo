@@ -856,10 +856,79 @@ def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
     assert compose and "ARGUS_PUBLISHED_BIND" in compose["body"] and "ARGUS_ADMIN_INSECURE" in compose["body"]
 
 
+def _voice_policy_resources(doc: str) -> set[str]:
+    """Key suffixes of every Resource ARN in the doc's JSON policy blocks.
+
+    ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. An ARN that is not
+    ``voice/<key>`` is kept as written, so a bucket-wide grant cannot disappear from the set.
+    The single-element ``"Resource": ["arn:aws:s3:::voice/..."]`` form is collected from the
+    whole doc as well, so a statement outside a fence still counts.
+    """
+    keys: list[str] = []
+    for block in re.findall(r"```json\b(.*?)```", doc, re.S):
+        for array in re.findall(r'"Resource"\s*:\s*\[(.*?)\]', block, re.S):
+            for arn in re.findall(r"arn:aws:s3:::([^\s\"\\,]+)", array):
+                keys.append(arn.removeprefix("voice/"))
+    keys.extend(re.findall(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', doc))
+    return set(keys)
+
+
+def _bucket_wildcard(resource: str) -> bool:
+    """True when *resource* grants the whole bucket (``voice/*`` → ``*``) rather than one prefix."""
+    if resource in {"*", "/*"} or resource.startswith("*"):
+        return True
+    # ``voice*`` has no directory; ``generated/voice/*`` does, and is the one allowed prefix.
+    return resource.endswith("*") and "/" not in resource[:-1]
+
+
 def test_the_miso_s3_docs_keep_voice_clones_private() -> None:
     """Clone prompts are a voice identity: the docs must not ask for a publicly readable bucket."""
     doc = (ROOT / "docs" / "miso-config.md").read_text()
     assert "The objects must be readable there" not in doc
     assert "Only `generated/voice/` must be readable there; keep `voice_clones/` private" in doc
-    policy = re.search(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', doc)
-    assert policy is not None and policy.group(1) == "generated/voice/*"
+    # Every Resource, not the first: re.search used to let a later public statement through.
+    resources = _voice_policy_resources(doc)
+    assert resources == {"generated/voice/*"}
+    assert not any("voice_clones" in resource for resource in resources)
+    assert not any(_bucket_wildcard(resource) for resource in resources)
+
+
+def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
+    """A second Resource must fail the privacy rule. re.search only ever returned the first."""
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    needle = '"Resource": ["arn:aws:s3:::voice/generated/voice/*"]'
+    assert needle in doc
+    later_clones = doc.replace(
+        needle,
+        needle + "\n    },\n    {\n"
+        '      "Effect": "Allow",\n'
+        '      "Principal": {"AWS": ["*"]},\n'
+        '      "Action": ["s3:GetObject"],\n'
+        '      "Resource": ["arn:aws:s3:::voice/voice_clones/*"]',
+        1,
+    )
+    first = re.search(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', later_clones)
+    assert first is not None and first.group(1) == "generated/voice/*"
+    clones = _voice_policy_resources(later_clones)
+    assert clones == {"generated/voice/*", "voice_clones/*"}
+    assert any("voice_clones" in resource for resource in clones)
+
+    later_bucket = doc.replace(
+        needle,
+        needle + "\n    },\n    {\n"
+        '      "Effect": "Allow",\n'
+        '      "Principal": {"AWS": ["*"]},\n'
+        '      "Action": ["s3:GetObject"],\n'
+        '      "Resource": ["arn:aws:s3:::voice/*"]',
+        1,
+    )
+    opened = _voice_policy_resources(later_bucket)
+    assert "*" in opened and _bucket_wildcard("*")
+    assert opened != {"generated/voice/*"}
+
+    same_array = doc.replace(
+        needle,
+        '"Resource": ["arn:aws:s3:::voice/generated/voice/*", "arn:aws:s3:::voice/voice_clones/*"]',
+        1,
+    )
+    assert "voice_clones/*" in _voice_policy_resources(same_array)
