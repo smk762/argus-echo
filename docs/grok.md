@@ -121,9 +121,13 @@ so three things bound who can spend it and how much:
 - **The daily budget.** The engine counts the characters it sends to xAI each UTC day and refuses synthesis with
   `429` once `GROK_DAILY_CHARS` (default 250,000, about $3.75) would be passed, until midnight UTC. Characters xAI
   refused or never received aren't counted. `/health` reports `daily_chars` (`limit`, `used`). The count is one
-  total for the engine, shared by every consumer: it is not a per-consumer budget, so one consumer can use all of
-  it. It is stored in `GROK_DATA_DIR` as `daily-chars` and reloaded after a restart, crash or redeploy, so
-  restarting the process does not reset the day's spend. `GROK_DAILY_CHARS=0` removes the limit.
+  total for the engine, shared by every consumer and by every process that shares `GROK_DATA_DIR`: it is not a
+  per-consumer budget, so one consumer can use all of it. It is stored under `GROK_DATA_DIR` as
+  `daily-chars/<YYYY-MM-DD>.json`, keyed by the UTC date, and reloaded after a restart, crash or redeploy, so
+  restarting the process does not reset the day's spend. If that count cannot be recorded, synthesis is `503` and
+  xAI is not called. A record that cannot be read counts as already spent, so a corrupt file cannot clear the day.
+  Deleting the day's file, or an empty `GROK_DATA_DIR`, starts the day again. `GROK_DAILY_CHARS=0` removes the
+  limit.
 
 There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from
 an X or SuperGrok login are often refused by the TTS endpoint. The engine therefore takes an API key only
@@ -137,7 +141,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_API_BASE` | `https://api.x.ai/v1` | |
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
-| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day. One total for the engine, shared by every consumer (not per caller); past it synthesis is `429` until midnight UTC. The count is stored in `GROK_DATA_DIR` and survives a restart. `0` means no limit |
+| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day. One total for the engine, shared by every consumer (not per caller) and by every process that shares `GROK_DATA_DIR`; past it synthesis is `429` until midnight UTC. Stored there as `daily-chars/<YYYY-MM-DD>.json`, keyed by the UTC date, so a restart does not clear it. `0` means no limit |
 | `GROK_MAX_AUDIO_S` | `1800` | Most audio `/synthesise` holds in memory from one xAI reply; past it the request is a `502` |
 | `GROK_TIMEOUT_S` | `120` | One xAI call |
 | `GROK_KEEPALIVE_S` | `300` | How long an idle connection to xAI is kept for the next request. Requests share a pool of connections, so only the first one after an idle spell pays for DNS and TLS |

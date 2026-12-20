@@ -300,6 +300,23 @@ def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai,
     assert gs._spent_today() == 3
 
 
+def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatch):
+    # xAI can answer 200 and send no PCM. That rendered nothing, so the characters charged before the call come back
+    # and a later utterance of the same size still fits the day's budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([])
+    text = "abcdefgh"
+    buffered = client.post("/synthesise", json={"text": text})
+    assert buffered.status_code == 502 and "no audio" in buffered.json()["error"]
+    assert client.get("/health").json()["daily_chars"] == {"limit": 8, "used": 0}
+    streamed = client.post("/synthesise/stream", json={"text": text})
+    assert streamed.status_code == 200 and streamed.content == b""
+    assert client.get("/health").json()["daily_chars"]["used"] == 0
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": text}).status_code == 200
+    assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
 _BUDGET_SCRIPT = """
 import httpx, grok_server as gs
 from fastapi.testclient import TestClient
@@ -314,6 +331,50 @@ client = TestClient(gs.app)
 statuses = [client.post("/synthesise/stream", json={"text": t}).status_code for t in ("abcde", "f", "g")]
 print(*statuses, len(calls))
 """
+
+
+# A phase ("spend" / "again") script. Kept apart from _RESTART_BUDGET_SCRIPT, which takes the utterance from the environment.
+_PHASE_RESTART_BUDGET_SCRIPT = """
+import sys
+import httpx
+import grok_server as gs
+from fastapi.testclient import TestClient
+
+calls = []
+def xai(request):
+    calls.append(request)
+    return httpx.Response(200, content=b"\\x00\\x00\\x01\\x00", headers={"content-type": "audio/pcm"})
+
+gs.transport = httpx.MockTransport(xai)
+client = TestClient(gs.app)
+if sys.argv[1] == "spend":
+    status = client.post("/synthesise/stream", json={"text": "abcde"}).status_code
+    print(status, len(calls))
+else:
+    used = client.get("/health").json()["daily_chars"]["used"]
+    status = client.post("/synthesise/stream", json={"text": "f"}).status_code
+    print(status, used, len(calls))
+"""
+
+
+def _run_phased_budget_process(tmp_path, phase: str) -> list[str]:
+    env = dict(os.environ, ARGUS_ENV_FILE="off", GROK_DATA_DIR=str(tmp_path), XAI_API_KEY=KEY, GROK_DAILY_CHARS="5")
+    out = subprocess.run(
+        [sys.executable, "-c", _PHASE_RESTART_BUDGET_SCRIPT, phase],
+        cwd=os.path.join(os.path.dirname(__file__), ".."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    return out.stdout.splitlines()[-1].split()
+
+
+def test_a_restart_does_not_reset_the_daily_character_budget(tmp_path):
+    # Two processes, one data directory: a restart (the second process) must not spend GROK_DAILY_CHARS again.
+    assert _run_phased_budget_process(tmp_path, "spend") == ["200", "1"]
+    assert _run_phased_budget_process(tmp_path, "again") == ["429", "5", "0"]
 
 
 def test_the_budget_is_read_from_the_environment_and_refuses_with_429(tmp_path):

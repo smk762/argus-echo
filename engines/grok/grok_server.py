@@ -34,8 +34,9 @@ Env vars:
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
   GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
-                            caller); past it synthesis is 429 until midnight UTC (default 250000, about $3.75 a day;
-                            0 means no limit). Stored in GROK_DATA_DIR (daily-chars) so a restart does not clear it
+                            caller) and by every process that shares GROK_DATA_DIR; past it synthesis is 429 until
+                            midnight UTC (default 250000, about $3.75 a day; 0 means no limit). Stored under
+                            GROK_DATA_DIR, keyed by the UTC date, so a restart does not clear it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -56,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import math
 import os
 import re
@@ -507,62 +509,74 @@ def _error(exc: ApiError) -> JSONResponse:
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
 # GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
-# one caller can spend all of it. One process, one event loop: no await between the check and the add, so concurrent
-# requests can't both take the last of it. The count is stored under GROK_DATA_DIR so a restart does not clear the day.
-_BUDGET_NAME = "daily-chars"  # "{utc_day} {chars}\n" in DATA_DIR; not a media name, so /media and prune ignore it
-_spent_day = -1  # -1 until loaded from disk; otherwise the UTC day (days since the epoch) _spent_chars counts
+# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. One process, one
+# event loop: no await between the check and the add, so concurrent requests can't both take the last of it. The
+# count is written under DATA_DIR, keyed by the UTC date, so a restart cannot spend the day's budget again.
+# daily-chars/<YYYY-MM-DD>.json is not a media name, so /media and prune (*.wav) ignore it.
+_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
 _spent_chars = 0
 
 
-def _budget_path() -> Path:
-    return DATA_DIR / _BUDGET_NAME
+def _utc_date(day: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(day * 86400))
 
 
-def _load_budget(today: int) -> None:
-    """Take today's spend from GROK_DATA_DIR. No record means a new day (zero). A record that cannot be read is
-    treated as already spent, so a corrupt file cannot reset the cap to zero."""
-    global _spent_day, _spent_chars
+def _budget_path(day: int) -> Path:
+    return DATA_DIR / "daily-chars" / f"{_utc_date(day)}.json"
+
+
+def _load_spent(day: int) -> int:
+    """Characters already sent on this UTC day, from the data directory.
+
+    No file means a new day (zero): deleting it, or an empty GROK_DATA_DIR, starts the day again. A record that
+    cannot be read is treated as already spent, so a corrupt file cannot reset the cap to zero.
+    """
+    path = _budget_path(day)
     try:
-        with _budget_path().open("rb") as handle:
-            raw = handle.read(65)
+        with path.open("rb") as handle:
+            raw = handle.read(257)
     except FileNotFoundError:
-        _spent_day, _spent_chars = today, 0
-        return
+        return 0
     except OSError:
         logger.warning("grok_daily_budget_unreadable")
-        _spent_day, _spent_chars = today, DAILY_CHARS
-        return
+        return DAILY_CHARS
+    if len(raw) > 256:
+        logger.warning("grok_daily_budget_unreadable")
+        return DAILY_CHARS
     try:
-        day_s, chars_s = raw.decode("ascii").split()
-        day, chars = int(day_s), int(chars_s)
-        if day < 0 or chars < 0 or len(raw) > 64:
-            raise ValueError
+        data = json.loads(raw)
     except (UnicodeDecodeError, ValueError):
         logger.warning("grok_daily_budget_unreadable")
-        _spent_day, _spent_chars = today, DAILY_CHARS
-        return
-    if day != today:
-        _spent_day, _spent_chars = today, 0
-        return
-    _spent_day, _spent_chars = today, chars
+        return DAILY_CHARS
+    date = _utc_date(day)
+    chars = data.get("chars") if isinstance(data, dict) and data.get("day") == date else None
+    if isinstance(chars, bool) or not isinstance(chars, int) or chars < 0:
+        logger.warning("grok_daily_budget_unreadable")
+        return DAILY_CHARS
+    return chars
 
 
-def _save_budget(day: int, chars: int) -> None:
-    """Record the day's spend atomically. A crash mid-write leaves the previous record, never a zeroed one."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    path = _budget_path()
-    tmp = DATA_DIR / f".{_BUDGET_NAME}.tmp"
+def _write_spent(day: int, chars: int) -> None:
+    """Record *chars* for this UTC day. A crash mid-write leaves the previous record, never a zeroed one.
+
+    Raises OSError if the data directory cannot be written.
+    """
+    path = _budget_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.part")
     try:
-        with tmp.open("w", encoding="ascii") as handle:
-            handle.write(f"{day} {chars}\n")
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"day": _utc_date(day), "chars": chars}))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        directory = os.open(DATA_DIR, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        tmp.replace(path)
+        # The rename is durable only once its directory is. A new daily-chars/ also has to be durable in DATA_DIR.
+        for directory in (path.parent, DATA_DIR):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     except BaseException:
         with suppress(FileNotFoundError):
             tmp.unlink()
@@ -572,10 +586,8 @@ def _save_budget(day: int, chars: int) -> None:
 def _spent_today() -> int:
     global _spent_day, _spent_chars
     today = int(time.time() // 86400)
-    if _spent_day == -1:
-        _load_budget(today)
-    elif today != _spent_day:
-        _spent_day, _spent_chars = today, 0
+    if today != _spent_day:
+        _spent_day, _spent_chars = today, _load_spent(today)
     return _spent_chars
 
 
@@ -596,39 +608,55 @@ def _charge(chars: int) -> None:
         )
     updated = spent + chars
     try:
-        _save_budget(_spent_day, updated)
-    except OSError:
-        logger.warning("grok_daily_budget_unrecorded", chars=chars)
-        raise ApiError(503, "the daily character budget could not be recorded; synthesis is refused") from None
+        _write_spent(_spent_day, updated)
+    except OSError as exc:
+        logger.warning(
+            "grok_daily_budget_persist_failed",
+            event="grok_daily_budget_unrecorded",
+            chars=chars,
+            error=type(exc).__name__,
+        )
+        raise ApiError(
+            503, "the daily character budget could not be recorded under GROK_DATA_DIR; synthesis is refused"
+        ) from None
     _spent_chars = updated
 
 
 def _refund(chars: int, day: int) -> None:
-    """Give back a charge xAI never rendered (it refused the request, or could not be reached)."""
+    """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
     global _spent_chars
     if day != _spent_day:
         return
     updated = max(0, _spent_chars - chars)
     try:
-        _save_budget(day, updated)
-    except OSError:
-        # Keep the charge. Losing a refund over-counts; losing the record would let a restart spend again.
-        logger.warning("grok_daily_budget_unrefunded", chars=chars)
+        _write_spent(day, updated)
+    except OSError as exc:
+        # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again. A failed
+        # write leaves the previous record, so a restart still holds the cap.
+        logger.warning(
+            "grok_daily_budget_persist_failed",
+            event="grok_daily_budget_unrefunded",
+            chars=chars,
+            error=type(exc).__name__,
+        )
         return
     _spent_chars = updated
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     """Send POST /tts and return the open streaming response, or raise ApiError before any audio. The text is
-    charged to the day's budget first, and given back if xAI sends no audio."""
+    charged to the day's budget first, and given back if this raises. extensions["grok_charge"] is the (chars, day)
+    taken, so a caller that reads no audio gives it back too — this returns before the body is read."""
     chars = len(body["text"])
     _charge(chars)
     day = _spent_day
     try:
-        return await _send_tts(client, body)
+        response = await _send_tts(client, body)
     except BaseException:
         _refund(chars, day)
         raise
+    response.extensions["grok_charge"] = (chars, day)
+    return response
 
 
 async def _send_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
@@ -836,6 +864,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     await slot.__aenter__()
     try:
         upstream = await _open_tts(_client(), body)
+        charged = upstream.extensions["grok_charge"]
     except BaseException:
         await slot.__aexit__(None, None, None)
         raise
@@ -854,6 +883,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     async def relay() -> AsyncIterator[bytes]:
         carry = b""  # an odd byte split across chunks waits for its other half
         n_bytes = 0
+        finished = False
         try:
             async for chunk in upstream.aiter_bytes():
                 data = carry + chunk
@@ -862,6 +892,7 @@ async def synthesise_stream(req: SynthesiseRequest):
                 if cut:
                     n_bytes += cut
                     yield s16le_to_f32le(data[:cut])
+            finished = True
         except httpx.HTTPError as exc:
             # The 200 is sent, so the status can't change. Raising aborts the response: the connection closes without
             # the chunked body's terminator, and the client sees an incomplete response, not a clean end of truncated
@@ -869,6 +900,9 @@ async def synthesise_stream(req: SynthesiseRequest):
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
             raise StreamAborted(f"xAI's stream failed: {type(exc).__name__}") from None
         finally:
+            # A finished 200 with no samples is the same as /synthesise's empty-audio 502: xAI rendered nothing.
+            if finished and n_bytes == 0:
+                _refund(*charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
     headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
@@ -881,6 +915,7 @@ async def synthesise(req: SynthesiseRequest):
     pcm = bytearray()
     async with _slot():
         upstream = await _open_tts(_client(), body)
+        charged = upstream.extensions["grok_charge"]
         try:
             async for chunk in upstream.aiter_bytes():
                 pcm += chunk
@@ -893,6 +928,8 @@ async def synthesise(req: SynthesiseRequest):
     if len(pcm) % 2:
         pcm = pcm[:-1]
     if not pcm:
+        # 200 with no samples: xAI rendered nothing, so the characters charged before the call are given back.
+        _refund(*charged)
         raise ApiError(502, "xAI returned no audio")
     name = f"{uuid.uuid4().hex}.wav"
     await asyncio.to_thread(_store_wav, name, bytes(pcm))
