@@ -361,9 +361,19 @@ def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
 
 
 def _is_home_env(instruction: str) -> bool:
-    return instruction.split(None, 1)[0].upper() == "ENV" and instruction.split(None, 1)[1].strip() == (
-        f"HOME=/home/{IMAGE_USER}"
-    )
+    parts = instruction.split(None, 1)
+    value = parts[1] if len(parts) == 2 else ""
+    return bool(parts) and parts[0].upper() == "ENV" and value.strip() == f"HOME=/home/{IMAGE_USER}"
+
+
+def test_home_env_scan_rejects_bare_and_blank_instructions() -> None:
+    # A Dockerfile scan passes each instruction here. A bare ENV, or a blank line a caller did not drop,
+    # is not the image user's HOME — the scan must say so, not raise IndexError.
+    assert not any(_is_home_env(i) for i in _instructions("FROM y\nENV\n"))
+    assert _is_home_env("ENV") is False
+    assert _is_home_env("") is False
+    assert _is_home_env("   ") is False
+    assert _is_home_env(f"ENV HOME=/home/{IMAGE_USER}") is True
 
 
 def _users(instructions: list[str]) -> list[str]:
