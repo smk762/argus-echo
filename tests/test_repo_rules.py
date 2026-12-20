@@ -89,13 +89,62 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
         assert pins and loose == [], f"{engine}: {constraints} has entries that aren't exact pins: {loose}"
 
 
+#: Leading distribution name on a constraints line. Version specifiers, extras and environment
+#: markers are not part of the name, so splitting on ``==`` is not enough to recognise it.
+_REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
+_BANNED_IMAGE_PACKAGES = frozenset({"orjson", "gradio"})
+
+
+def _constraint_names(text: str) -> set[str]:
+    """Lowercased distribution names in *text*. Comments and pip option lines are ignored.
+
+    ``orjson>=3.10``, ``gradio~=5.0``, ``orjson[extra]`` and ``gradio ; python_version >= "3.10"``
+    are ``orjson`` or ``gradio``. A split on ``==`` keeps the specifier in the name, so the ban misses them.
+    """
+    names: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        if match := _REQUIREMENT_NAME.match(line):
+            names.add(match.group(1).lower())
+    return names
+
+
+def _banned_constraint_hits(paths: list[Path]) -> dict[Path, set[str]]:
+    """Banned names in each constraints file. An empty glob used to pass the guard without reading anything."""
+    assert paths, "no *constraints.txt under engines/; the orjson/gradio guard would pass vacuously"
+    return {path: _constraint_names(path.read_text()) & _BANNED_IMAGE_PACKAGES for path in paths}
+
+
 def test_no_image_pins_orjson_or_gradio() -> None:
     # Every orjson release is vulnerable with no fix (CVE-2026-111182 and others); gradio pulls it in.
-    for path in sorted(ENGINES.rglob("*constraints.txt")):
-        names = {line.split("==")[0].strip().lower() for line in path.read_text().splitlines()}
-        assert not names & {"orjson", "gradio"}, path
+    hits = _banned_constraint_hits(sorted(ENGINES.rglob("*constraints.txt")))
+    assert not any(hits.values()), hits
     installs = _install_commands((ENGINES / "qwen" / "Dockerfile").read_text(), "qwen-tts")
     assert installs and all("--no-deps" in i for i in installs), installs
+
+
+def test_the_constraint_name_scan_bites(tmp_path: Path) -> None:
+    # ``line.split("==")[0]`` keeps a non-pin, an extra or a marker in the name, so it never equals the ban.
+    for line, name in (
+        ("orjson>=3.10", "orjson"),
+        ("gradio~=5.0", "gradio"),
+        ("orjson<4", "orjson"),
+        ("orjson[extra]", "orjson"),
+        ('gradio ; python_version >= "3.10"', "gradio"),
+        ("Gradio[standard]==5.0", "gradio"),
+        ('orjson==3.10.15 ; python_version >= "3.10"', "orjson"),
+    ):
+        assert _constraint_names(line) == {name}, line
+    clean = tmp_path / "constraints.txt"
+    clean.write_text("torch==2.6.0\n# orjson and gradio were removed\n")
+    assert _banned_constraint_hits([clean]) == {clean: set()}
+    banned = tmp_path / "server-constraints.txt"
+    banned.write_text("orjson>=3.10\ngradio~=5.0\norjson[extra]\n")
+    assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
+    with pytest.raises(AssertionError, match="vacuously"):
+        _banned_constraint_hits([])
 
 
 def test_the_install_scan_joins_continuation_lines() -> None:
@@ -312,9 +361,19 @@ def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
 
 
 def _is_home_env(instruction: str) -> bool:
-    return instruction.split(None, 1)[0].upper() == "ENV" and instruction.split(None, 1)[1].strip() == (
-        f"HOME=/home/{IMAGE_USER}"
-    )
+    parts = instruction.split(None, 1)
+    value = parts[1] if len(parts) == 2 else ""
+    return bool(parts) and parts[0].upper() == "ENV" and value.strip() == f"HOME=/home/{IMAGE_USER}"
+
+
+def test_home_env_scan_rejects_bare_and_blank_instructions() -> None:
+    # A Dockerfile scan passes each instruction here. A bare ENV, or a blank line a caller did not drop,
+    # is not the image user's HOME — the scan must say so, not raise IndexError.
+    assert not any(_is_home_env(i) for i in _instructions("FROM y\nENV\n"))
+    assert _is_home_env("ENV") is False
+    assert _is_home_env("") is False
+    assert _is_home_env("   ") is False
+    assert _is_home_env(f"ENV HOME=/home/{IMAGE_USER}") is True
 
 
 def _users(instructions: list[str]) -> list[str]:
@@ -807,10 +866,79 @@ def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
     assert compose and "ARGUS_PUBLISHED_BIND" in compose["body"] and "ARGUS_ADMIN_INSECURE" in compose["body"]
 
 
+def _voice_policy_resources(doc: str) -> set[str]:
+    """Key suffixes of every Resource ARN in the doc's JSON policy blocks.
+
+    ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. An ARN that is not
+    ``voice/<key>`` is kept as written, so a bucket-wide grant cannot disappear from the set.
+    The single-element ``"Resource": ["arn:aws:s3:::voice/..."]`` form is collected from the
+    whole doc as well, so a statement outside a fence still counts.
+    """
+    keys: list[str] = []
+    for block in re.findall(r"```json\b(.*?)```", doc, re.S):
+        for array in re.findall(r'"Resource"\s*:\s*\[(.*?)\]', block, re.S):
+            for arn in re.findall(r"arn:aws:s3:::([^\s\"\\,]+)", array):
+                keys.append(arn.removeprefix("voice/"))
+    keys.extend(re.findall(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', doc))
+    return set(keys)
+
+
+def _bucket_wildcard(resource: str) -> bool:
+    """True when *resource* grants the whole bucket (``voice/*`` → ``*``) rather than one prefix."""
+    if resource in {"*", "/*"} or resource.startswith("*"):
+        return True
+    # ``voice*`` has no directory; ``generated/voice/*`` does, and is the one allowed prefix.
+    return resource.endswith("*") and "/" not in resource[:-1]
+
+
 def test_the_miso_s3_docs_keep_voice_clones_private() -> None:
     """Clone prompts are a voice identity: the docs must not ask for a publicly readable bucket."""
     doc = (ROOT / "docs" / "miso-config.md").read_text()
     assert "The objects must be readable there" not in doc
     assert "Only `generated/voice/` must be readable there; keep `voice_clones/` private" in doc
-    policy = re.search(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', doc)
-    assert policy is not None and policy.group(1) == "generated/voice/*"
+    # Every Resource, not the first: re.search used to let a later public statement through.
+    resources = _voice_policy_resources(doc)
+    assert resources == {"generated/voice/*"}
+    assert not any("voice_clones" in resource for resource in resources)
+    assert not any(_bucket_wildcard(resource) for resource in resources)
+
+
+def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
+    """A second Resource must fail the privacy rule. re.search only ever returned the first."""
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    needle = '"Resource": ["arn:aws:s3:::voice/generated/voice/*"]'
+    assert needle in doc
+    later_clones = doc.replace(
+        needle,
+        needle + "\n    },\n    {\n"
+        '      "Effect": "Allow",\n'
+        '      "Principal": {"AWS": ["*"]},\n'
+        '      "Action": ["s3:GetObject"],\n'
+        '      "Resource": ["arn:aws:s3:::voice/voice_clones/*"]',
+        1,
+    )
+    first = re.search(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', later_clones)
+    assert first is not None and first.group(1) == "generated/voice/*"
+    clones = _voice_policy_resources(later_clones)
+    assert clones == {"generated/voice/*", "voice_clones/*"}
+    assert any("voice_clones" in resource for resource in clones)
+
+    later_bucket = doc.replace(
+        needle,
+        needle + "\n    },\n    {\n"
+        '      "Effect": "Allow",\n'
+        '      "Principal": {"AWS": ["*"]},\n'
+        '      "Action": ["s3:GetObject"],\n'
+        '      "Resource": ["arn:aws:s3:::voice/*"]',
+        1,
+    )
+    opened = _voice_policy_resources(later_bucket)
+    assert "*" in opened and _bucket_wildcard("*")
+    assert opened != {"generated/voice/*"}
+
+    same_array = doc.replace(
+        needle,
+        '"Resource": ["arn:aws:s3:::voice/generated/voice/*", "arn:aws:s3:::voice/voice_clones/*"]',
+        1,
+    )
+    assert "voice_clones/*" in _voice_policy_resources(same_array)

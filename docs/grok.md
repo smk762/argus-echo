@@ -119,9 +119,10 @@ so three things bound who can spend it and how much:
   it over https so the token never crosses the network in cleartext.
 - **The daily budget.** The engine counts the characters it sends to xAI each UTC day and refuses synthesis with
   `429` once `GROK_DAILY_CHARS` (default 250,000, about $3.75) would be passed, until midnight UTC. Characters xAI
-  refused or never received aren't counted. `/health` reports `daily_chars` (`limit`, `used`). The count is kept in
-  memory, so a restart clears it, and it is per engine process, not per consumer: one consumer can use all of it.
-  `GROK_DAILY_CHARS=0` removes the limit.
+  refused or never received aren't counted. `/health` reports `daily_chars` (`limit`, `used`). The count is stored
+  under `GROK_DATA_DIR`, keyed by the UTC date, so a restart does not clear it. It is one total for every process
+  that shares that directory, not per consumer: one consumer can use all of it. `GROK_DAILY_CHARS=0` removes the
+  limit.
 
 There is no "login with Grok". xAI documents no OAuth client for third-party apps to call its API, and tokens from
 an X or SuperGrok login are often refused by the TTS endpoint. The engine therefore takes an API key only
@@ -135,7 +136,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_API_BASE` | `https://api.x.ai/v1` | |
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
-| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day, over all callers; past it synthesis is `429` until midnight UTC. `0` means no limit |
+| `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day, over all callers; past it synthesis is `429` until midnight UTC. Stored under `GROK_DATA_DIR` keyed by the UTC date, so a restart does not clear it. `0` means no limit |
 | `GROK_MAX_AUDIO_S` | `1800` | Most audio `/synthesise` holds in memory from one xAI reply; past it the request is a `502` |
 | `GROK_TIMEOUT_S` | `120` | One xAI call |
 | `GROK_KEEPALIVE_S` | `300` | How long an idle connection to xAI is kept for the next request. Requests share a pool of connections, so only the first one after an idle spell pays for DNS and TLS |

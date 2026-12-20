@@ -17,6 +17,7 @@ until a request needs one.
 
 import importlib.util
 import io
+import json
 import math
 import os
 import re
@@ -179,17 +180,45 @@ def test_slug_id_makes_a_valid_companion_id_and_leaves_one_alone_in_every_engine
 
 # ── prompt.safetensors headers ────────────────────────────────────────────────
 
+# Well-formed header with a non-string metadata value. The length prefix must be len(payload): a
+# shorter one (the old literal 22) truncates the JSON and only exercises the malformed-header path.
+_NON_STRING_METADATA = b'{"__metadata__":{"a":1}}'
+
 
 @given(data=st.one_of(malformed_prompts(), prompt_files()))
 @example(data=(5000).to_bytes(8, "little") + b"[" * 5000)  # nested past the JSON parser's recursion limit
 @example(data=(2).to_bytes(8, "little") + b"{}")
-@example(data=(24).to_bytes(8, "little") + b'{"__metadata__":{"a":1}}')  # the header length is the payload's 24 bytes
+@example(data=len(_NON_STRING_METADATA).to_bytes(8, "little") + _NON_STRING_METADATA)
 def test_safetensors_metadata_is_a_string_map_or_value_error_in_every_engine(data):
     answers = {engine: _outcome(read, data) for engine, read in _copies("_safetensors_metadata").items()}
     for kind, metadata in answers.values():
         if kind == "value":
             assert isinstance(metadata, dict)
             assert all(isinstance(k, str) and isinstance(v, str) for k, v in metadata.items())
+    _assert_alike(answers)
+
+
+def test_well_formed_non_string_metadata_is_not_returned_raw():
+    """A header whose metadata value is not a string is parsed whole, then refused or stringified.
+
+    Returning ``{"a": 1}`` would fail the string-map check. A short length prefix never gets here:
+    the reader stops at truncated JSON and raises for a malformed header instead.
+    """
+    payload = _NON_STRING_METADATA
+    data = len(payload).to_bytes(8, "little") + payload
+    assert json.loads(payload) == {"__metadata__": {"a": 1}}
+    assert int.from_bytes(data[:8], "little") == len(payload) == len(data) - 8
+    answers = {}
+    for engine, read in _copies("_safetensors_metadata").items():
+        try:
+            metadata = read(data)
+        except ValueError as exc:
+            assert "malformed header" not in str(exc), (engine, exc)
+            answers[engine] = ("refused", None)
+        else:
+            assert isinstance(metadata, dict), engine
+            assert all(isinstance(k, str) and isinstance(v, str) for k, v in metadata.items()), (engine, metadata)
+            answers[engine] = ("value", metadata)
     _assert_alike(answers)
 
 

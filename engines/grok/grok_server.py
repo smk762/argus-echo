@@ -34,7 +34,8 @@ Env vars:
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
   GROK_DAILY_CHARS        — most characters sent to xAI per UTC day; past it synthesis is 429 until midnight UTC
-                            (default 250000, about $3.75 a day; 0 means no limit). Counted in memory: a restart clears it
+                            (default 250000, about $3.75 a day; 0 means no limit). Stored under GROK_DATA_DIR,
+                            keyed by the UTC date, so a restart does not clear it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import math
 import os
 import re
@@ -65,6 +67,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -175,9 +178,11 @@ HONOURED_FIELDS = [
 ]
 
 # A voice id the engine forwards into an xAI URL or body: xAI's ids are 8 lowercase characters, its built-in names
-# are words; nothing outside this reaches xAI.
-_VOICE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_MEDIA_NAME_RE = re.compile(r"[0-9a-f]{32}\.wav")
+# are words; nothing outside this reaches xAI. `\A`/`\Z` (not `$`, which allows a trailing newline) so match,
+# search and fullmatch all require the whole string. Callers use fullmatch as well.
+_VOICE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+# A WAV this engine stored (uuid4().hex + ".wav"). Same anchors; the handler also confines the resolved path.
+_MEDIA_NAME_RE = re.compile(r"\A[0-9a-f]{32}\.wav\Z")
 
 
 class LanguageError(ValueError):
@@ -456,7 +461,8 @@ async def _slot() -> AsyncIterator[None]:
 
 
 def _voice(req: SynthesiseRequest) -> str:
-    voice = (req.voice_clone_id or req.speaker or DEFAULT_VOICE).strip()
+    # Not stripped: ``"abc\n".strip()`` is ``"abc"``, which would pass the check and be sent to xAI.
+    voice = req.voice_clone_id or req.speaker or DEFAULT_VOICE
     if not _VOICE_ID_RE.fullmatch(voice):
         raise ApiError(422, "voice_clone_id / speaker must match ^[A-Za-z0-9_-]{1,64}$")
     return voice
@@ -502,16 +508,47 @@ def _error(exc: ApiError) -> JSONResponse:
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
 # GROK_MAX_CHARS limits one request, this limits their sum. One process, one event loop: no await between the check
-# and the add, so concurrent requests can't both take the last of it.
-_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts
+# and the add, so concurrent requests can't both take the last of it. The count is also written under DATA_DIR,
+# keyed by the UTC date, so a restart cannot spend the day's budget again.
+_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
 _spent_chars = 0
+
+
+def _utc_date(day: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(day * 86400))
+
+
+def _budget_path(day: int) -> Path:
+    return DATA_DIR / "daily-chars" / f"{_utc_date(day)}.json"
+
+
+def _load_spent(day: int) -> int:
+    """Characters already sent on this UTC day, from the data directory. Missing or unreadable is 0."""
+    try:
+        data = json.loads(_budget_path(day).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    date = _utc_date(day)
+    chars = data.get("chars") if isinstance(data, dict) and data.get("day") == date else None
+    if isinstance(chars, bool) or not isinstance(chars, int) or chars < 0:
+        return 0
+    return chars
+
+
+def _write_spent(day: int, chars: int) -> None:
+    """Record *chars* for this UTC day. Raises OSError if the data directory cannot be written."""
+    path = _budget_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.part")
+    tmp.write_text(json.dumps({"day": _utc_date(day), "chars": chars}), encoding="utf-8")
+    tmp.replace(path)
 
 
 def _spent_today() -> int:
     global _spent_day, _spent_chars
     today = int(time.time() // 86400)
     if today != _spent_day:
-        _spent_day, _spent_chars = today, 0
+        _spent_day, _spent_chars = today, _load_spent(today)
     return _spent_chars
 
 
@@ -527,27 +564,41 @@ def _charge(chars: int) -> None:
             f"({spent} used, {chars} asked); it resets at midnight UTC",
             retry_after=int(86400 - time.time() % 86400) + 1,
         )
+    try:
+        _write_spent(_spent_day, spent + chars)
+    except OSError as exc:
+        logger.warning("grok_daily_budget_persist_failed", error=type(exc).__name__)
+        raise ApiError(503, "the daily character budget could not be recorded under GROK_DATA_DIR") from None
     _spent_chars = spent + chars
 
 
 def _refund(chars: int, day: int) -> None:
-    """Give back a charge xAI never rendered (it refused the request, or could not be reached)."""
+    """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
     global _spent_chars
-    if day == _spent_day:
-        _spent_chars = max(0, _spent_chars - chars)
+    if day != _spent_day:
+        return
+    _spent_chars = max(0, _spent_chars - chars)
+    try:
+        _write_spent(day, _spent_chars)
+    except OSError as exc:
+        # Keep the in-memory refund. A failed write overcounts after a restart, which still holds the cap.
+        logger.warning("grok_daily_budget_persist_failed", error=type(exc).__name__)
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     """Send POST /tts and return the open streaming response, or raise ApiError before any audio. The text is
-    charged to the day's budget first, and given back if xAI sends no audio."""
+    charged to the day's budget first, and given back if this raises. extensions["grok_charge"] is the (chars, day)
+    taken, so a caller that reads no audio gives it back too — this returns before the body is read."""
     chars = len(body["text"])
     _charge(chars)
     day = _spent_day
     try:
-        return await _send_tts(client, body)
+        response = await _send_tts(client, body)
     except BaseException:
         _refund(chars, day)
         raise
+    response.extensions["grok_charge"] = (chars, day)
+    return response
 
 
 async def _send_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
@@ -755,6 +806,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     await slot.__aenter__()
     try:
         upstream = await _open_tts(_client(), body)
+        charged = upstream.extensions["grok_charge"]
     except BaseException:
         await slot.__aexit__(None, None, None)
         raise
@@ -773,6 +825,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     async def relay() -> AsyncIterator[bytes]:
         carry = b""  # an odd byte split across chunks waits for its other half
         n_bytes = 0
+        finished = False
         try:
             async for chunk in upstream.aiter_bytes():
                 data = carry + chunk
@@ -781,6 +834,7 @@ async def synthesise_stream(req: SynthesiseRequest):
                 if cut:
                     n_bytes += cut
                     yield s16le_to_f32le(data[:cut])
+            finished = True
         except httpx.HTTPError as exc:
             # The 200 is sent, so the status can't change. Raising aborts the response: the connection closes without
             # the chunked body's terminator, and the client sees an incomplete response, not a clean end of truncated
@@ -788,6 +842,9 @@ async def synthesise_stream(req: SynthesiseRequest):
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
             raise StreamAborted(f"xAI's stream failed: {type(exc).__name__}") from None
         finally:
+            # A finished 200 with no samples is the same as /synthesise's empty-audio 502: xAI rendered nothing.
+            if finished and n_bytes == 0:
+                _refund(*charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
     headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
@@ -800,6 +857,7 @@ async def synthesise(req: SynthesiseRequest):
     pcm = bytearray()
     async with _slot():
         upstream = await _open_tts(_client(), body)
+        charged = upstream.extensions["grok_charge"]
         try:
             async for chunk in upstream.aiter_bytes():
                 pcm += chunk
@@ -812,6 +870,8 @@ async def synthesise(req: SynthesiseRequest):
     if len(pcm) % 2:
         pcm = pcm[:-1]
     if not pcm:
+        # 200 with no samples: xAI rendered nothing, so the characters charged before the call are given back.
+        _refund(*charged)
         raise ApiError(502, "xAI returned no audio")
     name = f"{uuid.uuid4().hex}.wav"
     await asyncio.to_thread(_store_wav, name, bytes(pcm))
@@ -866,12 +926,18 @@ def _prune_media() -> None:
 @app.get("/media/{name}")
 async def media(name: str):
     try:
+        if not _MEDIA_NAME_RE.fullmatch(name):
+            raise PathRefused("media name: is not a safe name")
         path = safe_join(DATA_DIR, safe_name(name, pattern=_MEDIA_NAME_RE), label="media name")
+        root = Path(DATA_DIR).resolve()
+        resolved = path.resolve()
+        if resolved == root or not resolved.is_relative_to(root):
+            raise PathRefused("media name: is outside its root")
     except PathRefused:
         return JSONResponse(status_code=404, content={"error": "not found"})
-    if not path.is_file():
+    if not resolved.is_file():
         return JSONResponse(status_code=404, content={"error": "not found"})
-    return FileResponse(path, media_type="audio/wav")
+    return FileResponse(resolved, media_type="audio/wav")
 
 
 # ── Voices ────────────────────────────────────────────────────────────────────
@@ -1010,12 +1076,24 @@ async def clone_voice(
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
 
+def _custom_voice_path(voice_id: str) -> str:
+    """xAI path for one custom voice.
+
+    Quoted so a slash, ``?`` or newline cannot retarget the request. ``quote`` leaves ``.``
+    unencoded, and httpx removes ``.`` and ``..`` as dot-segments, so an id that is empty or
+    otherwise not one safe segment is rejected before the path is built.
+    """
+    if not _VOICE_ID_RE.fullmatch(voice_id):
+        raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
+    return "/custom-voices/" + quote(voice_id, safe="")
+
+
 @app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(voice_id: str):
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
     try:
-        r = await _client().delete(f"/custom-voices/{voice_id}", headers=_auth())
+        r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
     except httpx.HTTPError as exc:
         raise _transport_error(exc) from None
     if not 200 <= r.status_code < 300:  # a 204 No Content is a delete done, not an error
