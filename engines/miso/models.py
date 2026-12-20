@@ -84,6 +84,11 @@ def _multinomial_sample_one_no_sync(probs):  # Does multinomial sampling without
 
 
 def sample_topk(logits: torch.Tensor, topk: int, temperature: float):
+    # NaN/Inf (fp16 overflow) compare false, so they survive the top-k mask and
+    # log_softmax returns NaN probabilities. Fail here instead of inside the sampler.
+    if not torch.isfinite(logits).all():
+        raise RuntimeError("sample_topk received non-finite logits")
+
     logits = logits / temperature
 
     # torch.topk raises outside 1..vocab (0 and negative also disable filtering).
