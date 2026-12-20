@@ -255,7 +255,9 @@ class LoadPromptTests(_Base):
             "bool ref_code": [FakeItem(FakeTensor((5, 16), floating=False, dtype="bool"), FakeTensor((8,)), False,
                                        True, "x")],
             "no ref_code": [FakeItem(None, FakeTensor((8,)), False, True, "x")],
-            "both modes": [FakeItem(None, FakeTensor((8,)), True, True, None)],
+            # Valid as x-vector-only and as ICL; only the two flags conflict. A missing
+            # ref_code or ref_text would already be refused and would not test exclusivity.
+            "both modes": [FakeItem(FakeTensor((5, 16), floating=False), FakeTensor((8,)), True, True, "x")],
             "neither mode": [FakeItem(None, FakeTensor((8,)), False, False, None)],
             "int mode": [FakeItem(None, FakeTensor((8,)), 1, False, None)],
             "2-D embedding": [FakeItem(None, FakeTensor((2, 8)), True, False, None)],
@@ -277,6 +279,22 @@ class LoadPromptTests(_Base):
                 tts_server._load_prompt(saved(obj))
         with self.assertRaisesRegex(ValueError, "not a Qwen clone"):
             tts_server._load_prompt(b"garbage")
+
+    def test_both_modes_is_refused_only_for_the_mode_conflict(self):
+        """Refusal must be the mode conflict, not a missing ICL field.
+
+        The payload loads as x-vector-only and as ICL. If the exclusivity check were
+        removed, both modes set would load too, and this test would fail.
+        """
+        code = FakeTensor((5, 16), floating=False)
+        embedding = FakeTensor((8,))
+        with self.assertRaisesRegex(ValueError, "exactly one of x_vector_only_mode and icl_mode"):
+            tts_server._load_prompt(saved([FakeItem(code, embedding, True, True, "x")]))
+        xvec = tts_server._load_prompt(saved([FakeItem(code, embedding, True, False, "x")]))[0]
+        icl = tts_server._load_prompt(saved([FakeItem(code, embedding, False, True, "x")]))[0]
+        self.assertEqual((xvec.x_vector_only_mode, xvec.icl_mode, xvec.ref_code), (True, False, None))
+        self.assertEqual((icl.x_vector_only_mode, icl.icl_mode, icl.ref_text), (False, True, "x"))
+        self.assertEqual(icl.ref_code.shape, (5, 16))
 
     def test_prompt_is_not_unpickled_without_scoped_safe_globals(self):
         """A torch without the safe_globals context manager would need add_safe_globals, which widens the
@@ -585,7 +603,11 @@ class ImportTests(_Base):
         cases = {
             "no flags": save({"ref_spk_embedding": spk}),
             "bad flag": save({"ref_spk_embedding": spk}, metadata={**flags, "icl_mode": "yes"}),
-            "both modes": save({"ref_spk_embedding": spk}, metadata={**flags, "icl_mode": "true"}),
+            # Valid as x-vector-only (embedding only) and as ICL (code + text); only both flags conflict.
+            "both modes": save(
+                {"ref_spk_embedding": spk, "ref_code": np.zeros((5, 16), np.int64)},
+                metadata={"x_vector_only_mode": "true", "icl_mode": "true", "ref_text": "x"},
+            ),
             "nan": save({"ref_spk_embedding": np.full(1024, np.nan, np.float32)}, metadata=flags),
             "int embedding": save({"ref_spk_embedding": spk.astype(np.int32)}, metadata=flags),
             "odd dtype": save({"ref_spk_embedding": spk}, metadata={**flags, "ref_spk_embedding_dtype": "complex64"}),
@@ -601,6 +623,8 @@ class ImportTests(_Base):
         for name, prompt in cases.items():
             r = self._import(archive(prompt, {"companion_id": "bad"}))
             self.assertEqual(r.status_code, 422, (name, r.text))
+            if name == "both modes":
+                self.assertIn("exactly one of x_vector_only_mode and icl_mode", r.text)
         self.assertEqual(self.s3.objects, {})
 
     def test_failed_upload_rolls_back_meta_and_preserves_consistency(self):
