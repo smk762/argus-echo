@@ -89,13 +89,62 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
         assert pins and loose == [], f"{engine}: {constraints} has entries that aren't exact pins: {loose}"
 
 
+#: Leading distribution name on a constraints line. Version specifiers, extras and environment
+#: markers are not part of the name, so splitting on ``==`` is not enough to recognise it.
+_REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
+_BANNED_IMAGE_PACKAGES = frozenset({"orjson", "gradio"})
+
+
+def _constraint_names(text: str) -> set[str]:
+    """Lowercased distribution names in *text*. Comments and pip option lines are ignored.
+
+    ``orjson>=3.10``, ``gradio~=5.0``, ``orjson[extra]`` and ``gradio ; python_version >= "3.10"``
+    are ``orjson`` or ``gradio``. A split on ``==`` keeps the specifier in the name, so the ban misses them.
+    """
+    names: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        if match := _REQUIREMENT_NAME.match(line):
+            names.add(match.group(1).lower())
+    return names
+
+
+def _banned_constraint_hits(paths: list[Path]) -> dict[Path, set[str]]:
+    """Banned names in each constraints file. An empty glob used to pass the guard without reading anything."""
+    assert paths, "no *constraints.txt under engines/; the orjson/gradio guard would pass vacuously"
+    return {path: _constraint_names(path.read_text()) & _BANNED_IMAGE_PACKAGES for path in paths}
+
+
 def test_no_image_pins_orjson_or_gradio() -> None:
     # Every orjson release is vulnerable with no fix (CVE-2026-111182 and others); gradio pulls it in.
-    for path in sorted(ENGINES.rglob("*constraints.txt")):
-        names = {line.split("==")[0].strip().lower() for line in path.read_text().splitlines()}
-        assert not names & {"orjson", "gradio"}, path
+    hits = _banned_constraint_hits(sorted(ENGINES.rglob("*constraints.txt")))
+    assert not any(hits.values()), hits
     installs = _install_commands((ENGINES / "qwen" / "Dockerfile").read_text(), "qwen-tts")
     assert installs and all("--no-deps" in i for i in installs), installs
+
+
+def test_the_constraint_name_scan_bites(tmp_path: Path) -> None:
+    # ``line.split("==")[0]`` keeps a non-pin, an extra or a marker in the name, so it never equals the ban.
+    for line, name in (
+        ("orjson>=3.10", "orjson"),
+        ("gradio~=5.0", "gradio"),
+        ("orjson<4", "orjson"),
+        ("orjson[extra]", "orjson"),
+        ('gradio ; python_version >= "3.10"', "gradio"),
+        ("Gradio[standard]==5.0", "gradio"),
+        ('orjson==3.10.15 ; python_version >= "3.10"', "orjson"),
+    ):
+        assert _constraint_names(line) == {name}, line
+    clean = tmp_path / "constraints.txt"
+    clean.write_text("torch==2.6.0\n# orjson and gradio were removed\n")
+    assert _banned_constraint_hits([clean]) == {clean: set()}
+    banned = tmp_path / "server-constraints.txt"
+    banned.write_text("orjson>=3.10\ngradio~=5.0\norjson[extra]\n")
+    assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
+    with pytest.raises(AssertionError, match="vacuously"):
+        _banned_constraint_hits([])
 
 
 def test_the_install_scan_joins_continuation_lines() -> None:
