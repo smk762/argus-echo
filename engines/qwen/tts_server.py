@@ -2665,6 +2665,8 @@ def _store_imported_clone(
     # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
     src_name = src_name.encode("utf-8", "ignore").decode("utf-8").strip()[:200] if isinstance(src_name, str) else ""
     name = (name_override or "").strip() or src_name or companion_id
+    # name_override skipped the round-trip above, and so can companion_id: bound whichever name was chosen.
+    name = name.encode("utf-8", "ignore").decode("utf-8").strip()[:200] if isinstance(name, str) else ""
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,

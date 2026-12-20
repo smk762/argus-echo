@@ -8,6 +8,7 @@ import subprocess
 import sys
 import wave
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -299,6 +300,23 @@ def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai,
     assert gs._spent_today() == 3
 
 
+def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatch):
+    # xAI can answer 200 and send no PCM. That rendered nothing, so the characters charged before the call come back
+    # and a later utterance of the same size still fits the day's budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok([])
+    text = "abcdefgh"
+    buffered = client.post("/synthesise", json={"text": text})
+    assert buffered.status_code == 502 and "no audio" in buffered.json()["error"]
+    assert client.get("/health").json()["daily_chars"] == {"limit": 8, "used": 0}
+    streamed = client.post("/synthesise/stream", json={"text": text})
+    assert streamed.status_code == 200 and streamed.content == b""
+    assert client.get("/health").json()["daily_chars"]["used"] == 0
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": text}).status_code == 200
+    assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
 _BUDGET_SCRIPT = """
 import httpx, grok_server as gs
 from fastapi.testclient import TestClient
@@ -313,6 +331,49 @@ client = TestClient(gs.app)
 statuses = [client.post("/synthesise/stream", json={"text": t}).status_code for t in ("abcde", "f", "g")]
 print(*statuses, len(calls))
 """
+
+
+_RESTART_BUDGET_SCRIPT = """
+import sys
+import httpx
+import grok_server as gs
+from fastapi.testclient import TestClient
+
+calls = []
+def xai(request):
+    calls.append(request)
+    return httpx.Response(200, content=b"\\x00\\x00\\x01\\x00", headers={"content-type": "audio/pcm"})
+
+gs.transport = httpx.MockTransport(xai)
+client = TestClient(gs.app)
+if sys.argv[1] == "spend":
+    status = client.post("/synthesise/stream", json={"text": "abcde"}).status_code
+    print(status, len(calls))
+else:
+    used = client.get("/health").json()["daily_chars"]["used"]
+    status = client.post("/synthesise/stream", json={"text": "f"}).status_code
+    print(status, used, len(calls))
+"""
+
+
+def _run_budget_process(tmp_path, phase: str) -> list[str]:
+    env = dict(os.environ, ARGUS_ENV_FILE="off", GROK_DATA_DIR=str(tmp_path), XAI_API_KEY=KEY, GROK_DAILY_CHARS="5")
+    out = subprocess.run(
+        [sys.executable, "-c", _RESTART_BUDGET_SCRIPT, phase],
+        cwd=os.path.join(os.path.dirname(__file__), ".."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    return out.stdout.splitlines()[-1].split()
+
+
+def test_a_restart_does_not_reset_the_daily_character_budget(tmp_path):
+    # Two processes, one data directory: a restart (the second process) must not spend GROK_DAILY_CHARS again.
+    assert _run_budget_process(tmp_path, "spend") == ["200", "1"]
+    assert _run_budget_process(tmp_path, "again") == ["429", "5", "0"]
 
 
 def test_the_budget_is_read_from_the_environment_and_refuses_with_429(tmp_path):
@@ -750,3 +811,167 @@ def test_a_stream_xai_cuts_after_the_200_is_aborted_not_ended_cleanly(xai):
     assert len(raised) == 1 and "StreamAborted" in repr(raised[0])
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
     assert tracked.closed
+
+
+# ── voice ids and stored media names ─────────────────────────────────────────
+# Attack strings the unanchored patterns would accept as a prefix. fullmatch already
+# rejects them; match/search must too, and none of them may reach xAI or the filesystem.
+
+_ATTACK_VOICE_IDS = ("abc/../../x", "abc?x=1", "abc\n")
+_MEDIA_STEM = "ab" * 16 + ".wav"  # 32 hex chars + .wav
+
+
+def test_voice_id_regex_rejects_a_prefix_of_an_attack():
+    for voice_id in _ATTACK_VOICE_IDS:
+        assert gs._VOICE_ID_RE.fullmatch(voice_id) is None
+        assert gs._VOICE_ID_RE.match(voice_id) is None, voice_id
+        assert gs._VOICE_ID_RE.search(voice_id) is None, voice_id
+    assert gs._VOICE_ID_RE.fullmatch("eve")
+    assert gs._VOICE_ID_RE.fullmatch("nlbqfwie")
+    assert gs._VOICE_ID_RE.fullmatch("a" * 64)
+
+
+def test_media_name_regex_rejects_a_prefix_of_an_attack():
+    attacks = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+    for name in attacks:
+        assert gs._MEDIA_NAME_RE.fullmatch(name) is None
+        assert gs._MEDIA_NAME_RE.match(name) is None, name
+        assert gs._MEDIA_NAME_RE.search(name) is None, name
+    assert gs._MEDIA_NAME_RE.fullmatch(_MEDIA_STEM)
+
+
+def test_attack_voice_ids_are_rejected_before_xai(xai, client):
+    for voice_id in _ATTACK_VOICE_IDS:
+        deleted = client.delete("/clones/" + quote(voice_id, safe=""))
+        assert 400 <= deleted.status_code < 500, (voice_id, deleted.status_code, deleted.text)
+        cloned = client.post(
+            "/clone-voice",
+            data={"companion_id": voice_id},
+            files={"audio": ("a.wav", b"RIFF", "audio/wav")},
+        )
+        assert cloned.status_code == 422, (voice_id, cloned.status_code, cloned.text)
+        for field in ("speaker", "voice_clone_id"):
+            for path in ("/synthesise", "/synthesise/stream"):
+                before = len(xai.seen)
+                spoken = client.post(path, json={"text": "hi", field: voice_id})
+                # An unknown voice is also 422, so the status alone does not prove xAI was not called.
+                assert spoken.status_code == 422, (path, field, voice_id, spoken.status_code, spoken.text)
+                assert len(xai.seen) == before, (path, field, voice_id)
+    assert xai.seen == []
+
+
+def test_a_valid_voice_id_is_still_deleted_and_spoken(xai, client):
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.delete("/clones/nlbqfwie").status_code == 200
+    assert xai.seen[0].url.raw_path == b"/v1/custom-voices/nlbqfwie"
+    spoken = client.post("/synthesise", json={"text": "hi", "speaker": "eve"})
+    assert spoken.status_code == 200
+    assert xai.bodies("/v1/tts")[-1]["voice_id"] == "eve"
+
+
+def test_custom_voice_path_rejects_dot_segments_before_quoting():
+    # quote(safe="") leaves ".". DELETE /clones/{voice_id} forwards that id into
+    # _custom_voice_path; httpx would then remove "." / ".." and send the key elsewhere.
+    for voice_id in ("", ".", ".."):
+        with pytest.raises(gs.ApiError) as caught:
+            gs._custom_voice_path(voice_id)
+        assert caught.value.status == 422, voice_id
+    assert gs._custom_voice_path("nlbqfwie") == "/custom-voices/nlbqfwie"
+    assert gs._custom_voice_path("eve") == "/custom-voices/eve"
+
+
+def test_delete_quotes_a_voice_id_before_it_can_retarget_xai(xai, monkeypatch):
+    # Validation already blocks these. With that check forced open, the path must still be quoted:
+    # an unquoted slash collapses to another xAI path, and an unquoted `?` becomes the query string.
+    # re.Pattern.fullmatch is read-only, so the whole pattern object is replaced.
+    class _AcceptAny:
+        @staticmethod
+        def fullmatch(_value: str) -> object:
+            return object()
+
+    monkeypatch.setattr(gs, "_VOICE_ID_RE", _AcceptAny())
+    for voice_id in _ATTACK_VOICE_IDS:
+        xai.seen.clear()
+        with pytest.raises(gs.ApiError):
+            asyncio.run(gs.delete_clone(voice_id))
+        assert xai.seen, voice_id
+        request = xai.seen[0]
+        assert request.url.raw_path == b"/v1/custom-voices/" + quote(voice_id, safe="").encode(), request.url.raw_path
+        assert request.url.query == b""
+
+
+def test_attack_media_keys_are_not_read(xai, client, tmp_path):
+    assert tmp_path == gs.DATA_DIR
+    (tmp_path / _MEDIA_STEM).write_bytes(b"RIFF-OK")
+    (tmp_path / (_MEDIA_STEM + ".bak")).write_bytes(b"BAK-SECRET")
+    (tmp_path / (_MEDIA_STEM + "\n")).write_bytes(b"NL-SECRET")
+    sentinel = tmp_path.parent / f"passwd-{tmp_path.name}"
+    sentinel.write_bytes(b"PASSWD-SECRET")
+    assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
+    keys = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+    for key in keys:
+        response = client.get("/media/" + quote(key, safe=""))
+        assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
+        assert b"BAK-SECRET" not in response.content
+        assert b"NL-SECRET" not in response.content
+        assert b"PASSWD-SECRET" not in response.content
+    # httpx collapses an unencoded "/media/<stem>/../../etc/passwd" to "/etc/passwd"
+    # before send, so client.get never reaches media() and a 404 would pass even if the
+    # handler joined those segments. Percent-encoded dots are not dot-segments; deliver
+    # them as raw ASGI path bytes (one segment, so /media/{name} matches) and require the
+    # handler's body, not the router's.
+    sent: list[dict] = []
+    raw_path = "/media/" + quote(_MEDIA_STEM + "/../../etc/passwd", safe="").replace(".", "%2E")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": raw_path,
+        "raw_path": raw_path.encode("ascii"),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    async def run():
+        await gs.app(scope, receive, send)
+
+    asyncio.run(run())
+    assert sent[0]["status"] == 404, sent
+    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+    assert json.loads(body) == {"error": "not found"}
+    assert b"PASSWD-SECRET" not in body
+    assert b"BAK-SECRET" not in body
+    assert b"NL-SECRET" not in body
+    assert xai.seen == []
+
+
+def test_media_does_not_follow_a_symlink_outside_the_media_dir(xai, client, tmp_path):
+    secret = tmp_path.parent / f"linked-{tmp_path.name}.txt"
+    secret.write_bytes(b"LINK-SECRET")
+    link = tmp_path / ("cd" * 16 + ".wav")
+    link.symlink_to(secret)
+    response = client.get("/media/" + link.name)
+    assert response.status_code == 404
+    assert b"LINK-SECRET" not in response.content
+
+
+def test_media_does_not_open_a_resolved_path_outside_the_media_dir(xai, client, tmp_path, monkeypatch):
+    secret = tmp_path.parent / f"outside-{tmp_path.name}.txt"
+    secret.write_bytes(b"OUTSIDE-SECRET")
+    monkeypatch.setattr(gs, "safe_join", lambda *_args, **_kwargs: secret)
+    response = client.get("/media/" + _MEDIA_STEM)
+    assert response.status_code == 404
+    assert b"OUTSIDE-SECRET" not in response.content
+    assert secret.read_bytes() == b"OUTSIDE-SECRET"
