@@ -180,7 +180,9 @@ def test_a_clone_with_no_recorded_owner_stays_open_to_every_consumer(env, owner)
 
 def test_without_tokens_an_owned_clone_stays_closed_and_an_unowned_one_open(env, monkeypatch):
     # ECHO_CLONE_INSECURE names no consumer, so it records no owner and is nobody's owner.
-    monkeypatch.delenv("ECHO_CLONE_TOKENS")
+    # raising=False: conftest pops the variable, and this test is the unset state. delenv's default raises KeyError
+    # when it was never set.
+    monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
     monkeypatch.setenv("ECHO_CLONE_INSECURE", "1")
     _store(env, "alice", "argus-mask")
     _store(env, "bob", "-")
