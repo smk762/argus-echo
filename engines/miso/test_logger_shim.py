@@ -33,6 +33,19 @@ class CallWithNameTest(unittest.TestCase):
 
         self.assertEqual(srv._call_with_name(factory, ("echo",), {"x": 1}), ("echo", {"x": 1}))
 
+    def test_a_factory_keeps_the_keywords_its_signature_accepts(self):
+        seen = []
+
+        def factory(name, language=None):
+            seen.append((name, language))
+            return "logger"
+
+        result = srv._call_with_name(
+            factory, ("echo",), {"language": "fr", "cache_logger_on_first_use": True}
+        )
+        self.assertEqual(result, "logger")
+        self.assertEqual(seen, [("echo", "fr")])
+
 
 if __name__ == "__main__":
     unittest.main()
