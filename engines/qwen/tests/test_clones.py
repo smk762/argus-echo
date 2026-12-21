@@ -412,11 +412,11 @@ class MetaSizeCapTests(_Base):
             self.written += 8192
 
     def _last_part_first(self, Bucket, Key, buf):
-        half = len(self.BODY) // 2
-        buf.seek(half)
-        buf.write(self.BODY[half:])
+        head = 1024
+        buf.seek(head)
+        buf.write(self.BODY[head:])
         buf.seek(0)
-        buf.write(self.BODY[:half])  # the position is now `half`, under the cap; the buffer holds all of it
+        buf.write(self.BODY[:head])  # the position is now 1024, far under the cap; the buffer holds all of it
 
     def test_an_oversized_meta_is_refused_whatever_order_its_parts_arrive_in(self):
         for download in (self._in_order, self._last_part_first):
