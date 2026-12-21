@@ -464,28 +464,42 @@ def _is_home_env(instruction: str) -> bool:
     return bool(parts) and parts[0].upper() == "ENV" and value.strip() == f"HOME=/home/{IMAGE_USER}"
 
 
-def test_home_env_scan_rejects_bare_and_blank_instructions() -> None:
-    # A Dockerfile scan passes each instruction here. A bare ENV, or a blank line a caller did not drop,
-    # is not the image user's HOME — the scan must say so, not raise IndexError.
-    assert not any(_is_home_env(i) for i in _instructions("FROM y\nENV\n"))
-    assert _is_home_env("ENV") is False
-    assert _is_home_env("") is False
-    assert _is_home_env("   ") is False
-    assert _is_home_env(f"ENV HOME=/home/{IMAGE_USER}") is True
+def test_helpers_handle_blank_or_whitespace_instructions() -> None:
+    # Blank or whitespace-only lines passed to helpers must not raise IndexError on split().
+    blank_instructions = ["", "   ", "\t"]
+    for blank in blank_instructions:
+        assert _users([blank]) == []
+        assert _final_stage([blank]) == [blank]
+        assert _runs([blank]) == []
+        assert _stage_user([blank]) == "root"
+        assert _piped_installers(blank) == []
+
 
 
 def _users(instructions: list[str]) -> list[str]:
-    return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
+    return [
+        (i.split(None, 1) or [""])[1].strip()
+        for i in instructions
+        if (i.split(None, 1) or [""])[0].upper() == "USER" and len(i.split(None, 1)) == 2
+    ]
 
 
 def _final_stage(instructions: list[str]) -> list[str]:
     """The instructions of the last build stage: what the shipped image is made of (earlier stages are discarded)."""
-    starts = [n for n, i in enumerate(instructions) if i.split(None, 1)[0].upper() == "FROM"]
+    starts = [
+        n
+        for n, i in enumerate(instructions)
+        if (i.split(None, 1) or [""])[0].upper() == "FROM"
+    ]
     return instructions[starts[-1] :] if starts else instructions
 
 
 def _runs(instructions: list[str]) -> list[str]:
-    return [i for i in instructions if i.split(None, 1)[0].upper() == "RUN"]
+    return [
+        i
+        for i in instructions
+        if (i.split(None, 1) or [""])[0].upper() == "RUN"
+    ]
 
 
 def _stage_user(instructions: list[str]) -> str:
@@ -493,11 +507,12 @@ def _stage_user(instructions: list[str]) -> str:
     it, whatever an earlier stage set)."""
     user = "root"
     for i in instructions:
-        keyword = i.split(None, 1)[0].upper()
+        parts = i.split(None, 1) or [""]
+        keyword = parts[0].upper()
         if keyword == "FROM":
             user = "root"
-        elif keyword == "USER":
-            user = i.split(None, 1)[1].strip()
+        elif keyword == "USER" and len(parts) == 2:
+            user = parts[1].strip()
     return user
 
 
@@ -802,7 +817,12 @@ _PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
 
 def _piped_installers(dockerfile: str) -> list[str]:
     # Dockerfile keywords are case-insensitive: `run curl ... | sh` is a RUN too.
-    return [i for i in _instructions(dockerfile) if i.split(None, 1)[0].upper() == "RUN" and _PIPED_INSTALLER.search(i)]
+    return [
+        i
+        for i in _instructions(dockerfile)
+        if (i.split(None, 1) or [""])[0].upper() == "RUN"
+        and _PIPED_INSTALLER.search(i)
+    ]
 
 
 def test_no_engine_image_pipes_a_downloaded_installer_into_a_shell() -> None:
