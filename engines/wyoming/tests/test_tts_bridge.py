@@ -300,6 +300,30 @@ class LanguageTests(unittest.IsolatedAsyncioTestCase):
         await self._describe({"languages": ["en", "de"]})
         self.assertEqual(await self._describe(RuntimeError("503 loading")), [["en", "de"]] * 2)
 
+    async def test_a_slow_health_check_gives_up_quickly(self):
+        # Describe waits on this read, so it must give up fast when the sidecar hangs. The fake
+        # client records the timeout it was built with.
+        seen = []
+
+        class Hung:
+            def __init__(self, **kwargs):
+                seen.append(kwargs.get("timeout"))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url):
+                raise tts_bridge.httpx.ReadTimeout("health is hung", request=None)
+
+        with mock.patch.object(tts_bridge.httpx, "AsyncClient", Hung):
+            self.assertEqual(await tts_bridge._fetch_languages(), tts_bridge._XTTS_LANGS)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0])
+        self.assertLessEqual(seen[0], 3)
+
     async def test_the_environment_wins_and_health_is_not_read(self):
         calls = []
         with mock.patch.object(tts_bridge, "_ENV_LANGS", ["en", "fr"]), _sidecar({}, calls):
