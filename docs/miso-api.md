@@ -386,6 +386,10 @@ opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The
 `ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
 (`/synthesise`, `/synthesise/stream`) in an owned clone's voice needs its owner's token
 ([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
+That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the
+port sees every stored clone's `companion_id`, `voice_clone_id`, name, `owner` and the rest of its `meta.json`,
+other consumers' clones included. It gives no audio, and an owned clone's id is no use for synthesis, download,
+replace or delete without its owner's token.
 
 | Route | Effect | Response |
 | --- | --- | --- |

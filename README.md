@@ -110,7 +110,8 @@ replace, delete) need a named consumer's token from `ECHO_CLONE_TOKENS` (`argus-
 and are closed until one is configured; the engine logs who called and records them as the clone's `owner`, and
 other consumers get `404` from an owned clone's download, replace and delete. On Grok, synthesis spends your xAI credit, so it needs a consumer's token too. **On the other engines synthesis is always open, and `GET /clones` is on all of them**: keep the ports on a trusted network or behind an authenticating gateway, and reach engines and the
 broker from other machines over https (`https://<service>.smk.dog`-style), never plain http.
-On the grok engine an open port also lets anyone spend your xAI credit.
+A Wyoming bridge has no authentication either: the Grok one holds a consumer's token, so whoever reaches its port
+can spend your xAI credit, up to `GROK_DAILY_CHARS` a day ([docs/grok.md](docs/grok.md)).
 Clone a real person's voice only with their consent. Details: [docs/api.md#security](docs/api.md#security).
 
 ## Documentation

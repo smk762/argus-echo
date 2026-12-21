@@ -353,6 +353,8 @@ services:
       WYOMING_TTS_LANGUAGE: en
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
+  # Wyoming has no authentication, and this bridge holds a consumer's token: whoever reaches its port can spend xAI
+  # credit through it, up to GROK_DAILY_CHARS a day. Firewall the port before widening ECHO_BIND (docs/grok.md).
   wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-grok]
     build:
