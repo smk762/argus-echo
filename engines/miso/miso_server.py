@@ -2303,6 +2303,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=8)
         stop = threading.Event()
+        producer_done = threading.Event()  # set when _producer returns, however it ends
         SENTINEL = object()
         limit_s = _generation_deadline_s(prepared[4])
         deadline = time.monotonic() + limit_s
@@ -2346,20 +2347,37 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 _offer(SENTINEL)
             except Exception as exc:  # surfaced to the consumer, then logged
                 _offer(exc)
+            finally:
+                producer_done.set()
 
         _mgr.run_locked(_producer)  # no await since acquire_gen: the lock can't leak
+
+        async def _next_item():
+            """The next queued item. When the producer gave up on a stalled client it
+            queues nothing more, so the stream ends as soon as the queue is drained,
+            not after MISO_STREAM_CHUNK_TIMEOUT_S. Otherwise that timeout still applies."""
+            end = time.monotonic() + STREAM_CHUNK_TIMEOUT_S
+            while True:
+                try:
+                    return await asyncio.wait_for(queue.get(), 0.25)
+                except asyncio.TimeoutError:
+                    if producer_done.is_set() and queue.empty():
+                        logger.error(
+                            "miso_generation_timeout", request_id=request_id, endpoint="stream",
+                            reason="producer_gone",
+                        )
+                        raise StreamAborted("the generator stopped before the utterance was complete") from None
+                    if time.monotonic() >= end:
+                        logger.error(
+                            "miso_generation_timeout", request_id=request_id, endpoint="stream",
+                            reason="no_chunk", waited_s=STREAM_CHUNK_TIMEOUT_S,
+                        )
+                        raise StreamAborted(f"no chunk within {STREAM_CHUNK_TIMEOUT_S}s") from None
 
     async def body_iter():
         try:
             while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), STREAM_CHUNK_TIMEOUT_S)
-                except asyncio.TimeoutError:
-                    logger.error(
-                        "miso_generation_timeout", request_id=request_id, endpoint="stream",
-                        reason="no_chunk", waited_s=STREAM_CHUNK_TIMEOUT_S,
-                    )
-                    raise StreamAborted(f"no chunk within {STREAM_CHUNK_TIMEOUT_S}s") from None
+                item = await _next_item()
                 if item is SENTINEL:
                     break
                 if isinstance(item, Exception):

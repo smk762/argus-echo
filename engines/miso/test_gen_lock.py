@@ -104,6 +104,21 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await self._until_released())
         self.assertIn("miso_stream_stalled", [c.args[0] for c in log.warning.call_args_list])
 
+    async def test_stalled_stream_aborts_the_client_at_once(self):
+        """The producer gives up on a client that stops reading. The client must learn
+        that at once, not after MISO_STREAM_CHUNK_TIMEOUT_S: nothing else is coming."""
+        self.mgr._generator = _SlowGen(n=100, delay=0.0)
+        with mock.patch.object(srv, "STREAM_STALL_S", 0.3), mock.patch.object(
+            srv, "STREAM_CHUNK_TIMEOUT_S", 5.0
+        ), mock.patch.object(srv, "logger"):
+            resp = await srv.synthesise_stream(srv.SynthesiseRequest(text="hello"))
+            self.assertTrue(await self._until_released())  # the producer gave up on the client
+            t0 = time.monotonic()
+            with self.assertRaises(srv.StreamAborted):
+                async for _ in resp.body_iterator:
+                    pass
+            self.assertLess(time.monotonic() - t0, 2.0)
+
     async def test_stream_deadline_ends_the_stream_and_releases(self):
         self.mgr._generator = _SlowGen(n=1000, delay=0.02)
         with mock.patch.object(srv, "GEN_TIMEOUT_PAD_S", 0.2), mock.patch.object(
