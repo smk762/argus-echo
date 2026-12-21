@@ -13,11 +13,14 @@
   "compose-loopback",
   "cortex-copy",
   "cortex-fs-copy",
+  "cortex-private-import",
+  "cortex-util-copy",
   "data-path-join",
   "dockerfile-user-copy",
   "entrypoints-on-top",
   "handler-scans-all",
   "handrolled-health",
+  "inter-path-join",
   "missing-timeout",
   "model-call-bypass",
   "peer-url-fallback",
@@ -27,7 +30,9 @@
   "service-peer-label",
   "sibling-checkout-read",
   "silent-except",
+  "subprocess-timeout",
   "token-compare",
+  "unbounded-read",
   "urllib-scheme-allowlist"
  ],
  "entries": [
@@ -113,6 +118,18 @@
    "rule": "entrypoints-on-top",
    "path": "src/argus_echo/cli.py",
    "text": "\"\"\"``argus-echo`` command line.\"\"\"",
+   "count": 1
+  },
+  {
+   "rule": "inter-path-join",
+   "path": "engines/grok/grok_server.py",
+   "text": "tmp = DATA_DIR / f\".{name}.part\"",
+   "count": 1
+  },
+  {
+   "rule": "inter-path-join",
+   "path": "engines/xtts/xtts_server.py",
+   "text": "if os.path.isfile(os.path.join(checkpoint_dir, name)):",
    "count": 1
   },
   {

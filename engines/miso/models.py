@@ -83,10 +83,17 @@ def _multinomial_sample_one_no_sync(probs):  # Does multinomial sampling without
     return torch.argmax(probs / q, dim=-1, keepdim=True).to(dtype=torch.int)
 
 
+# `if not torch.isfinite(logits).all()` turns a device scalar into a Python bool and
+# drains the CUDA stream. That runs once per codebook token inside the sampler, which
+# undoes _multinomial_sample_one_no_sync. Opt in only while debugging fp16 overflow.
+_CHECK_FINITE_LOGITS = False
+
+
 def sample_topk(logits: torch.Tensor, topk: int, temperature: float):
     # NaN/Inf (fp16 overflow) compare false, so they survive the top-k mask and
-    # log_softmax returns NaN probabilities. Fail here instead of inside the sampler.
-    if not torch.isfinite(logits).all():
+    # log_softmax returns NaN probabilities. The guard syncs the device, so it stays
+    # off the per-token path unless _CHECK_FINITE_LOGITS is set.
+    if _CHECK_FINITE_LOGITS and not torch.isfinite(logits).all():
         raise RuntimeError("sample_topk received non-finite logits")
 
     logits = logits / temperature

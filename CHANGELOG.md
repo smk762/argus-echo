@@ -4,22 +4,32 @@
 
 ### Security
 
-- **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`.** `ECHO_CLONE_INSECURE=1`, named
+- **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ECHO_CLONE_INSECURE=1`, named
   for cloning, also opened Grok's billed `POST /synthesise` and `POST /synthesise/stream` while no
   `ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
   `GROK_SYNTHESIS_INSECURE=1` (same values and loopback rule). A local Grok setup that relied on the clone flag for
   synthesis must set the new one. `/health` `synthesis_token_required` follows the new variable.
-- **Grok's daily character budget survives a restart.** The per-UTC-day count of characters sent to xAI lived only
-  in process memory, so a restart (deploy, crash, or anything that can restart the container) reset
-  `daily_chars.used` to 0 and allowed another `GROK_DAILY_CHARS` of spend the same UTC day. The count is now stored
-  under `GROK_DATA_DIR` (`daily-chars/<YYYY-MM-DD>.json`), keyed by the UTC date, and read back before synthesis.
-  A request is `503` if that count cannot be recorded, so xAI is not called without it. **Migration:** none.
-  Deleting that file, or pointing `GROK_DATA_DIR` at an empty directory, starts the day again.
-- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind.** On every TTS engine it opened the clone routes (and
+- **Grok's daily character budget survives a restart** (ADR 0009). The per-UTC-day count of characters sent to xAI lived only
+  in process memory, so a crash, redeploy or restart (a deploy, or anything that can restart the container) reset
+  `daily_chars.used` to 0 and let synthesis pass `GROK_DAILY_CHARS` — another full allowance the same UTC day. The
+  count is now stored under `GROK_DATA_DIR` (`daily-chars/<YYYY-MM-DD>.json`), keyed by the UTC date, read back
+  before synthesis and reloaded on the next request. A request is `503` if that count cannot be recorded, so xAI
+  is not called without it. The limit stays one total for the engine, shared by every consumer and by every
+  process that shares that directory, not a per-consumer allowance. A record that cannot be read is treated as
+  already spent, so a corrupt file cannot reset the cap. **Migration:** none. Deleting that file, or pointing
+  `GROK_DATA_DIR` at an empty directory, starts the day again.
+- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
   server listening on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` set and loopback; otherwise the routes
   stay closed (`503`) until `ECHO_CLONE_TOKENS` names a consumer. Compose no longer passes
   `ECHO_CLONE_INSECURE` through: it can't apply in a container.
+
+### Changed
+
+- **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
+  every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
+  checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
+  copies.
 
 ## [0.4.0] - 2026-12-14
 

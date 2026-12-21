@@ -7,7 +7,7 @@ superseded-by: []
 tags: [engines, hosted, security, api]
 ---
 
-# 0009. Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`
+# 0011. Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`
 
 ## Context and problem
 

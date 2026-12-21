@@ -76,6 +76,9 @@ from argus_cortex.auth import admin_bearer, check_bearer
 from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
+# sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
+# idle unload) is not hashed again.
+from argus_cortex.hashing import sha256_cached as _sha256
 from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
@@ -341,27 +344,6 @@ def _stock_dir(model_id: str) -> Path:
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(model_id, local_files_only=True))
-
-
-# sha256 by (resolved path, size, mtime): a reload of unchanged files (after an idle unload) is not hashed again.
-_hash_cache: dict[tuple[str, int, int], str] = {}
-_hash_cache_lock = threading.Lock()
-
-
-def _sha256(path: Path) -> str:
-    st = path.stat()
-    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
-    with _hash_cache_lock:
-        if key in _hash_cache:
-            return _hash_cache[key]
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    value = digest.hexdigest()
-    with _hash_cache_lock:
-        _hash_cache[key] = value
-    return value
 
 
 def _weight_files(paths: dict[str, Path]) -> list[dict]:
