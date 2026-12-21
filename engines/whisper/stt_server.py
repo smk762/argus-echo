@@ -989,6 +989,26 @@ async def _stream(ws: WebSocket) -> None:
         await ws.send_json({"type": "final", "start": round(start, 3), "end": round(end, 3), **_shift(result, start)})
         return True
 
+    async def step(frame: np.ndarray) -> bool:
+        nonlocal utterance, utt_start_frame, recent, frames_seen, last_partial_frames
+        event = endpointer.feed(vad(frame))
+        if endpointer.in_speech or event == "end":
+            if event == "start":
+                utterance = [*recent, frame]
+                utt_start_frame = frames_seen - len(recent)
+                recent = []
+                last_partial_frames = 0
+            else:
+                utterance.append(frame)
+        else:
+            recent.append(frame)
+            if len(recent) > preroll_frames:
+                recent.pop(0)
+        frames_seen += 1
+        if event == "end" and not await finish():
+            return False
+        return True
+
     while True:
         msg = await ws.receive()
         if msg["type"] == "websocket.disconnect":
@@ -1010,6 +1030,12 @@ async def _stream(ws: WebSocket) -> None:
                 started = True
                 continue
             if kind == "end":
+                if pending:
+                    pad = 2 * VAD_FRAME - len(pending)
+                    frame = np.frombuffer(pending + b"\x00" * pad, dtype="<i2").astype(np.float32) / 32768.0
+                    pending = b""
+                    if not await step(frame):
+                        return
                 if utterance and not await finish():
                     return
                 await ws.close(code=1000)
@@ -1028,21 +1054,7 @@ async def _stream(ws: WebSocket) -> None:
         pcm = np.frombuffer(pending[: n * 2 * VAD_FRAME], dtype="<i2").astype(np.float32) / 32768.0
         pending = pending[n * 2 * VAD_FRAME :]
         for frame in pcm.reshape(n, VAD_FRAME):
-            event = endpointer.feed(vad(frame))
-            if endpointer.in_speech or event == "end":
-                if event == "start":
-                    utterance = [*recent, frame]
-                    utt_start_frame = frames_seen - len(recent)
-                    recent = []
-                    last_partial_frames = 0
-                else:
-                    utterance.append(frame)
-            else:
-                recent.append(frame)
-                if len(recent) > preroll_frames:
-                    recent.pop(0)
-            frames_seen += 1
-            if event == "end" and not await finish():
+            if not await step(frame):
                 return
         if endpointer.in_speech and STREAM_PARTIAL_S > 0 and utterance:
             frames_in = len(utterance)
