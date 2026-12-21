@@ -893,6 +893,19 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert "nlbqfwie" not in gs._read_owners()
 
 
+@pytest.mark.parametrize("bad", [None, 7, {"consumer": "argus-mask"}])
+def test_a_malformed_owner_record_refuses_delete_and_xai_is_not_called(xai, client, monkeypatch, bad):
+    # A tampered entry must not make its voice look unowned: that would let any consumer delete it.
+    composer = "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"agent-composer:{composer}")
+    gs.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (gs.DATA_DIR / "owners.json").write_text(json.dumps({"nlbqfwie": bad}))
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    r = client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"})
+    assert r.status_code == 500
+    assert not any(req.method == "DELETE" for req in xai.seen)
+
+
 # ── voice ids and stored media names ─────────────────────────────────────────
 # Attack strings the unanchored patterns would accept as a prefix. fullmatch already
 # rejects them; match/search must too, and none of them may reach xAI or the filesystem.
