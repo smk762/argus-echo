@@ -1005,8 +1005,8 @@ async def _stream(ws: WebSocket) -> None:
             if len(recent) > preroll_frames:
                 recent.pop(0)
         frames_seen += 1
-        if event == "end" and not await finish():
-            return False
+        if event == "end":
+            return await finish()
         return True
 
     while True:
