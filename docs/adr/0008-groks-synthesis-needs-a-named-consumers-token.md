@@ -57,7 +57,7 @@ For the budget default (#139): keep 1,000,000, lower it, or `0`. The owner chose
 - Bad: one variable, `ECHO_CLONE_TOKENS`, now opens both cloning and Grok's synthesis for a consumer; its name says
   only the first.
 - Bad: a compose deployment that relied on `ARGUS_ADMIN_INSECURE=1` must set `ARGUS_ADMIN_TOKEN`.
-- Gap: the budget is per engine, not per consumer (#139).
+- Gap: the budget is per engine, not per consumer, and is kept in memory (#139).
 
 ## When to revisit
 
