@@ -110,8 +110,9 @@ so three things bound who can spend it and how much:
   `POST /synthesise/stream` need `Authorization: Bearer <token>` with one of `ECHO_CLONE_TOKENS`
   (`consumer:token` pairs, the same list `/clone-voice` and `DELETE /clones/{voice_id}` take;
   [api.md](api.md#security)). A missing or unknown token is `401`. With no token configured they answer `503`,
-  unless `ECHO_CLONE_INSECURE=1` opens them for local development (on a loopback bind only, as in
-  [api.md](api.md#security)). The engine logs the consumer's name on each
+  unless `GROK_SYNTHESIS_INSECURE=1` opens them for local development (on a loopback bind only, as in
+  [api.md](api.md#security)). `ECHO_CLONE_INSECURE=1` opens only `/clone-voice` and `DELETE /clones/{voice_id}`,
+  never synthesis. The engine logs the consumer's name on each
   call, never the token. `/health` reports `synthesis_token_required`. A client that switches engines by URL has
   to send the token to this one: the Wyoming bridge takes it as `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose),
   `argus-echo check --speak` as `ARGUS_ECHO_TOKEN` or `--token`. Neither sends it over plain http to a host that

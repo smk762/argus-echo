@@ -380,8 +380,9 @@ compare checkpoints fairly clone the reference under each.
   The images listen on every interface, so under compose the token is always required.
 - **Grok spends money, so its synthesis needs a token.** Every utterance on the grok engine is billed to the
   operator's xAI team. On that engine `POST /synthesise` and `POST /synthesise/stream` take the clone routes'
-  guard (next item): a named consumer's `ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
-  configured. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
+  named consumer tokens (next item): an `ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
+  configured. Their development opt-out is their own, `GROK_SYNTHESIS_INSECURE=1` (the same values and loopback
+  rule as `ECHO_CLONE_INSECURE`); `ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
   `GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
 - **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
   `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and

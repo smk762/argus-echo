@@ -275,6 +275,7 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${GROK_PORT:-8145}:8031"
     environment:
       XAI_API_KEY: ${XAI_API_KEY:-}
+      # Neither opt-out (ECHO_CLONE_INSECURE, GROK_SYNTHESIS_INSECURE) is passed: both need a loopback bind.
       ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
       GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
       GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}

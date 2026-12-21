@@ -30,7 +30,10 @@ xAI's status and a truncated message body, never request headers.
 Env vars:
   XAI_API_KEY             — the xAI API key (required to serve; read per request, so a restart picks up a new one)
   ECHO_CLONE_TOKENS       — `consumer:token` pairs. Synthesis and the clone routes need one as a bearer token;
-                            with none set they are closed (503) unless ECHO_CLONE_INSECURE=1 (local development)
+                            with none set they are closed (503) unless an opt-out below opens them (local development,
+                            loopback bind only)
+  ECHO_CLONE_INSECURE     — "1" opens the clone routes while no token is set; never synthesis
+  GROK_SYNTHESIS_INSECURE — "1" opens /synthesise and /synthesise/stream while no token is set (xAI bills each call)
   GROK_API_BASE           — default https://api.x.ai/v1
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
@@ -854,11 +857,37 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
 
 # ── Synthesis: the same named consumer tokens ────────────────────────────────
 # Every utterance is billed to XAI_API_KEY's team, so on this engine /synthesise and /synthesise/stream take the
-# guard the clone routes take (the block above): a consumer's ECHO_CLONE_TOKENS bearer, 401 without one, closed (503)
-# while none is configured unless ECHO_CLONE_INSECURE=1. The GPU engines' synthesis routes stay open (docs/api.md).
+# clone routes' named consumer tokens (the block above): a consumer's ECHO_CLONE_TOKENS bearer, 401 without one,
+# closed (503) while none is configured. Their development opt-out is their own, GROK_SYNTHESIS_INSECURE=1 (loopback
+# only, as for ECHO_CLONE_INSECURE): ECHO_CLONE_INSECURE is named for cloning and must not also open paid synthesis.
+# The GPU engines' synthesis routes stay open (docs/api.md).
+_SYNTHESIS_INSECURE_VAR = "GROK_SYNTHESIS_INSECURE"
 
 
-@app.post("/synthesise/stream", dependencies=[Depends(_clone_consumer)])
+def _synthesis_insecure() -> bool:
+    # The same value and loopback checks as _clone_insecure, on synthesis's own variable.
+    if os.environ.get(_SYNTHESIS_INSECURE_VAR, "").strip().lower() not in ("1", "true", "yes"):
+        return False
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
+    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
+    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
+
+
+async def _synthesis_consumer(conn: HTTPConnection) -> str | None:
+    """The consumer calling a synthesis route, or None when GROK_SYNTHESIS_INSECURE opened it. ECHO_CLONE_INSECURE
+    never opens these routes."""
+    if not _clone_tokens():
+        route = f"{conn.scope.get('method', '')} {conn.url.path}"
+        if _synthesis_insecure():
+            logger.warning("synthesis_route_call", consumer=None, route=route, insecure=True)
+            return None
+        raise StarletteHTTPException(
+            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+        )
+    return await _clone_consumer(conn)  # a token is configured: the clone routes' check, which ignores the opt-outs
+
+
+@app.post("/synthesise/stream", dependencies=[Depends(_synthesis_consumer)])
 async def synthesise_stream(req: SynthesiseRequest):
     body = _tts_body(req, stream=True)
     slot = _slot()
@@ -910,7 +939,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     return _RelayResponse(relay(), on_close=release, media_type="application/octet-stream", headers=headers)
 
 
-@app.post("/synthesise", dependencies=[Depends(_clone_consumer)])
+@app.post("/synthesise", dependencies=[Depends(_synthesis_consumer)])
 async def synthesise(req: SynthesiseRequest):
     body = _tts_body(req, stream=False)
     pcm = bytearray()
@@ -1245,7 +1274,7 @@ def _health_fields() -> dict:
         "daily_chars": {"limit": DAILY_CHARS or None, "used": _spent_today()},
         # Whether /synthesise and /synthesise/stream need a consumer's bearer token right now (they are 503 while
         # this is true and no token is configured).
-        "synthesis_token_required": bool(_clone_tokens()) or not _clone_insecure(),
+        "synthesis_token_required": bool(_clone_tokens()) or not _synthesis_insecure(),
         "busy": _active > 0,
         "idle_s": round(time.time() - _last_used, 1) if _last_used and not _active else None,
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},

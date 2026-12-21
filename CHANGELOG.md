@@ -4,6 +4,11 @@
 
 ### Security
 
+- **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ECHO_CLONE_INSECURE=1`, named
+  for cloning, also opened Grok's billed `POST /synthesise` and `POST /synthesise/stream` while no
+  `ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
+  `GROK_SYNTHESIS_INSECURE=1` (same values and loopback rule). A local Grok setup that relied on the clone flag for
+  synthesis must set the new one. `/health` `synthesis_token_required` follows the new variable.
 - **Grok's daily character budget survives a restart** (ADR 0009). The per-UTC-day count of characters sent to xAI lived only
   in process memory, so a crash, redeploy or restart (a deploy, or anything that can restart the container) reset
   `daily_chars.used` to 0 and let synthesis pass `GROK_DAILY_CHARS` — another full allowance the same UTC day. The
