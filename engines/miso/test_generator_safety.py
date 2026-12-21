@@ -102,14 +102,41 @@ class SampleTopkBoundsTest(unittest.TestCase):
 class SampleTopkFiniteTest(unittest.TestCase):
     def test_non_finite_logits_raise_before_sampling(self):
         # A NaN logit compares false, so the mask used to keep it and the sampler
-        # received NaN probabilities. Reject non-finite logits at the source.
-        for dtype in (torch.float32, torch.float16):
-            base = torch.tensor([[1.0, 3.0, 0.5, -1.0]], dtype=dtype)
-            for bad in (float("nan"), float("inf"), float("-inf")):
-                logits = base.clone()
-                logits[0, 1] = bad
-                with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
-                    models.sample_topk(logits, 2, 1.0)
+        # received NaN probabilities. The guard is debug-only: it syncs CUDA.
+        previous = getattr(models, "_CHECK_FINITE_LOGITS", None)
+        models._CHECK_FINITE_LOGITS = True
+        try:
+            for dtype in (torch.float32, torch.float16):
+                base = torch.tensor([[1.0, 3.0, 0.5, -1.0]], dtype=dtype)
+                for bad in (float("nan"), float("inf"), float("-inf")):
+                    logits = base.clone()
+                    logits[0, 1] = bad
+                    with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
+                        models.sample_topk(logits, 2, 1.0)
+        finally:
+            if previous is None:
+                del models._CHECK_FINITE_LOGITS
+            else:
+                models._CHECK_FINITE_LOGITS = previous
+
+    def test_hot_path_skips_syncing_finite_check(self):
+        # generate/generate_stream -> generate_frame calls sample_topk once per codebook.
+        # bool(isfinite().all()) would stall the GPU stream on every one of those steps.
+        previous = getattr(models, "_CHECK_FINITE_LOGITS", False)
+        models._CHECK_FINITE_LOGITS = False
+        try:
+            logits = torch.tensor([[1.0, 3.0, 0.5, -1.0]])
+            real_isfinite = torch.isfinite
+            with mock.patch.object(models.torch, "isfinite", wraps=real_isfinite) as isfinite:
+                token = models.sample_topk(logits, 2, 1.0)
+            self.assertFalse(isfinite.called)
+            self.assertEqual(tuple(token.shape), (1, 1))
+
+            poisoned = logits.clone()
+            poisoned[0, 1] = float("nan")
+            models.sample_topk(poisoned, 2, 1.0)
+        finally:
+            models._CHECK_FINITE_LOGITS = previous
 
 
 class BackboneConfigTest(unittest.TestCase):
