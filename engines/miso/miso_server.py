@@ -2240,6 +2240,22 @@ class StreamAborted(RuntimeError):
     """A /synthesise/stream body that ended before the utterance was complete."""
 
 
+class _PCMStreamResponse(StreamingResponse):
+    """A stream that sets *stop* however the response ends: finished, failed, cancelled, or before its body was
+    iterated at all (the client gone while the headers went out). The body generator's own ``finally`` never runs
+    in that last case, and without *stop* the producer would hold the GPU lock for the stall timeout."""
+
+    def __init__(self, content, stop: threading.Event, **kwargs):
+        super().__init__(content, **kwargs)
+        self._stop = stop
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stop.set()
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM (pcm_f32le) with low first-byte latency.
@@ -2394,8 +2410,9 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             # No awaits here: under a disconnect they would be cancelled again.
             stop.set()
 
-    return StreamingResponse(
+    return _PCMStreamResponse(
         body_iter(),
+        stop,
         media_type="application/octet-stream",
         headers={
             "X-Sample-Rate": str(SAMPLE_RATE),
