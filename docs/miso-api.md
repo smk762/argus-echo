@@ -111,9 +111,13 @@ Error behaviour:
 
 - Validation, load, OOM and busy errors are reported **before** streaming
   starts, as a normal JSON error with the status codes above.
-- Once the 200 has been sent there is no way to report an error. If generation
+- Once the 200 has been sent there is no status left to report an error with. If generation
   fails, passes its deadline, or produces nothing for `MISO_STREAM_CHUNK_TIMEOUT_S`,
-  the stream just ends early. The server logs the reason.
+  the server aborts the response: the connection closes without the chunked body's
+  terminating chunk, so an HTTP client reports an incomplete read (httpx raises
+  `RemoteProtocolError`, `curl` exits 18). A stream that ends cleanly is a complete
+  utterance; treat an incomplete one as failed and don't keep or replay its audio. The
+  server logs the reason.
 - A client that stops reading for `MISO_STREAM_STALL_S` is dropped and the GPU
   is released.
 
