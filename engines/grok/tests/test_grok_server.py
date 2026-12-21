@@ -893,6 +893,44 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert "nlbqfwie" not in gs._read_owners()
 
 
+def test_clone_refuses_to_reassign_a_voice_owned_by_another_consumer(xai, client, monkeypatch):
+    # If xAI returns a voice_id already owned by another consumer, /clone-voice must answer 409 and keep the owner.
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    first = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert first.status_code == 201
+    assert gs._read_owners()["nlbqfwie"] == "argus-mask"
+
+    # A different consumer getting the same voice_id back is refused with 409 and does not take ownership.
+    conflict = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {composer}"},
+    )
+    assert conflict.status_code == 409
+    assert "argus-mask" not in conflict.text
+    assert gs._read_owners()["nlbqfwie"] == "argus-mask"
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+
+    # The existing owner can still re-bind the voice_id.
+    same = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert same.status_code == 201
+    assert gs._read_owners()["nlbqfwie"] == "argus-mask"
+
+
 # ── voice ids and stored media names ─────────────────────────────────────────
 # Attack strings the unanchored patterns would accept as a prefix. fullmatch already
 # rejects them; match/search must too, and none of them may reach xAI or the filesystem.
