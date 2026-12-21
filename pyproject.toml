@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "The Argus suite's speech servers: Miso, XTTS-v2 and Qwen3-TTS behind one HTTP contract, plus a Wyoming bridge"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 authors = [{ name = "smk762" }]
 keywords = [
     "tts",
@@ -29,14 +29,13 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Multimedia :: Sound/Audio :: Speech",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
 dependencies = [
-    "argus-cortex>=0.22,<0.23",
+    "argus-cortex>=0.23.0,<0.24",
     "httpx>=0.27",
     "pydantic>=2.6",
     "typer>=0.12",
@@ -76,7 +75,7 @@ filterwarnings = ["ignore::DeprecationWarning"]
 plugins = ["pydantic.mypy"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 120
 # engines/ are servers salvaged from earlier repos, each with its own environment. whisper, wyoming and grok are held
 # to these rules; the others are linted only for real errors in CI's engine jobs until each is cleaned up (#8).

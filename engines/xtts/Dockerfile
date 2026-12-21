@@ -6,7 +6,7 @@
 #
 # The XTTS-v2 weights are under the Coqui Public Model License (non-commercial);
 # building this image accepts it (COQUI_TOS_AGREED below).
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -48,7 +48,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
         coqui-tts "transformers==4.57.5" boto3 soundfile safetensors spacy \
-        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.22,<0.23"
+        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.23.0,<0.24"
 
 # Accept the Coqui Public Model License non-interactively so the model can be
 # fetched at build time and at runtime without a TTY prompt.

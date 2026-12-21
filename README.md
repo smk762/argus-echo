@@ -148,7 +148,7 @@ Each engine's tests run in its own environment, with the models stubbed (no GPU 
 [.github/workflows/engines.yml](.github/workflows/engines.yml), for example:
 
 ```sh
-cd engines/xtts && uv run --no-project --python 3.11 --with-requirements requirements-test.txt python -m pytest -q tests
+cd engines/xtts && uv run --no-project --python 3.12 --with-requirements requirements-test.txt python -m pytest -q tests
 ```
 
 ## Licence

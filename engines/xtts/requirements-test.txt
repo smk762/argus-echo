@@ -3,7 +3,7 @@
 # faked, so Coqui TTS isn't listed. torch is: tests/test_xtts_server.py saves and loads
 # real tensors. Any build will do; engines.yml picks the CPU one (PyPI's Linux wheel
 # brings CUDA with it).
-argus-cortex[server,remote,yaml]>=0.22,<0.23
+argus-cortex[server,remote,yaml]>=0.23.0,<0.24
 fastapi
 httpx
 structlog

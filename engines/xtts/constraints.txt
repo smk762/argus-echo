@@ -2,6 +2,8 @@
 # Taken from `pip freeze` inside ghcr.io/smk762/argus-echo-xtts:0.1.0 (python 3.11.18), the image #30's 3090
 # reproducibility measurement ran, so the audio doesn't change. Both pip installs in the Dockerfile use it
 # (`-c`); /health image.runtime reports what's actually installed.
+# The image moved to python 3.12 for argus-cortex 0.23 (which needs 3.12+); these pins resolve there unchanged,
+# apart from argus-cortex itself.
 #
 # torch and torchaudio carry no local label (+cu124): `==2.6.0` matches 2.6.0+cu124 on the CUDA index and
 # 2.6.0+cpu on the CPU one, so XTTS_TORCH_INDEX_URL still picks the build.
@@ -16,7 +18,7 @@ annotated-doc==0.0.7
 annotated-types==0.8.0
 anyascii==0.3.3
 anyio==4.16.0
-argus-cortex==0.22.0
+argus-cortex==0.23.0
 attrs==26.1.0
 audioread==3.1.0
 blis==1.3.4

@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # FastAPI + runtime deps; argus-cortex for the admin bearer check.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
-        "argus-cortex[server,remote,yaml]>=0.22,<0.23"
+        "argus-cortex[server,remote,yaml]>=0.23.0,<0.24"
 
 # TTS-specific packages
 RUN --mount=type=cache,target=/root/.cache/pip \

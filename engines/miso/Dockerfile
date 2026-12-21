@@ -4,7 +4,7 @@
 # compose.yaml builds this; ./run_server.sh runs the same server in a uv venv on
 # the host instead. The model is NOT baked in (it is ~33 GB F32) —
 # mount an HF cache volume so first run downloads once and later runs reuse it.
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -25,7 +25,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:6b6fa841d71a48fbc9e2c55651c5ad570
 # caching), then add the server runtime deps.
 COPY pyproject.toml uv.lock .python-version server-constraints.txt ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --python 3.11 --no-install-project
+    uv sync --python 3.12 --no-install-project
 # server-constraints.txt pins what these add beyond uv.lock (#32), so a revision implies its whole stack.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -c server-constraints.txt setuptools fastapi "uvicorn[standard]" python-multipart structlog \

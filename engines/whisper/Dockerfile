@@ -6,7 +6,7 @@
 #
 # Whisper's weights and faster-whisper are MIT; the CTranslate2 conversion used here
 # (mobiuslabsgmbh/faster-whisper-large-v3-turbo) is MIT too.
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # CTranslate2 finds cuBLAS and cuDNN in the nvidia-* wheels.
-ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.11/site-packages/nvidia/cudnn/lib
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib
 
 # The weights, pinned to one commit of the repo and baked in so first use needs no network.
 ARG STT_MODEL=mobiuslabsgmbh/faster-whisper-large-v3-turbo

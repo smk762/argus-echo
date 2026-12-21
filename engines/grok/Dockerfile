@@ -7,7 +7,7 @@
 #
 # This image ships only Python libraries under permissive licences (MIT, BSD, Apache-2.0). Speech it produces is
 # subject to xAI's terms of service.
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
