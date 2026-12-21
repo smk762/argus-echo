@@ -441,6 +441,38 @@ class DownloadDeleteTests(_Base):
         self.assertEqual(r.status_code, 500)
         self.assertNotIn("deleted", r.json().get("status", ""))
 
+    def test_delete_clone_raises_runtime_error_on_batch_exception(self):
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        with mock.patch.object(
+            self.s3,
+            "delete_objects",
+            side_effect=ClientError({"Error": {"Code": "SlowDown", "Message": "Rate exceeded"}}, "DeleteObjects"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                tts_server._delete_clone("alice")
+            self.assertEqual(ctx.exception.deleted, 0)
+            self.assertIn("objects were not deleted", str(ctx.exception))
+
+    def test_delete_clone_preserves_partial_deleted_count_on_mid_run_exception(self):
+        for i in range(1001):
+            self.s3.objects[f"voice_clones/alice/file_{i}.bin"] = b"data"
+            self.s3.modified[f"voice_clones/alice/file_{i}.bin"] = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        original_delete = self.s3.delete_objects
+        calls = 0
+
+        def mid_run_delete(Bucket, Delete):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return original_delete(Bucket, Delete)
+            raise ClientError({"Error": {"Code": "InternalError", "Message": "S3 failure"}}, "DeleteObjects")
+
+        with mock.patch.object(self.s3, "delete_objects", side_effect=mid_run_delete):
+            with self.assertRaises(RuntimeError) as ctx:
+                tts_server._delete_clone("alice")
+            self.assertEqual(ctx.exception.deleted, 1000)
+            self.assertIn("1 of 1001 objects were not deleted", str(ctx.exception))
+
 
 # ── POST /clones/import ───────────────────────────────────────────────────────
 
