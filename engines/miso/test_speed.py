@@ -50,6 +50,7 @@ def _both(speed):
 
 
 def _peak_hz(audio):
+    assert audio is not None and len(audio) > 0, "audio is empty"
     return float(np.fft.rfftfreq(audio.size, 1 / SR)[np.argmax(np.abs(np.fft.rfft(audio)))])
 
 
@@ -90,6 +91,12 @@ class SpeedTest(unittest.TestCase):
         for speed in (0.7, 1.5):
             whole, _ = _both(speed)
             self.assertAlmostEqual(_peak_hz(whole), TONE_HZ, delta=2.0)
+
+    def test_peak_hz_empty_audio(self):
+        for empty in (np.array([], dtype=np.float32), [], None):
+            with self.subTest(empty=empty):
+                with self.assertRaisesRegex(AssertionError, "audio is empty"):
+                    _peak_hz(empty)
 
     def test_stream_equals_whole_and_both_are_faded(self):
         for speed in (0.7, 1.3):
