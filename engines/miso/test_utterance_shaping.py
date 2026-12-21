@@ -163,6 +163,16 @@ class EdgeFadeTest(unittest.TestCase):
         self.assertEqual(whole[0], 0.0)
         self.assertEqual(whole[-1], 0.0)
 
+    def test_fade_in_multichannel_audio(self):
+        # 2D array shaped (frames, channels)
+        audio = np.ones((100, 2), dtype=np.float32)
+        faded = srv._fade_in(audio, 0, 50)
+        self.assertEqual(faded.shape, (100, 2))
+        self.assertEqual(faded[0, 0], 0.0)
+        self.assertEqual(faded[0, 1], 0.0)
+        self.assertAlmostEqual(faded[-1, 0], 1.0)
+        self.assertAlmostEqual(faded[-1, 1], 1.0)
+
 
 def _pcm_b64(samples):
     return base64.b64encode(np.asarray(samples, dtype="<f4").tobytes()).decode()
