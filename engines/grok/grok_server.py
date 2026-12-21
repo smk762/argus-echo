@@ -65,6 +65,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import uuid
 import wave
@@ -263,6 +264,10 @@ _http_transport: Any = None
 # aclose() tasks for a client replaced while its loop is still running. Held so they are not collected before they
 # run: before 3.12 a bare create_task() is only weakly referenced.
 _closing: set[asyncio.Task[None]] = set()
+# Clients whose aclose() is queued on another thread's loop and has not started. A loop that stops first never runs
+# the callback, so nothing would close them: _reap_unstarted_closes() drops their transports once that loop is gone.
+_unstarted_closes: dict[int, tuple[httpx.AsyncClient, asyncio.AbstractEventLoop]] = {}
+_unstarted_closes_lock = threading.Lock()
 
 
 def _client() -> httpx.AsyncClient:
@@ -275,6 +280,7 @@ def _client() -> httpx.AsyncClient:
     # The loop and transport themselves, not their id(): a collected loop's id can be given to the next one, and a
     # client pooled on a closed loop would pass for this loop's. Holding them also keeps the ids from being reused.
     loop = asyncio.get_running_loop()
+    _reap_unstarted_closes()
     if _http is None or _http.is_closed or _http_loop is not loop or _http_transport is not transport:
         old, old_loop = _http, _http_loop
         _http = httpx.AsyncClient(
@@ -301,11 +307,19 @@ def _release_replaced_client(old: httpx.AsyncClient | None, old_loop: asyncio.Ab
 
 
 def _schedule_aclose(client: httpx.AsyncClient, loop: asyncio.AbstractEventLoop | None) -> bool:
-    """Schedule ``client.aclose()`` on ``loop``. False when that loop is gone or no longer running."""
+    """Schedule ``client.aclose()`` on ``loop``. False when that loop is gone or no longer running.
+
+    From another thread the close is only queued, and True says no more than that: the loop may stop before it
+    runs the callback. The client stays in ``_unstarted_closes`` until the callback starts, so
+    ``_reap_unstarted_closes`` can release it if it never does."""
     if loop is None or loop.is_closed() or not loop.is_running():
         return False
 
     def _start() -> None:
+        with _unstarted_closes_lock:
+            _unstarted_closes.pop(id(client), None)
+        if client.is_closed:  # reaped while this callback waited on a loop that had stopped
+            return
         try:
             task = loop.create_task(client.aclose())
         except RuntimeError:
@@ -322,10 +336,25 @@ def _schedule_aclose(client: httpx.AsyncClient, loop: asyncio.AbstractEventLoop 
         if running is loop:
             _start()
         else:
+            with _unstarted_closes_lock:
+                _unstarted_closes[id(client)] = (client, loop)
             loop.call_soon_threadsafe(_start)
     except RuntimeError:
+        with _unstarted_closes_lock:
+            _unstarted_closes.pop(id(client), None)
         return False
     return True
+
+
+def _reap_unstarted_closes() -> None:
+    """Drop the transport of every client whose queued ``aclose()`` can no longer start: its loop stopped or closed
+    with the callback still waiting. Called whenever the pooled client is fetched or closed."""
+    with _unstarted_closes_lock:
+        gone = [key for key, (_, loop) in _unstarted_closes.items() if loop.is_closed() or not loop.is_running()]
+        stranded = [_unstarted_closes.pop(key)[0] for key in gone]
+    for client in stranded:
+        if not client.is_closed:
+            _drop_transport(client)
 
 
 def _forget_close_task(task: asyncio.Task[None]) -> None:
@@ -394,6 +423,7 @@ async def _close_client() -> None:
     global _http, _http_loop, _http_transport
     client, loop = _http, _http_loop
     _http = _http_loop = _http_transport = None
+    _reap_unstarted_closes()
     if client is None or client.is_closed:
         return
     try:

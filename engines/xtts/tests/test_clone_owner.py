@@ -76,14 +76,14 @@ class _Tensor:
 def env(monkeypatch, tmp_path):
     s3 = _S3()
     torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED" + pickle.dumps(obj))
+    torch.save = lambda obj, buf: buf.write(b"STORED" + pickle.dumps(obj))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(xs, "_get_s3_client", lambda: s3)
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key, ct="": s3.objects.__setitem__(key, data))
     monkeypatch.setattr(xs, "_to_array", lambda t: t)
     monkeypatch.setattr(xs, "_from_array", lambda a: a)
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
-    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(data.removeprefix(b"STORED")))
+    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(data.removeprefix(b"STORED")))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     # /clone-voice without a model: preprocessing and the latents are stand-ins.
     monkeypatch.setattr(xs, "_mgr", _Mgr())
     monkeypatch.setattr(xs, "_gpu_fault", None, raising=False)
@@ -102,7 +102,7 @@ def env(monkeypatch, tmp_path):
 
 
 def _store(env, companion_id, owner):
-    env.s3.objects[f"voice_clones/{companion_id}/prompt.pt"] = b"STORED" + pickle.dumps(
+    env.s3.objects[f"voice_clones/{companion_id}/prompt.pt"] = b"STORED" + pickle.dumps(  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
         {"gpt_cond_latent": GPT, "speaker_embedding": SPK}
     )
     meta = {"companion_id": companion_id, "name": companion_id, **({"owner": owner} if owner != "-" else {})}

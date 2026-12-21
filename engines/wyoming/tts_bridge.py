@@ -160,6 +160,8 @@ async def _fetch_clones() -> list[dict]:
             resp = await client.get(f"{XTTS_URL}/clones")
             resp.raise_for_status()
             clones = resp.json().get("clones", []) or []
+            if not isinstance(clones, list):
+                raise TypeError(f"clones is a {type(clones).__name__}, not a list")
     except Exception as exc:  # noqa: BLE001 — degrade gracefully if XTTS is down
         _LOGGER.warning("could not fetch clones from %s: %s", XTTS_URL, exc)
         return []
@@ -302,7 +304,11 @@ class XttsEventHandler(AsyncEventHandler):
         if cid and "/" not in cid and cid not in _CLONE_KEYS:
             # Not listed since this process started (a Synthesize with no Describe before it): learn the engine's
             # own key before falling back to the voice_clones/<id>/prompt.pt layout, which Grok's ids don't use.
-            await _fetch_clones()
+            # The listing is only a hint: whatever goes wrong with it, this Synthesize is still answered below.
+            try:
+                await _fetch_clones()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("could not learn the engine's clone keys: %s", exc)
 
         try:
             payload = self._resolve_payload(synth)

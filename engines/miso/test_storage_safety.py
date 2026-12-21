@@ -81,6 +81,18 @@ class LocalStorageTest(unittest.TestCase):
             ["generated/a.wav", "generated/notes.tmp-draft", "generated/report.tmp"],
         )
 
+    def test_list_keys_takes_a_prefix_in_any_form_path_resolves(self):
+        """_path() normalises the prefix it walks, so the filter must compare against the same form: a
+        "./voices/" or "voices//" used to list nothing, and nothing said why."""
+        self.storage.put("voices/a/prompt.pt", b"x")
+        self.storage.put("voices-old/b/prompt.pt", b"x")
+        for prefix in ("voices/", "./voices/", "/voices/", "voices//", "voices/./"):
+            self.assertEqual(self.storage.list_keys(prefix), ["voices/a/prompt.pt"], prefix)
+        for prefix in ("voices/a/pro", "./voices/a/pro", "voices//a/pro"):  # a partial name is still a prefix
+            self.assertEqual(self.storage.list_keys(prefix), ["voices/a/prompt.pt"], prefix)
+        for prefix in ("", "/", "./"):
+            self.assertEqual(len(self.storage.list_keys(prefix)), 2, prefix)
+
     def test_put_survives_a_delete_pruning_its_directory(self):
         real_makedirs = os.makedirs
         pruned = []

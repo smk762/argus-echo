@@ -67,6 +67,20 @@ def test_the_weight_verifier_rejects_a_substituted_file(tmp_path: Path) -> None:
     assert verifier.main(["--manifest", str(manifest), "--root", str(weights)]) == 1
 
 
+def test_a_pin_set_without_the_required_files_never_verifies(tmp_path: Path) -> None:
+    # verify() answered [] ("match") for an empty pin set: nothing to check, so nothing failed.
+    verifier = _verifier()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    for name in WEIGHTS:
+        (weights / name).write_bytes(b"anything")
+    assert verifier.verify(weights, {}) == [f"{name}: not pinned" for name in verifier.REQUIRED]
+    partial = {"config.json": hashlib.sha256(b"anything").hexdigest()}
+    errors = verifier.verify(weights, partial)
+    assert errors and all(error.endswith(": not pinned") for error in errors)
+    assert "config.json: not pinned" not in errors
+
+
 def test_conflicting_duplicate_manifest_pins_are_rejected(tmp_path: Path) -> None:
     # A later line for the same filename used to overwrite the earlier pin. Put the
     # conflicting digest first and the matching one last so, without the check, the

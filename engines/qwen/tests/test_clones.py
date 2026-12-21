@@ -395,6 +395,47 @@ class ListClonesTests(_Base):
 # ── download / delete ─────────────────────────────────────────────────────────
 
 
+class MetaSizeCapTests(_Base):
+    """_read_meta bounds what it downloads. It used to read the whole object and then compare the buffer's position
+    with the cap, which is not the object's size once a transfer writes its parts out of order."""
+
+    BODY = json.dumps({"companion_id": "big", "pad": "x" * (2 * tts_server._MAX_META_BYTES)}).encode()
+
+    def setUp(self):
+        super().setUp()
+        self.s3.put_object(None, "voice_clones/big/meta.json", self.BODY)
+        self.written = 0
+
+    def _in_order(self, Bucket, Key, buf):
+        for start in range(0, len(self.BODY), 8192):
+            buf.write(self.BODY[start : start + 8192])
+            self.written += 8192
+
+    def _last_part_first(self, Bucket, Key, buf):
+        half = len(self.BODY) // 2
+        buf.seek(half)
+        buf.write(self.BODY[half:])
+        buf.seek(0)
+        buf.write(self.BODY[:half])  # the position is now `half`, under the cap; the buffer holds all of it
+
+    def test_an_oversized_meta_is_refused_whatever_order_its_parts_arrive_in(self):
+        for download in (self._in_order, self._last_part_first):
+            with mock.patch.object(self.s3, "download_fileobj", side_effect=download):
+                self.assertIsNone(tts_server._read_meta(self.s3, "big"), download.__name__)
+
+    def test_the_download_stops_at_the_cap(self):
+        with mock.patch.object(self.s3, "download_fileobj", side_effect=self._in_order):
+            self.assertIsNone(tts_server._read_meta(self.s3, "big"))
+        self.assertLessEqual(self.written, tts_server._MAX_META_BYTES + 8192)
+
+    def test_a_meta_at_the_cap_is_read(self):
+        body = json.dumps({"companion_id": "ok", "pad": ""}).encode()
+        body = body[:-2] + b"x" * (tts_server._MAX_META_BYTES - len(body)) + b'"}'
+        self.assertEqual(len(body), tts_server._MAX_META_BYTES)
+        self.s3.put_object(None, "voice_clones/ok/meta.json", body)
+        self.assertEqual(tts_server._read_meta(self.s3, "ok")["companion_id"], "ok")
+
+
 class DownloadDeleteTests(_Base):
     def test_download_zips_prompt_and_meta(self):
         self.store("alice", [icl_item()], {"companion_id": "alice", "name": "Alice", "engine": "qwen-tts"})
