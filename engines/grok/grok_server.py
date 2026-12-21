@@ -11,7 +11,8 @@ Synthesis and the clone routes (POST, DELETE) need a consumer's bearer token (EC
   GET    /clones              — the team's custom voices (GET /v1/custom-voices), console-created ones included
   POST   /clone-voice         — POST /v1/custom-voices (one clip, at most 120 s). xAI gates it to Enterprise teams:
                                 anything else is a 403 that says to create the voice in the xAI console
-  DELETE /clones/{voice_id}   — DELETE /v1/custom-voices/{voice_id}
+  DELETE /clones/{voice_id}   — DELETE /v1/custom-voices/{voice_id}; 404 to all but the consumer that made it
+                                (owners in GROK_DATA_DIR/owners.json)
   GET    /media/{name}        — a WAV /synthesise stored
   GET    /health              — argus-cortex ResidentHealth + ServiceHealth, capabilities ["tts"]
 
@@ -1083,8 +1084,43 @@ CLONE_FORBIDDEN = (
 )
 
 
+# ── Owners: a voice made through /clone-voice is its creator's ────────────────
+# xAI keeps the voice but knows nothing of echo's consumers, so the engine records the consumer that created each
+# voice in GROK_DATA_DIR/owners.json. DELETE /clones/{voice_id} answers 404 to every other consumer, as Miso, XTTS
+# and Qwen do (#141). A voice with no recorded owner (made in the console, before owners were recorded, or under
+# ECHO_CLONE_INSECURE) stays open to every caller. Reads and writes run under _owners_lock.
+
+_owners_lock = asyncio.Lock()
+
+
+def _owners_path() -> Path:
+    return DATA_DIR / "owners.json"
+
+
+def _read_owners() -> dict[str, str]:
+    try:
+        data = json.loads(_owners_path().read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        # Unreadable is not "no owners": failing open would let any consumer delete any voice.
+        logger.error("grok_owners_unreadable", error=type(exc).__name__)
+        raise ApiError(500, "the voice owner records are unreadable") from None
+    if not isinstance(data, dict):
+        raise ApiError(500, "the voice owner records are unreadable")
+    return {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
+
+
+def _write_owners(owners: dict[str, str]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DATA_DIR / ".owners.json.part"
+    tmp.write_text(json.dumps(owners, sort_keys=True))
+    tmp.replace(_owners_path())
+
+
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
+    consumer: str | None = Depends(_clone_consumer),
     audio: list[UploadFile] = File(...),
     companion_id: str = Form(...),
     voice_name: str = Form(""),
@@ -1130,7 +1166,12 @@ async def clone_voice(
     if not isinstance(voice, dict) or not voice.get("voice_id"):
         raise ApiError(502, "xAI's /custom-voices answer has no voice_id")
     item = _clone_item(voice)
-    logger.info("grok_voice_cloned", voice_id=item["companion_id"])
+    if consumer is not None:
+        async with _owners_lock:
+            owners = _read_owners()
+            owners[item["companion_id"]] = consumer
+            _write_owners(owners)
+    logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
 
@@ -1147,15 +1188,23 @@ def _custom_voice_path(voice_id: str) -> str:
 
 
 @app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])
-async def delete_clone(voice_id: str):
+async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_consumer)):
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
-    try:
-        r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
-    except httpx.HTTPError as exc:
-        raise _transport_error(exc) from None
-    if not 200 <= r.status_code < 300:  # a 204 No Content is a delete done, not an error
-        raise _upstream_error(r, r.content, what="delete")
+    async with _owners_lock:
+        owners = _read_owners()
+        owner = owners.get(voice_id)
+        if owner is not None and owner != consumer:
+            logger.warning("grok_voice_delete_refused", voice_id=voice_id, consumer=consumer)
+            raise ApiError(404, f"voice {voice_id!r} not found")
+        try:
+            r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
+        except httpx.HTTPError as exc:
+            raise _transport_error(exc) from None
+        if not 200 <= r.status_code < 300:  # a 204 No Content is a delete done, not an error
+            raise _upstream_error(r, r.content, what="delete")
+        if owners.pop(voice_id, None) is not None:
+            _write_owners(owners)
     logger.info("grok_voice_deleted", voice_id=voice_id)
     return {"status": "deleted", "companion_id": voice_id, "objects": 1}
 
