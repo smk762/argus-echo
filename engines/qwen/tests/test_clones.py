@@ -434,6 +434,16 @@ class DownloadDeleteTests(_Base):
         self.assertEqual(sorted(self.s3.objects), ["voice_clones/alice2/prompt.pt"])  # the prefix is exact
         self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
 
+    def test_deleting_a_clone_that_is_already_gone_still_evicts_its_cached_prompt(self):
+        # The objects were removed without this server's delete (a lifecycle rule, another process). The 404 used to
+        # be raised before the eviction, so synthesis went on using the cached prompt of a clone that was gone.
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+        self.s3.objects.clear()
+        self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+        self.assertEqual(self.client.delete("/clones/alice").status_code, 404)
+        self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+
     def test_partial_delete_is_500(self):
         self.store("alice", [icl_item()], {"name": "Alice"})
         self.s3.refuse_delete.add("voice_clones/alice/meta.json")

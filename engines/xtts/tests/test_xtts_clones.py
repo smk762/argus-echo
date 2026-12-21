@@ -228,6 +228,18 @@ class _S3:
 KEYS = ["voice_clones/abc/prompt.pt", "voice_clones/abc/meta.json"]
 
 
+def test_deleting_a_clone_that_is_already_gone_still_evicts_its_cached_latents(client, monkeypatch):
+    # The objects were removed without this server's delete (a lifecycle rule, another process). The 404 used to be
+    # raised before the eviction, so synthesis went on using the cached latents of a clone that was gone.
+    monkeypatch.setattr(xs, "_get_s3_client", lambda: _S3([]))
+    xs._clone_cache["voice_clones/abc/prompt.pt"] = object()
+    try:
+        assert client.delete("/clones/abc").status_code == 404
+        assert "voice_clones/abc/prompt.pt" not in xs._clone_cache
+    finally:
+        xs._clone_cache.pop("voice_clones/abc/prompt.pt", None)
+
+
 def test_partial_delete_is_an_error(client, monkeypatch):
     s3 = _S3(KEYS, errors=["voice_clones/abc/prompt.pt"])
     monkeypatch.setattr(xs, "_get_s3_client", lambda: s3)
