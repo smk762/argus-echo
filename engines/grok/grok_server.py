@@ -33,9 +33,10 @@ Env vars:
   GROK_API_BASE           — default https://api.x.ai/v1
   GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
   GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
-  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day; past it synthesis is 429 until midnight UTC
-                            (default 250000, about $3.75 a day; 0 means no limit). Stored under GROK_DATA_DIR,
-                            keyed by the UTC date, so a restart does not clear it
+  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
+                            caller) and by every process that shares GROK_DATA_DIR; past it synthesis is 429 until
+                            midnight UTC (default 250000, about $3.75 a day; 0 means no limit). Stored under
+                            GROK_DATA_DIR, keyed by the UTC date, so a restart does not clear it
   GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
   GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
   GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
@@ -507,9 +508,11 @@ def _error(exc: ApiError) -> JSONResponse:
 # ── Daily budget ──────────────────────────────────────────────────────────────
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
-# GROK_MAX_CHARS limits one request, this limits their sum. One process, one event loop: no await between the check
-# and the add, so concurrent requests can't both take the last of it. The count is also written under DATA_DIR,
-# keyed by the UTC date, so a restart cannot spend the day's budget again.
+# GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
+# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. One process, one
+# event loop: no await between the check and the add, so concurrent requests can't both take the last of it. The
+# count is written under DATA_DIR, keyed by the UTC date, so a restart cannot spend the day's budget again.
+# daily-chars/<YYYY-MM-DD>.json is not a media name, so /media and prune (*.wav) ignore it.
 _spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
 _spent_chars = 0
 
@@ -523,25 +526,61 @@ def _budget_path(day: int) -> Path:
 
 
 def _load_spent(day: int) -> int:
-    """Characters already sent on this UTC day, from the data directory. Missing or unreadable is 0."""
+    """Characters already sent on this UTC day, from the data directory.
+
+    No file means a new day (zero): deleting it, or an empty GROK_DATA_DIR, starts the day again. A record that
+    cannot be read is treated as already spent, so a corrupt file cannot reset the cap to zero.
+    """
+    path = _budget_path(day)
     try:
-        data = json.loads(_budget_path(day).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with path.open("rb") as handle:
+            raw = handle.read(257)
+    except FileNotFoundError:
         return 0
+    except OSError:
+        logger.warning("grok_daily_budget_unreadable")
+        return DAILY_CHARS
+    if len(raw) > 256:
+        logger.warning("grok_daily_budget_unreadable")
+        return DAILY_CHARS
+    try:
+        data = json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        logger.warning("grok_daily_budget_unreadable")
+        return DAILY_CHARS
     date = _utc_date(day)
     chars = data.get("chars") if isinstance(data, dict) and data.get("day") == date else None
     if isinstance(chars, bool) or not isinstance(chars, int) or chars < 0:
-        return 0
+        logger.warning("grok_daily_budget_unreadable")
+        return DAILY_CHARS
     return chars
 
 
 def _write_spent(day: int, chars: int) -> None:
-    """Record *chars* for this UTC day. Raises OSError if the data directory cannot be written."""
+    """Record *chars* for this UTC day. A crash mid-write leaves the previous record, never a zeroed one.
+
+    Raises OSError if the data directory cannot be written.
+    """
     path = _budget_path(day)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.part")
-    tmp.write_text(json.dumps({"day": _utc_date(day), "chars": chars}), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"day": _utc_date(day), "chars": chars}))
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+        # The rename is durable only once its directory is. A new daily-chars/ also has to be durable in DATA_DIR.
+        for directory in (path.parent, DATA_DIR):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
 
 
 def _spent_today() -> int:
@@ -553,7 +592,10 @@ def _spent_today() -> int:
 
 
 def _charge(chars: int) -> None:
-    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends."""
+    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends.
+
+    The new total is stored before it is kept in memory, so a crash cannot drop a charge that was allowed through.
+    """
     global _spent_chars
     spent = _spent_today()
     if DAILY_CHARS and spent + chars > DAILY_CHARS:
@@ -564,12 +606,20 @@ def _charge(chars: int) -> None:
             f"({spent} used, {chars} asked); it resets at midnight UTC",
             retry_after=int(86400 - time.time() % 86400) + 1,
         )
+    updated = spent + chars
     try:
-        _write_spent(_spent_day, spent + chars)
+        _write_spent(_spent_day, updated)
     except OSError as exc:
-        logger.warning("grok_daily_budget_persist_failed", error=type(exc).__name__)
-        raise ApiError(503, "the daily character budget could not be recorded under GROK_DATA_DIR") from None
-    _spent_chars = spent + chars
+        logger.warning(
+            "grok_daily_budget_persist_failed",
+            event="grok_daily_budget_unrecorded",
+            chars=chars,
+            error=type(exc).__name__,
+        )
+        raise ApiError(
+            503, "the daily character budget could not be recorded under GROK_DATA_DIR; synthesis is refused"
+        ) from None
+    _spent_chars = updated
 
 
 def _refund(chars: int, day: int) -> None:
@@ -577,12 +627,20 @@ def _refund(chars: int, day: int) -> None:
     global _spent_chars
     if day != _spent_day:
         return
-    _spent_chars = max(0, _spent_chars - chars)
+    updated = max(0, _spent_chars - chars)
     try:
-        _write_spent(day, _spent_chars)
+        _write_spent(day, updated)
     except OSError as exc:
-        # Keep the in-memory refund. A failed write overcounts after a restart, which still holds the cap.
-        logger.warning("grok_daily_budget_persist_failed", error=type(exc).__name__)
+        # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again. A failed
+        # write leaves the previous record, so a restart still holds the cap.
+        logger.warning(
+            "grok_daily_budget_persist_failed",
+            event="grok_daily_budget_unrefunded",
+            chars=chars,
+            error=type(exc).__name__,
+        )
+        return
+    _spent_chars = updated
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
