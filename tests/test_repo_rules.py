@@ -110,7 +110,7 @@ def test_pin_check_accepts_indented_inline_and_hash_lines(tmp_path, monkeypatch)
         "    # indented comment\n"
         "fastapi==0.110.0  # inline note\n"
         "pydantic==2.7.1 \\\n"
-        "    --hash=sha256:0123456789abcdef\n"
+        "    --hash=sha256:0123456789abcdef\n",
     )
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "ENGINES", tmp_path)
@@ -243,7 +243,7 @@ def test_the_constraint_name_scan_sees_editable_installs(tmp_path: Path) -> None
         "-e git+https://host/orjson.git#egg=orjson\n"
         "--editable gradio @ https://example.com/gradio.whl\n"
         "--hash=sha256:deadbeef\n"
-        "--index-url https://pypi.org/simple\n"
+        "--index-url https://pypi.org/simple\n",
     )
     assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
 
@@ -270,17 +270,14 @@ def test_editable_egg_fragment_ignores_a_trailing_comment(tmp_path: Path) -> Non
         assert _constraint_names(line) == {name}, line
     # Same path the image guard uses: a constraints file, not a hand-built requirement string.
     constraints = tmp_path / "constraints.txt"
-    constraints.write_text(
-        "-e . # see #egg=orjson\n"
-        "-e gradio @ https://example.com/gradio.whl # see #egg=orjson\n"
-    )
+    constraints.write_text("-e . # see #egg=orjson\n" "-e gradio @ https://example.com/gradio.whl # see #egg=orjson\n")
     assert _banned_constraint_hits([constraints]) == {constraints: {"gradio"}}
 
 
 def test_the_install_scan_joins_continuation_lines() -> None:
     dockerfile = "RUN --mount=type=cache \\\n    pip install -c /tmp/constraints.txt torch \\\n        torchaudio\n"
     assert _install_commands(dockerfile, "pip install") == [
-        "RUN --mount=type=cache pip install -c /tmp/constraints.txt torch torchaudio"
+        "RUN --mount=type=cache pip install -c /tmp/constraints.txt torch torchaudio",
     ]
 
 
@@ -640,7 +637,7 @@ def test_no_gpu_engine_defines_a_fail_open_admin_bearer() -> None:
     assert _fail_open_admin_lines("def f():\n    _admin_open = None\n")
     assert _fail_open_admin_lines("_admin_closed = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=False)\n") == []
     assert _fail_open_admin_lines(
-        "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n"
+        "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n",
     )
     for engine, path in GPU_ADMIN_SERVERS.items():
         hits = _fail_open_admin_lines((ENGINES / path).read_text())
