@@ -126,6 +126,8 @@ _REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
 _EDITABLE_REQ = re.compile(r"^(?:-e|--editable)(?:[=\s]+)(?P<req>.+)$", re.IGNORECASE)
 #: ``#egg=name`` (or ``&egg=name``) on a VCS/URL requirement. Not a comment.
 _EGG_NAME = re.compile(r"[#&]egg=(?P<name>[A-Za-z0-9_.-]+)", re.IGNORECASE)
+#: A trailing ``# comment``. ``#`` after whitespace (or at the start) is a comment; a URL fragment is not.
+_TRAILING_COMMENT = re.compile(r"(^|\s+)#.*$")
 #: PEP 508 direct reference on an editable line: the distribution is the name before ``@``.
 _NAME_BEFORE_AT = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*@")
 _BANNED_IMAGE_PACKAGES = frozenset({"orjson", "gradio"})
@@ -136,11 +138,12 @@ def _editable_distribution(line: str) -> str | None:
     match = _EDITABLE_REQ.match(line)
     if not match:
         return None
-    req = match.group("req").strip().strip("\"'")
+    # Strip a trailing ``# comment`` before ``#egg=`` or ``name @ url``. A comment can itself
+    # contain ``#egg=<name>`` (``-e . # see #egg=other``); that is not the installed distribution.
+    # A URL fragment has no whitespace before ``#``, so a real ``#egg=`` survives the strip.
+    req = _TRAILING_COMMENT.sub("", match.group("req")).strip().strip("\"'")
     if egg := _EGG_NAME.search(req):
         return egg.group("name")
-    # A trailing ``# comment`` is not an egg fragment; strip it before looking for ``name @ url``.
-    req = req.split("#", 1)[0].strip().strip("\"'")
     if name_at := _NAME_BEFORE_AT.match(req):
         return name_at.group("name")
     return None
@@ -243,6 +246,35 @@ def test_the_constraint_name_scan_sees_editable_installs(tmp_path: Path) -> None
         "--index-url https://pypi.org/simple\n"
     )
     assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
+
+
+def test_editable_egg_fragment_ignores_a_trailing_comment(tmp_path: Path) -> None:
+    # ``#egg=`` inside a trailing comment is not the distribution. Searching the raw line used to
+    # return that comment's name (``-e . # see #egg=other`` → ``other``).
+    for line in (
+        "-e . # see #egg=other",
+        "-e . # see #egg=orjson",
+        "-e . #egg=gradio",
+        "--editable .  # note #egg=orjson&subdirectory=src",
+        '-e "." # see #egg=gradio',
+    ):
+        assert _editable_distribution(line) is None, line
+        assert _constraint_names(line) == set(), line
+    for line, name in (
+        ("-e git+https://host/orjson.git#egg=orjson # trailing note", "orjson"),
+        ("-e orjson @ git+https://host/orjson.git # see #egg=gradio", "orjson"),
+        ('-e "gradio @ https://example.com/gradio.whl" # see #egg=orjson', "gradio"),
+        ("-e git+https://host/orjson.git#egg=orjson&subdirectory=src # comment", "orjson"),
+    ):
+        assert _editable_distribution(line) == name, line
+        assert _constraint_names(line) == {name}, line
+    # Same path the image guard uses: a constraints file, not a hand-built requirement string.
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text(
+        "-e . # see #egg=orjson\n"
+        "-e gradio @ https://example.com/gradio.whl # see #egg=orjson\n"
+    )
+    assert _banned_constraint_hits([constraints]) == {constraints: {"gradio"}}
 
 
 def test_the_install_scan_joins_continuation_lines() -> None:
