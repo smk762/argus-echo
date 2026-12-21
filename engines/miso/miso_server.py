@@ -408,6 +408,11 @@ class Storage:
         raise NotImplementedError
 
 
+# put() writes to "<key>.tmp-<uuid4 hex>" and renames it; list_keys() hides only that exact shape,
+# so a client key that merely contains ".tmp" is still listed.
+_TMP_SUFFIX = re.compile(r"\.tmp-[0-9a-f]{32}$")
+
+
 class LocalStorage(Storage):
     def __init__(self, root: str, public_url: str) -> None:
         # _path compares against os.path.commonpath, which normalises, so the root
@@ -470,7 +475,7 @@ class LocalStorage(Storage):
         out: list[str] = []
         for dirpath, _dirs, files in os.walk(root):
             for name in files:
-                if name.endswith(".tmp") or ".tmp-" in name:
+                if _TMP_SUFFIX.search(name):
                     continue
                 full = os.path.join(dirpath, name)
                 rel = os.path.relpath(full, self.root).replace(os.sep, "/")
