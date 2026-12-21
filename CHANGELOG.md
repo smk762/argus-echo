@@ -16,6 +16,13 @@
   stay closed (`503`) until `ECHO_CLONE_TOKENS` names a consumer. Compose no longer passes
   `ECHO_CLONE_INSECURE` through: it can't apply in a container.
 
+### Changed
+
+- **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
+  every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
+  checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
+  copies.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security

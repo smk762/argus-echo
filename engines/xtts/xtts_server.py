@@ -98,6 +98,9 @@ from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
 from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join
+# sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
+# idle unload) is not hashed again.
+from argus_cortex.hashing import sha256_cached as _sha256
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
@@ -285,32 +288,6 @@ def _resolve_checkpoint(name: str) -> Path:
     if not isinstance(config, dict) or config.get("model") != "xtts":
         raise CheckpointRefused(422, f"checkpoint {name!r}: config.json is not an XTTS config (model != \"xtts\")")
     return path
-
-
-# sha256 by (resolved path, size, mtime): a reload of unchanged files (after an idle unload) is not hashed again.
-_HASH_CACHE_MAX = 256
-_hash_cache: OrderedDict[tuple[str, int, int], str] = OrderedDict()
-_hash_cache_lock = threading.Lock()
-
-
-def _sha256(path: Path) -> str:
-    st = path.stat()
-    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
-    with _hash_cache_lock:
-        if key in _hash_cache:
-            _hash_cache.move_to_end(key)
-            return _hash_cache[key]
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    value = digest.hexdigest()
-    with _hash_cache_lock:
-        _hash_cache[key] = value
-        _hash_cache.move_to_end(key)
-        while len(_hash_cache) > _HASH_CACHE_MAX:
-            _hash_cache.popitem(last=False)
-    return value
 
 
 def _weight_files(paths: dict[str, Path]) -> list[dict]:

@@ -25,6 +25,7 @@ if "torch" not in sys.modules:
     sys.modules["torch"] = _torch
 
 import numpy as np  # noqa: E402
+from argus_cortex import hashing as cortex_hashing  # noqa: E402
 from argus_cortex.hashing import sha256_hex  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -102,7 +103,7 @@ class CheckpointTestCase(unittest.TestCase):
 
         self.mgr = TTSModelManager()
         self.mgr.keep_alive_gpu = self.mgr.keep_alive_cpu = -1
-        tts_server._hash_cache.clear()
+        cortex_hashing.clear_cache()
         for patch in (
             mock.patch.dict(sys.modules, {"torch": torch, "qwen_tts": qwen_tts}),
             mock.patch.object(tts_server, "_mgr", self.mgr),
