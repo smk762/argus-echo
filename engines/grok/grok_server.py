@@ -65,6 +65,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import time
 import uuid
 import wave
@@ -1141,10 +1142,25 @@ def _read_owners() -> dict[str, str]:
 
 
 def _write_owners(owners: dict[str, str]) -> None:
+    """Replace owners.json. A crash mid-write leaves the previous record; two writers never share one temp file."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DATA_DIR / ".owners.json.part"
-    tmp.write_text(json.dumps(owners, sort_keys=True))
-    tmp.replace(_owners_path())
+    fd, tmp_name = tempfile.mkstemp(prefix=".owners.", suffix=".part", dir=DATA_DIR)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(owners, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(_owners_path())
+        dir_fd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
 
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
