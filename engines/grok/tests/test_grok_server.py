@@ -893,6 +893,44 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert "nlbqfwie" not in gs._read_owners()
 
 
+def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
+    """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
+    owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
+    import threading
+    import time
+
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    barrier = threading.Barrier(2)
+    real_replace = Path.replace
+
+    def slow_replace(self, target):
+        if self.suffix == ".part" or self.name.endswith(".part"):
+            barrier.wait(timeout=5)
+            time.sleep(0.05)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", slow_replace)
+    errors: list[BaseException] = []
+
+    def write(owners):
+        try:
+            gs._write_owners(owners)
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=write, args=({"voice-a": "mask"},))
+    second = threading.Thread(target=write, args=({"voice-b": "composer"},))
+    first.start()
+    second.start()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert errors == []
+    stored = json.loads((tmp_path / "owners.json").read_text())
+    assert stored in ({"voice-a": "mask"}, {"voice-b": "composer"})
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name != "owners.json"]
+    assert leftovers == []
+
+
 def test_clone_refuses_to_reassign_a_voice_owned_by_another_consumer(xai, client, monkeypatch):
     # If xAI returns a voice_id already owned by another consumer, /clone-voice must answer 409 and keep the owner.
     mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
