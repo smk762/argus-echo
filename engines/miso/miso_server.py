@@ -2956,18 +2956,38 @@ def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
 
 
 def _delete_clone_objects(cid: str) -> bool:
+    """Delete every object of a clone. Hold ``_clone_write_lock(cid)``.
+
+    ``prompt.pt`` goes first and ``meta.json`` last, and ``meta.json`` stays if anything else could not be deleted:
+    it holds the owner, and a prompt left behind without it would be an unowned clone, open to every caller. A
+    delete that fails raises (the route answers 500), so a clone that is still partly stored is never reported as
+    deleted; the next delete finishes it. The cache entry goes either way."""
     prefix = f"voice_clones/{cid}/"
     keys = [k for k in _storage.list_keys(prefix) if k.startswith(prefix)]
     if not keys:
         return False
 
+    prompt_key, meta_key = _clone_prompt_key(cid), f"{prefix}meta.json"
+    keys.sort(key=lambda k: (k == meta_key, k != prompt_key, k))
     removed = 0
-    for key in keys:
-        if _storage.delete(key):
-            removed += 1
-        _clone_cache.pop(key, None)
-
-    _clone_cache.pop(_clone_prompt_key(cid), None)
+    failed: list[str] = []
+    try:
+        for key in keys:
+            if key == meta_key and failed:
+                failed.append(f"{key}: kept, it records the owner")
+                break
+            try:
+                if _storage.delete(key):
+                    removed += 1
+            except Exception as exc:
+                failed.append(f"{key}: {exc}")
+    finally:
+        for key in keys:
+            _clone_cache.pop(key, None)
+        _clone_cache.pop(prompt_key, None)
+    if failed:
+        logger.error("clone_delete_partial", companion_id=cid, deleted=removed, failed=failed)
+        raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
     logger.info("voice_deleted", companion_id=cid, keys=keys)
     return removed > 0
 

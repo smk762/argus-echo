@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from urllib.parse import quote
@@ -280,6 +281,63 @@ def test_the_daily_character_budget_stops_synthesis_before_xai(xai, client, monk
         assert 0 < int(r.headers["retry-after"]) <= 86401
     assert len(xai.seen) == sent, "a refused request reached xAI"
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_processes_sharing_the_data_directory_share_one_budget(xai, client, monkeypatch):
+    # The day's count is documented as one total for every process on GROK_DATA_DIR, but each process checked its
+    # own copy in memory, read from the file once a day: two of them could each spend the whole budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 5)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    day = int(time.time() // 86400)
+    gs._write_spent(day, gs._load_spent(day) + 2)  # another process sends two characters
+    sent = len(xai.seen)
+    r = client.post("/synthesise", json={"text": "a"})
+    assert r.status_code == 429 and "5 used" in r.json()["error"]
+    assert len(xai.seen) == sent  # refused before xAI
+    assert client.get("/health").json()["daily_chars"]["used"] == 5
+
+
+def test_a_refund_gives_back_from_the_shared_count_not_this_process_copy(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    day = int(time.time() // 86400)
+    gs._write_spent(day, 7)  # another process has sent four more
+    gs._refund(3, day)
+    assert gs._load_spent(day) == 4  # not 0: the other process's characters stay counted
+
+
+def test_a_charge_and_a_refund_hold_the_budget_lock(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    held = []
+    real_flock, real_write = gs.fcntl.flock, gs._write_spent
+
+    def flock(fd, op):
+        held.append(("lock", op == gs.fcntl.LOCK_EX))
+        return real_flock(fd, op)
+
+    def write(day, chars):
+        # A second descriptor on the lock file cannot take it while the charge holds it.
+        fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                real_flock(fd, gs.fcntl.LOCK_EX | gs.fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        held.append(("write", chars))
+        return real_write(day, chars)
+
+    monkeypatch.setattr(gs.fcntl, "flock", flock)
+    monkeypatch.setattr(gs, "_write_spent", write)
+    gs._charge(4)
+    gs._refund(1, int(time.time() // 86400))
+    assert held == [("lock", True), ("write", 4), ("lock", True), ("write", 3)]
+    fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR)
+    try:
+        real_flock(fd, gs.fcntl.LOCK_EX | gs.fcntl.LOCK_NB)  # released once the charge is done
+    finally:
+        os.close(fd)
 
 
 def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai, client, monkeypatch):
