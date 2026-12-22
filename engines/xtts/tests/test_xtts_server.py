@@ -794,3 +794,17 @@ def test_import_of_a_new_id_still_works(importer):
     assert r.status_code == 200, r.text
     assert r.json()["companion_id"] == "fresh-voice"
     assert set(importer.uploads) == {"voice_clones/fresh-voice/prompt.pt", "voice_clones/fresh-voice/meta.json"}
+
+
+def test_do_move_refuses_state_when_no_model():
+    m = xs.XTTSModelManager()
+    m._state = xs.ModelState.UNLOADED
+    m._model = None
+
+    async def run():
+        with pytest.raises(RuntimeError):
+            await m._do_move("cpu", xs.ModelState.CPU)
+        assert m._state == xs.ModelState.UNLOADED
+
+    asyncio.run(run())
+

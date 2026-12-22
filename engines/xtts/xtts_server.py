@@ -689,6 +689,8 @@ class XTTSModelManager:
 
     async def _do_move(self, device: str, state: ModelState) -> None:
         await asyncio.to_thread(self._move_to_device, device)
+        if self._model is None:
+            raise RuntimeError("Model was unloaded or freed during move")
         self._state = state
 
     async def _run_transition(self, coro) -> None:
