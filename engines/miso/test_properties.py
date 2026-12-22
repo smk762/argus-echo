@@ -68,10 +68,23 @@ def _cast_pair(dtype, fill, other, size):
     if size > 1 and other == fill:
         if dtype.kind == "b":
             other = np.array(not bool(fill)).astype(dtype)
-        else:
+        elif dtype.kind in "iu":
             info = np.iinfo(dtype)
             other = np.array(info.min if int(fill) != info.min else info.max).astype(dtype)
+        else:  # a float or complex dtype has no iinfo; 0 and 1 are both exact in every one
+            other = np.array(0 if fill != 0 else 1).astype(dtype)
     return fill, other
+
+
+def test_cast_pair_gives_a_different_override_in_every_dtype():
+    """Two equal draws in a float dtype reached np.iinfo, which raises ValueError for anything but an integer."""
+    for name in ("bool", "int8", "uint8", "int32", "int64", "float16", "float32", "float64", "complex64"):
+        dtype = np.dtype(name)
+        for value in (0, 1):
+            fill, other = _cast_pair(dtype, value, value, size=4)
+            assert fill.dtype == other.dtype == dtype and other != fill, (name, value)
+        fill, other = _cast_pair(dtype, 1, 1, size=1)  # one element: nothing to override
+        assert other == fill
 
 
 @st.composite

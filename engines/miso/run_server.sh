@@ -4,7 +4,9 @@
 #   ./run_server.sh              # foreground
 #   nohup ./run_server.sh >/var/log/miso_server.log 2>&1 &   # background
 #
-# Then point your XTTS client's TTS URL at  http://<host>:${MISO_PORT:-8034}
+# Then point your XTTS client's TTS URL at  http://127.0.0.1:${MISO_PORT:-8034}
+# It listens on this machine only. To serve others, set UVICORN_HOST (e.g. 0.0.0.0) in run.env, and only on a network
+# you trust: synthesis is unauthenticated.
 # Settings come from ./run.env (gitignored): HF_TOKEN, HF_HOME and any MISO_* variable.
 set -euo pipefail
 
