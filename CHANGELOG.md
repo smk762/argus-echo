@@ -26,14 +26,27 @@
 - **A Grok voice is its owner's.** Grok's `DELETE /clones/{voice_id}` took any consumer's token, so one consumer
   could delete a voice another made. Grok now records the consumer that made each voice through `/clone-voice` in
   `GROK_DATA_DIR/owners.json` and answers `404` to every other caller on `DELETE`, under a lock, as Miso, XTTS and
-  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release) stays open.
+  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release) stays open. If
+  the owner can't be recorded, `/clone-voice` answers `500` and deletes the voice it made at xAI (best effort).
 
 ### Changed
 
+- **Breaking: a Miso server started by hand listens on `127.0.0.1`.** `python miso_server.py` and `run_server.sh`
+  bound every interface while `UVICORN_HOST` was unset, and synthesis is unauthenticated. The image now sets
+  `UVICORN_HOST=0.0.0.0` itself, so containers are unchanged. **Migration:** a hand-started server that other
+  machines call sets `UVICORN_HOST=0.0.0.0` (in `run.env` for `run_server.sh`).
 - **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
   every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
   copies.
+
+### Fixed
+
+- XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
+  and every later request ran on them; now `/health` says `error` and the next request loads the model again.
+  A move that dies on a CUDA error other than out-of-memory makes `/health` `503 gpu_error`, as one in synthesis does.
+- Miso's `/clones/import` answers `404` only when another consumer owns the id. A file missing from its storage was
+  also reported as `404`; it is a `500`.
 
 ## [0.4.0] - 2026-12-14
 
@@ -87,8 +100,10 @@
   `Authorization: Bearer <token>` with a token from `ECHO_CLONE_TOKENS` (`consumer:token` pairs), answer `401`
   without one, and are closed (`503`) while none is configured unless `ECHO_CLONE_INSECURE=1`. The engine logs the
   consumer's name on each call (never the token) and records it as the clone's `owner` in `meta.json` on create
-  and import; ownership is not yet enforced on download or delete. `GET /clones`, `/speakers`, `/analyze-clips`
-  and synthesis are unchanged. **Migration:**
+  and import. An owned clone answers `404` to every other caller on `GET /clones/{id}/download`,
+  `DELETE /clones/{id}`, `/clone-voice` under its id and `/clones/import` onto it. `GET /clones`, `/speakers`,
+  `/analyze-clips` and synthesis are unchanged.
+  **Migration:**
   1. Generate one token per consumer (`openssl rand -hex 32`) and set
      `ECHO_CLONE_TOKENS=argus-mask:<token-a>,agent-composer:<token-b>` in `.env` or the suite file.
   2. argus-mask (Voices page) and agent-composer (`rag-chat` `/api/voice/clones*` and its `/clone-voice` proxy)

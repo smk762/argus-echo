@@ -643,7 +643,7 @@ def _charge(chars: int) -> None:
         except OSError as exc:
             logger.warning(
                 "grok_daily_budget_persist_failed",
-                event="grok_daily_budget_unrecorded",
+                reason="grok_daily_budget_unrecorded",
                 chars=chars,
                 error=type(exc).__name__,
             )
@@ -667,7 +667,7 @@ def _refund(chars: int, day: int) -> None:
             # failed write leaves the previous record, so a restart still holds the cap.
             logger.warning(
                 "grok_daily_budget_persist_failed",
-                event="grok_daily_budget_unrefunded",
+                reason="grok_daily_budget_unrefunded",
                 chars=chars,
                 error=type(exc).__name__,
             )
@@ -1007,10 +1007,10 @@ async def synthesise(req: SynthesiseRequest):
 
 
 def _store_wav(name: str, pcm: bytes) -> None:
-    safe = safe_name(name, pattern=_MEDIA_NAME_RE, label="media name")
+    name = safe_name(name, pattern=_MEDIA_NAME_RE, label="media name")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    dest = safe_join(DATA_DIR, safe, label="media name")
-    tmp = safe_join(DATA_DIR, f".{safe}.part", label="media name")
+    tmp = safe_join(DATA_DIR, f".{name}.part", label="media name")
+    dest = safe_join(DATA_DIR, name, label="media name")
     with wave.open(str(tmp), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -1134,6 +1134,8 @@ async def list_clones():
         token = data.get("pagination_token")
         if not token:
             break
+    if token:
+        raise ApiError(502, "xAI's /custom-voices list is incomplete: more pages remain")
     return {"clones": clones}
 
 
@@ -1220,6 +1222,8 @@ async def clone_voice(
             raise ApiError(422, str(exc)) from None
     if description.strip():
         form["description"] = description.strip()[:1000]
+    if consumer is not None:
+        _read_owners()  # unreadable records refuse the clone here, before xAI makes a voice nobody could be given
     filename = audio[0].filename or "reference.wav"
     content_type = audio[0].content_type or "application/octet-stream"
     try:
@@ -1246,11 +1250,22 @@ async def clone_voice(
             owners = _read_owners()
             existing = owners.get(voice_id)
             if existing is not None and existing != consumer:
+                # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they
+                # can delete it.
                 logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
                 raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
             if existing != consumer:
                 owners[voice_id] = consumer
-                _write_owners(owners)
+                try:
+                    _write_owners(owners)
+                except OSError as exc:
+                    logger.error("grok_owner_write_failed", voice_id=voice_id, error=type(exc).__name__)
+                    removed = await _discard_voice(voice_id)
+                    raise ApiError(
+                        500,
+                        "the voice's owner could not be recorded under GROK_DATA_DIR, so the voice was "
+                        + ("deleted" if removed else f"left at xAI with no owner: delete {voice_id!r}"),
+                    ) from None
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
@@ -1265,6 +1280,20 @@ def _custom_voice_path(voice_id: str) -> str:
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
     return "/custom-voices/" + quote(voice_id, safe="")
+
+
+async def _discard_voice(voice_id: str) -> bool:
+    """Best effort: delete a voice this request just made at xAI and couldn't record an owner for. An unowned voice
+    counts against the team's limit and any consumer's token could delete it. Whether it is gone."""
+    try:
+        r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
+        removed = 200 <= r.status_code < 300 or r.status_code == 404
+    except (httpx.HTTPError, ApiError) as exc:
+        logger.warning("grok_voice_discard_failed", voice_id=voice_id, error=type(exc).__name__)
+        return False
+    if not removed:
+        logger.warning("grok_voice_discard_failed", voice_id=voice_id, status=r.status_code)
+    return removed
 
 
 @app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])

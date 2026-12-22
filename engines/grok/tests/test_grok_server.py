@@ -213,6 +213,20 @@ def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, 
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
 
 
+def test_store_wav_refuses_a_name_that_leaves_the_data_dir(tmp_path, monkeypatch):
+    # A caller that passed ../ or an absolute name used to write the WAV outside GROK_DATA_DIR.
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    outside = tmp_path.parent / "escaped.wav"
+    outside.unlink(missing_ok=True)
+    with pytest.raises(gs.PathRefused):
+        gs._store_wav("../escaped.wav", PCM)
+    assert not outside.exists()
+    assert list(tmp_path.iterdir()) == []
+    name = "a" * 32 + ".wav"
+    gs._store_wav(name, PCM)
+    assert (tmp_path / name).is_file()
+
+
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
     (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
@@ -373,6 +387,44 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     xai.routes[("POST", "/v1/tts")] = _tts_ok()
     assert client.post("/synthesise", json={"text": text}).status_code == 200
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
+def test_budget_persist_failure_on_charge_returns_503_without_logging_crash(xai, client, monkeypatch):
+    # When _write_spent raises OSError during _charge, logger.warning must not raise TypeError
+    # from a duplicate event argument; the route must refuse cleanly with 503 before calling xAI.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+
+    def fail_write(_day, _chars):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_spent", fail_write)
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 503
+    assert "GROK_DATA_DIR" in r.json()["error"]
+    assert xai.seen == []
+
+
+def test_budget_persist_failure_on_refund_keeps_charge_and_returns_upstream_error(xai, client, monkeypatch):
+    # When xAI fails after _charge and _refund cannot persist the reduced total, logger.warning
+    # must not raise TypeError; the charge is kept and the upstream 503 error is returned cleanly.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    real_write = gs._write_spent
+    calls = 0
+
+    def fail_on_refund(day, chars):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OSError("read-only filesystem")
+        return real_write(day, chars)
+
+    monkeypatch.setattr(gs, "_write_spent", fail_on_refund)
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 503
+    assert calls == 2
+    assert gs._spent_today() == 5
 
 
 _BUDGET_SCRIPT = """
@@ -582,6 +634,17 @@ def test_clones_lists_custom_voices_across_pages(xai, client):
         ("aaaaaaaa", "aaaaaaaa", "Narrator"),
         ("bbbbbbbb", "bbbbbbbb", "bbbbbbbb"),
     ]
+
+
+def test_clones_refuses_a_list_that_still_has_another_page(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "CLONE_PAGES", 2)
+    xai.routes[("GET", "/v1/custom-voices")] = httpx.Response(
+        200, json={"voices": [{"voice_id": "aaaaaaaa"}], "pagination_token": "more"}
+    )
+    r = client.get("/clones")
+    assert r.status_code == 502
+    assert "incomplete" in r.json()["error"]
+    assert "clones" not in r.json()
 
 
 def test_clone_without_enterprise_is_403_pointing_at_the_console(xai, client):
@@ -951,6 +1014,54 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert "nlbqfwie" not in gs._read_owners()
 
 
+MASK_TOKEN = "mask-token-0123456789abcdef"
+
+
+def _clone_as_mask(client):
+    return client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {MASK_TOKEN}"},
+    )
+
+
+@pytest.mark.parametrize(("status", "says"), [(204, "was deleted"), (404, "was deleted"), (500, "'nlbqfwie'")])
+def test_a_voice_whose_owner_cannot_be_recorded_is_deleted_at_xai(xai, client, monkeypatch, status, says):
+    # xAI has made the voice when the owners write fails. Left there it is billable, unowned and open to every
+    # consumer's DELETE; a delete that fails too names the voice so the operator can remove it.
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(status)
+
+    def broken_write(owners):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_owners", broken_write)
+    r = _clone_as_mask(client)
+    assert r.status_code == 500 and says in r.json()["error"], r.text
+    assert [req.url.path for req in xai.seen if req.method == "DELETE"] == ["/v1/custom-voices/nlbqfwie"]
+
+
+def test_unreadable_owner_records_refuse_a_clone_before_xai_makes_the_voice(xai, client, monkeypatch):
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    gs.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (gs.DATA_DIR / "owners.json").write_text("{not json")
+    assert _clone_as_mask(client).status_code == 500
+    assert not xai.seen
+
+
+def test_an_id_recorded_as_another_consumers_is_a_409_and_not_deleted(xai, client, monkeypatch):
+    # The record says the voice is theirs: deleting it here could destroy another consumer's voice.
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    gs._write_owners({"nlbqfwie": "agent-composer"})
+    assert _clone_as_mask(client).status_code == 409
+    assert not any(req.method == "DELETE" for req in xai.seen)
+    assert gs._read_owners() == {"nlbqfwie": "agent-composer"}
+
+
 def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
     """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
     owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
@@ -1120,55 +1231,69 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
     (tmp_path / _MEDIA_STEM).write_bytes(b"RIFF-OK")
     (tmp_path / (_MEDIA_STEM + ".bak")).write_bytes(b"BAK-SECRET")
     (tmp_path / (_MEDIA_STEM + "\n")).write_bytes(b"NL-SECRET")
-    sentinel = tmp_path.parent / f"passwd-{tmp_path.name}"
+    etc_dir = tmp_path.parent / "etc"
+    etc_dir.mkdir(exist_ok=True)
+    sentinel = etc_dir / "passwd"
     sentinel.write_bytes(b"PASSWD-SECRET")
-    assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
-    keys = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
-    for key in keys:
-        response = client.get("/media/" + quote(key, safe=""))
-        assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
-        assert b"BAK-SECRET" not in response.content
-        assert b"NL-SECRET" not in response.content
-        assert b"PASSWD-SECRET" not in response.content
-    # httpx collapses an unencoded "/media/<stem>/../../etc/passwd" to "/etc/passwd"
-    # before send, so client.get never reaches media() and a 404 would pass even if the
-    # handler joined those segments. Percent-encoded dots are not dot-segments; deliver
-    # them as raw ASGI path bytes (one segment, so /media/{name} matches) and require the
-    # handler's body, not the router's.
-    sent: list[dict] = []
-    raw_path = "/media/" + quote(_MEDIA_STEM + "/../../etc/passwd", safe="").replace(".", "%2E")
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.4"},
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": raw_path,
-        "raw_path": raw_path.encode("ascii"),
-        "root_path": "",
-        "query_string": b"",
-        "headers": [],
-        "client": ("127.0.0.1", 1),
-        "server": ("testserver", 80),
-    }
+    try:
+        assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
+        traversal = _MEDIA_STEM + "/../../etc/passwd"
+        keys = (traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+        for key in keys:
+            response = client.get("/media/" + quote(key, safe=""))
+            assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
+            assert b"BAK-SECRET" not in response.content
+            assert b"NL-SECRET" not in response.content
+            assert b"PASSWD-SECRET" not in response.content
 
-    async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        async def _raw_asgi(path: str, raw_path: bytes) -> tuple[int, bytes]:
+            sent: list[dict] = []
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": raw_path,
+                "root_path": "",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 1),
+                "server": ("testserver", 80),
+            }
 
-    async def send(message):
-        sent.append(message)
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def run():
-        await gs.app(scope, receive, send)
+            async def send(message):
+                sent.append(message)
 
-    asyncio.run(run())
-    assert sent[0]["status"] == 404, sent
-    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
-    assert json.loads(body) == {"error": "not found"}
-    assert b"PASSWD-SECRET" not in body
-    assert b"BAK-SECRET" not in body
-    assert b"NL-SECRET" not in body
-    assert xai.seen == []
+            await gs.app(scope, receive, send)
+            body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+            return sent[0]["status"], body
+
+        # ASGI requires scope["path"] to be percent-decoded while raw_path holds the wire bytes.
+        raw_traversal = ("/media/" + quote(traversal, safe="").replace(".", "%2E")).encode("ascii")
+        status, body = asyncio.run(_raw_asgi("/media/" + traversal, raw_traversal))
+        assert status == 404
+        assert b"PASSWD-SECRET" not in body
+
+        # A decoded single-segment dot-segment reaches media() itself and must be refused by the handler.
+        status, body = asyncio.run(_raw_asgi("/media/..", b"/media/%2E%2E"))
+        assert status == 404
+        assert json.loads(body) == {"error": "not found"}
+
+        # Exercise media() directly with the decoded traversal targeting the real sentinel at tmp_path.parent/etc/passwd.
+        direct = asyncio.run(gs.media(traversal))
+        assert direct.status_code == 404
+        assert json.loads(direct.body) == {"error": "not found"}
+        assert b"PASSWD-SECRET" not in direct.body
+        assert b"BAK-SECRET" not in direct.body
+        assert b"NL-SECRET" not in direct.body
+        assert xai.seen == []
+    finally:
+        sentinel.unlink(missing_ok=True)
 
 
 def test_media_does_not_follow_a_symlink_outside_the_media_dir(xai, client, tmp_path):
