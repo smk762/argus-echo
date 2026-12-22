@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import threading
+import types
 
 import numpy as np
 import pytest
@@ -517,6 +518,54 @@ def test_cancelled_promote_still_lands_on_gpu(real_mgr, monkeypatch):
         await _cancel_during(started, m.acquire)
         release.set()
         await _until(lambda: m.state == xs.ModelState.GPU)
+
+    asyncio.run(run())
+
+
+class _StuckModel:
+    """Fails part-way through every move to the CPU; ``.to()`` runs out of GPU memory."""
+
+    def cpu(self):
+        raise RuntimeError("host out of memory")
+
+    def to(self, device):
+        raise RuntimeError("CUDA out of memory")
+
+
+def _fail_moves(m, monkeypatch, state):
+    monkeypatch.setattr(xs, "_release_cuda_cache", lambda: None)
+    monkeypatch.setattr(m, "_move_to_device", types.MethodType(xs.XTTSModelManager._move_to_device, m))
+    m._model, m._state = _StuckModel(), state
+
+
+def test_a_demote_that_fails_part_way_drops_the_model(real_mgr, monkeypatch):
+    # The weights may be on both devices. With the state left at gpu, the next request would run on them.
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.GPU)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="host out of memory"):
+            await m.demote_to_cpu()
+        assert m.state == xs.ModelState.ERROR and m.model is None
+        assert "host out of memory" in m._error
+        # The next request loads a fresh model instead of using the split one.
+        monkeypatch.setattr(m, "_move_to_device", lambda device: None)
+        monkeypatch.setattr(m, "_load_to_cpu", lambda: setattr(m, "_model", m.fake))
+        async with m.lease():
+            assert m.model is m.fake and m.state == xs.ModelState.GPU
+
+    asyncio.run(run())
+
+
+def test_a_promotion_that_cannot_be_undone_drops_the_model(real_mgr, monkeypatch):
+    # Out of memory on the GPU, then the move back fails too: "cpu" would be as wrong as "gpu".
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.CPU)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="host out of memory"):
+            await m.acquire()
+        assert m.state == xs.ModelState.ERROR and m.model is None and m.active == 0
 
     asyncio.run(run())
 

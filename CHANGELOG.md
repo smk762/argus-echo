@@ -35,6 +35,13 @@
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
   copies.
 
+### Fixed
+
+- XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
+  and every later request ran on them; now `/health` says `error` and the next request loads the model again.
+- Miso's `/clones/import` answers `404` only when another consumer owns the id. A file missing from its storage was
+  also reported as `404`; it is a `500`.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security
@@ -87,8 +94,9 @@
   `Authorization: Bearer <token>` with a token from `ECHO_CLONE_TOKENS` (`consumer:token` pairs), answer `401`
   without one, and are closed (`503`) while none is configured unless `ECHO_CLONE_INSECURE=1`. The engine logs the
   consumer's name on each call (never the token) and records it as the clone's `owner` in `meta.json` on create
-  and import; ownership is not yet enforced on download or delete. `GET /clones`, `/speakers`, `/analyze-clips`
-  and synthesis are unchanged. **Migration:**
+  and import. On Miso, XTTS and Qwen the same release enforces that owner on download, delete, `/clone-voice` and
+  import ("An owned clone is its owner's" above); on Grok 0.4.0 does not. `GET /clones`, `/speakers`,
+  `/analyze-clips` and synthesis are unchanged. **Migration:**
   1. Generate one token per consumer (`openssl rand -hex 32`) and set
      `ECHO_CLONE_TOKENS=argus-mask:<token-a>,agent-composer:<token-b>` in `.env` or the suite file.
   2. argus-mask (Voices page) and agent-composer (`rag-chat` `/api/voice/clones*` and its `/clone-voice` proxy)

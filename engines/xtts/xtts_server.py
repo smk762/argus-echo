@@ -208,6 +208,11 @@ class GpuUnavailable(RuntimeError):
     with this reason."""
 
 
+class ModelSplit(RuntimeError):
+    """Moving the model to the CPU failed part-way, so its weights may be on two devices. It can't be used or moved
+    again: ``_do_move`` drops it, and the next request loads a fresh one."""
+
+
 def _drop_cuda_attributes(model) -> None:
     """Drop CUDA tensors held as plain attributes, which ``Module.cpu()`` does not move (#22).
 
@@ -640,24 +645,31 @@ class XTTSModelManager:
         self._set_weight_files(files)
         logger.info("xtts_loaded_cpu", checkpoint=checkpoint[0] if checkpoint else None, files=len(files))
 
+    def _move_to_cpu(self) -> None:
+        try:
+            self._model.cpu()
+            _drop_cuda_attributes(self._model)
+            _release_cuda_cache()
+            return
+        except Exception as exc:
+            logger.error("xtts_move_to_cpu_failed", error=str(exc), exc_info=True)
+            reason = f"moving XTTS to the CPU failed: {str(exc) or type(exc).__name__}"
+        raise ModelSplit(reason)
+
     def _move_to_device(self, device: str) -> None:
         import torch
 
         if self._model is None:
             return
         if device == "cpu":
-            self._model.cpu()
-            _drop_cuda_attributes(self._model)
-            _release_cuda_cache()
+            self._move_to_cpu()
             return
         try:
             self._model.to(torch.device(device))
         except BaseException as exc:
             # A failed .to() leaves some weights on the GPU: put them all back, or every
             # later request finds a model split across devices while the state says cpu.
-            self._model.cpu()
-            _drop_cuda_attributes(self._model)
-            _release_cuda_cache()
+            self._move_to_cpu()
             if isinstance(exc, Exception) and _is_oom(exc):
                 free = _free_vram_mb()
                 raise GpuUnavailable(
@@ -688,7 +700,18 @@ class XTTSModelManager:
         self._error = None
 
     async def _do_move(self, device: str, state: ModelState) -> None:
-        await asyncio.to_thread(self._move_to_device, device)
+        try:
+            await asyncio.to_thread(self._move_to_device, device)
+        except ModelSplit as exc:
+            # Left as it was, the state would name one device for weights on two, and every later request would run
+            # on them. Dropped, the next request loads the model again. An exception this one was raised under holds
+            # torch's frames, and through them the weights: let it go before the memory is released.
+            exc.__context__ = None
+            self._free_locked()
+            self._state = ModelState.ERROR
+            self._error = str(exc)
+            logger.error("xtts_move_failed_model_dropped", device=device, error=self._error)
+            raise
         if self._model is None:
             raise RuntimeError("Model was unloaded or freed during move")
         self._state = state

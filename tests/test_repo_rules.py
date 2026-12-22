@@ -783,20 +783,29 @@ CLONE_GUARDED = {
     "grok/grok_server.py": {"/clone-voice", "/clones/{voice_id}"},
 }
 _CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones/")
+# FastAPI's decorators that register a route. The others the engines use (exception_handler, middleware) take no path.
+_ROUTE_METHODS = frozenset(
+    {"get", "post", "put", "patch", "delete", "head", "options", "trace", "route", "api_route", "websocket"}
+)
 
 
 def _clone_routes(source: str) -> dict[str, bool]:
     """Every ``@app.<method>(path, ...)`` route on a clone path that isn't a GET of ``/clones`` itself, and whether
-    its decorator depends on ``_clone_consumer``."""
+    its decorator depends on ``_clone_consumer``. The path may be the first argument or ``path=``. A route whose path
+    isn't a string literal fails the scan: it could be a clone route, and skipping it would pass it unguarded."""
     found: dict[str, bool] = {}
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for deco in node.decorator_list:
-            if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute) and deco.args):
+            if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)):
                 continue
-            path = deco.args[0]
-            if not (isinstance(path, ast.Constant) and isinstance(path.value, str) and _CLONE_ROUTE.match(path.value)):
+            if deco.func.attr not in _ROUTE_METHODS:
+                continue
+            path = deco.args[0] if deco.args else next((kw.value for kw in deco.keywords if kw.arg == "path"), None)
+            if not (isinstance(path, ast.Constant) and isinstance(path.value, str)):
+                raise AssertionError(f"line {deco.lineno}: the route on {node.name}() has no literal path to check")
+            if not _CLONE_ROUTE.match(path.value):
                 continue
             guarded = any(
                 isinstance(n, ast.Name) and n.id == "_clone_consumer"
@@ -834,6 +843,16 @@ def test_the_clone_route_scan_bites() -> None:
     admin = '@app.post("/clone-voice", dependencies=[Depends(_require_admin)])\nasync def c():\n    pass\n'
     assert _clone_routes(admin) == {"/clone-voice": False}
     assert _clone_routes('@app.get("/clones")\nasync def l():\n    pass\n') == {}
+    # The path given by keyword is the same route.
+    keyword = '@app.delete(path="/clones/{x}")\nasync def d(x):\n    pass\n'
+    assert _clone_routes(keyword) == {"/clones/{x}": False}
+    assert _clone_routes(keyword.replace(")", ", dependencies=[Depends(_clone_consumer)])", 1)) == {"/clones/{x}": True}
+    # A path the scan can't read is an error, never a skip.
+    for unread in ("@app.delete(CLONES)", '@app.delete(f"{BASE}/x")', "@app.delete(path=CLONES)", "@app.delete()"):
+        with pytest.raises(AssertionError, match="no literal path"):
+            _clone_routes(f"{unread}\nasync def d(x):\n    pass\n")
+    # A decorator that registers no route has no path to read.
+    assert _clone_routes("@app.exception_handler(ApiError)\nasync def h(r, e):\n    pass\n") == {}
 
 
 # A shell installer fetched at build time, piped into a shell: whatever the URL serves that day runs in the build.
