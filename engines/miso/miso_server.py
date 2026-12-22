@@ -3191,6 +3191,10 @@ class CloneExistsError(Exception):
     """The import's target companion_id already has a clone (and replace was not set)."""
 
 
+class CloneOwnedByOtherError(Exception):
+    """The import's target companion_id is another consumer's clone. Answered as a missing clone is (404)."""
+
+
 def _import_clone(
     zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False, owner: str | None = None
 ) -> dict:
@@ -3199,7 +3203,7 @@ def _import_clone(
     The target id comes from the override, else the archive's own metadata, so
     an existing clone under it is never replaced unless ``replace`` is true
     (``CloneExistsError`` otherwise), as on the XTTS engine, and never when
-    another consumer owns it (``FileNotFoundError``, whatever ``replace`` says). An archive holding
+    another consumer owns it (``CloneOwnedByOtherError``, whatever ``replace`` says). An archive holding
     only a legacy prompt.pt is refused unread: uploaded bytes never reach
     torch.load or any other unpickler."""
     import torch
@@ -3293,7 +3297,7 @@ def _import_clone(
     }
     with _clone_write_lock(companion_id):
         if _owned_by_another(companion_id, owner):
-            raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            raise CloneOwnedByOtherError(f"Voice clone not found: {companion_id}")
         if not replace and _storage.exists(s3_key):
             raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
         _store_clone_objects(companion_id, s3_key, buf.getvalue(), meta, prompt)
@@ -3320,7 +3324,7 @@ async def import_clone(
         meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
-    except FileNotFoundError as exc:  # another consumer's clone
+    except CloneOwnedByOtherError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
