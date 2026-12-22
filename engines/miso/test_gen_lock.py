@@ -60,7 +60,7 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
         self.mgr.ensure_ready = mock.AsyncMock()
         patches = [
             mock.patch.object(srv, "_mgr", self.mgr),
-            mock.patch.object(srv, "_prepare_generation", lambda req: PREPARED),
+            mock.patch.object(srv, "_prepare_generation", lambda req, consumer=None: PREPARED),
         ]
         for p in patches:
             p.start()
@@ -93,6 +93,30 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self._until_released())
         self.assertIsNone(self.mgr.busy_info())
         self.assertLess(gen.yielded, gen.n)  # generation stopped early, not run to the end
+
+    async def test_client_gone_before_the_body_is_iterated_releases_lock(self):
+        """The body generator never starts when sending the headers fails, so its finally
+        can't stop the producer; the response must, or the GPU lock is held for the stall
+        timeout."""
+        gen = _SlowGen(n=1000, delay=0.02)
+        self.mgr._generator = gen
+        with mock.patch.object(srv, "STREAM_STALL_S", 5.0):
+            resp = await srv.synthesise_stream(srv.SynthesiseRequest(text="hello"))
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(self.mgr.gen_lock.locked())
+            scope = _scope("/synthesise/stream")
+
+            async def receive():
+                await asyncio.sleep(30)
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                raise OSError("connection reset by peer")  # gone as the 200 went out
+
+            with self.assertRaises(Exception):
+                await resp(scope, receive, send)
+            self.assertTrue(await self._until_released(timeout=2.0))
+        self.assertLess(gen.yielded, gen.n)
 
     async def test_stream_never_read_releases_lock_after_stall(self):
         self.mgr._generator = _SlowGen(n=100, delay=0.0)
