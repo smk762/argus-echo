@@ -111,9 +111,13 @@ Error behaviour:
 
 - Validation, load, OOM and busy errors are reported **before** streaming
   starts, as a normal JSON error with the status codes above.
-- Once the 200 has been sent there is no way to report an error. If generation
+- Once the 200 has been sent there is no status left to report an error with. If generation
   fails, passes its deadline, or produces nothing for `MISO_STREAM_CHUNK_TIMEOUT_S`,
-  the stream just ends early. The server logs the reason.
+  the server aborts the response: the connection closes without the chunked body's
+  terminating chunk, so an HTTP client reports an incomplete read (httpx raises
+  `RemoteProtocolError`, `curl` exits 18). A stream that ends cleanly is a complete
+  utterance; treat an incomplete one as failed and don't keep or replay its audio. The
+  server logs the reason.
 - A client that stops reading for `MISO_STREAM_STALL_S` is dropped and the GPU
   is released.
 
@@ -386,6 +390,10 @@ opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The
 `ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
 (`/synthesise`, `/synthesise/stream`) in an owned clone's voice needs its owner's token
 ([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
+That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the
+port sees every stored clone's `companion_id`, `voice_clone_id`, name, `owner` and the rest of its `meta.json`,
+other consumers' clones included. It gives no audio, and an owned clone's id is no use for synthesis, download,
+replace or delete without its owner's token.
 
 | Route | Effect | Response |
 | --- | --- | --- |

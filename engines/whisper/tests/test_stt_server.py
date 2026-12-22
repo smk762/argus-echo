@@ -246,6 +246,17 @@ class TranscribeTest(EngineTest):
         self.assertEqual(r.status_code, 503)
         self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
 
+    def test_a_backend_factory_that_raises_leaves_error_not_loading(self):
+        def boom():
+            raise RuntimeError("no such device")
+
+        with mock.patch.object(stt_server, "backend_factory", boom):
+            r = self.post()
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
+        self.assertEqual(stt_server.mgr.error, "no such device")
+        self.assertEqual(self.client.get("/health").json()["model_state"], "error")
+
     def test_a_failed_load_is_freed_before_the_retry(self):
         class BrokenOnce(FakeBackend):
             def load(self):
@@ -625,9 +636,15 @@ def _binds_admin_open(node: ast.AST) -> bool:
     if isinstance(node, ast.ExceptHandler):
         return node.name is not None and node.name == "_admin_open"
     if isinstance(node, ast.Import):
-        return any(alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open") for alias in node.names)
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     if isinstance(node, ast.ImportFrom):
-        return any(alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open") for alias in node.names)
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
@@ -818,6 +835,8 @@ class StreamTest(EngineTest):
             ws.send_text(json.dumps({"type": "end"}))
             msgs = self.collect(ws, {"final"})
         self.assertEqual(msgs[-1]["type"], "final")
+        self.assertEqual(self.backend.calls[0]["n"], 13 * stt_server.VAD_FRAME)
+        self.assertEqual(msgs[-1]["end"], round(13 * stt_server.VAD_FRAME / stt_server.SAMPLE_RATE, 3))
 
     def test_silence_only_sends_nothing_and_loads_nothing(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:

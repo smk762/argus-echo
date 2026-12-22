@@ -366,6 +366,7 @@ def _auth_headers() -> dict[str, str]:
     if host := plaintext_credential_host(XTTS_URL):
         if not _token_refusal_logged:
             _token_refusal_logged = True
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure -- names the variable and the host; the token is never an argument
             _LOGGER.error(
                 "not sending TTS_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
                 host,

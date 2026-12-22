@@ -18,12 +18,20 @@ TOKENS = f"argus-mask:{MASK},agent-composer:{COMPOSER}"
 
 
 class _S3:
+    """One bucket, the engine's. A call that names any other bucket fails the test: these tests are about who may
+    reach a clone, and a read, listing or delete aimed at the wrong bucket must not pass for the right one."""
+
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+
+    @staticmethod
+    def _bucket(name):
+        assert name == xs.S3_BUCKET_NAME, f"the server used bucket {name!r}, not {xs.S3_BUCKET_NAME!r}"
 
     def head_object(self, Bucket, Key):
         from botocore.exceptions import ClientError
 
+        self._bucket(Bucket)
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {}
@@ -31,6 +39,7 @@ class _S3:
     def download_fileobj(self, Bucket, Key, buf):
         from botocore.exceptions import ClientError
 
+        self._bucket(Bucket)
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404"}}, "GetObject")
         buf.write(self.objects[Key])
@@ -40,11 +49,13 @@ class _S3:
 
         class P:
             def paginate(self, Bucket, Prefix):
+                s3._bucket(Bucket)
                 yield {"Contents": [{"Key": k} for k in list(s3.objects) if k.startswith(Prefix)]}
 
         return P()
 
     def delete_objects(self, Bucket, Delete):
+        self._bucket(Bucket)
         for o in Delete["Objects"]:
             self.objects.pop(o["Key"], None)
         return {"Deleted": list(Delete["Objects"])}

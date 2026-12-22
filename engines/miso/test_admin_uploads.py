@@ -88,9 +88,15 @@ def _binds_admin_open(node: ast.AST) -> bool:
     if isinstance(node, ast.ExceptHandler):
         return node.name is not None and node.name == "_admin_open"
     if isinstance(node, ast.Import):
-        return any(alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open") for alias in node.names)
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     if isinstance(node, ast.ImportFrom):
-        return any(alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open") for alias in node.names)
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
