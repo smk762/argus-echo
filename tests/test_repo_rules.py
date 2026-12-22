@@ -785,7 +785,20 @@ CLONE_GUARDED = {
 _CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones/")
 # FastAPI's decorators that register a route. The others the engines use (exception_handler, middleware) take no path.
 _ROUTE_METHODS = frozenset(
-    {"get", "post", "put", "patch", "delete", "head", "options", "trace", "route", "api_route", "websocket"}
+    {
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "head",
+        "options",
+        "trace",
+        "route",
+        "api_route",
+        "websocket",
+        "websocket_route",
+    }
 )
 
 

@@ -570,6 +570,61 @@ def test_a_promotion_that_cannot_be_undone_drops_the_model(real_mgr, monkeypatch
     asyncio.run(run())
 
 
+class _DeadGpuModel:
+    def __init__(self, cpu_works=False):
+        self.cpu_works = cpu_works
+
+    def cpu(self):
+        if not self.cpu_works:
+            raise RuntimeError("CUDA error: device-side assert triggered")
+
+    def to(self, device):
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    def modules(self):
+        return iter(())
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_a_demote_on_a_dead_gpu_asks_for_a_restart(real_mgr, monkeypatch, release_fails):
+    # Freeing the cache can fail on the same dead GPU: the state must be error all the same, or nothing reloads and
+    # /health goes on saying ok.
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.GPU)
+    m._model = _DeadGpuModel()
+    monkeypatch.setattr(xs, "_gpu_fault", None)
+
+    def release():
+        if release_fails:
+            raise RuntimeError("CUDA error: device-side assert triggered")
+
+    monkeypatch.setattr(xs, "_release_cuda_cache", release)
+    with pytest.raises(xs.ModelSplit):
+        asyncio.run(m.demote_to_cpu())
+    assert m.state == xs.ModelState.ERROR and m.model is None
+    unready = asyncio.run(xs._health_unready())
+    assert unready["status"] == "gpu_error" and "device-side assert" in unready["error"]
+
+
+def test_a_promotion_on_a_dead_gpu_asks_for_a_restart(real_mgr, monkeypatch):
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.CPU)
+    m._model = _DeadGpuModel(cpu_works=True)
+    monkeypatch.setattr(xs, "_gpu_fault", None)
+    with pytest.raises(RuntimeError, match="device-side assert"):
+        asyncio.run(m.acquire())
+    assert m.state == xs.ModelState.CPU and "device-side assert" in xs._gpu_fault
+
+
+def test_running_out_of_memory_in_a_move_is_not_a_gpu_fault(real_mgr, monkeypatch):
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.CPU)
+    monkeypatch.setattr(xs, "_gpu_fault", None)
+    with pytest.raises(xs.ModelSplit):
+        asyncio.run(m.acquire())
+    assert xs._gpu_fault is None
+
+
 def test_lease_never_yields_a_missing_model(real_mgr):
     m = real_mgr
     m._state = xs.ModelState.LOADING  # stranded, with no load running

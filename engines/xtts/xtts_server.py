@@ -706,11 +706,19 @@ class XTTSModelManager:
             # Left as it was, the state would name one device for weights on two, and every later request would run
             # on them. Dropped, the next request loads the model again. An exception this one was raised under holds
             # torch's frames, and through them the weights: let it go before the memory is released.
+            _note_gpu_fault(exc.__context__)
+            _note_gpu_fault(exc)
             exc.__context__ = None
-            self._free_locked()
             self._state = ModelState.ERROR
             self._error = str(exc)
             logger.error("xtts_move_failed_model_dropped", device=device, error=self._error)
+            try:
+                self._free_locked()
+            except Exception as free_exc:  # a broken GPU refuses this too; the model is already let go
+                logger.warning("xtts_free_after_failed_move_failed", error=str(free_exc))
+            raise
+        except Exception as exc:
+            _note_gpu_fault(exc)
             raise
         if self._model is None:
             raise RuntimeError("Model was unloaded or freed during move")
@@ -1210,6 +1218,15 @@ def _is_oom(exc: BaseException) -> bool:
     if isinstance(oom_type, type) and isinstance(exc, oom_type):
         return True
     return "out of memory" in str(exc).lower()
+
+
+def _note_gpu_fault(exc: Optional[BaseException]) -> None:
+    """Mark the worker as needing a restart (``/health`` 503 ``gpu_error``) if a move died on a CUDA error that is not
+    an out-of-memory. A move runs in a lease or on the idle timer, where no route turns its error into that answer."""
+    global _gpu_fault
+    if exc is not None and not isinstance(exc, GpuUnavailable) and not _is_oom(exc) and "cuda" in str(exc).lower():
+        _gpu_fault = str(exc)
+        logger.error("xtts_gpu_fault", error=_gpu_fault)
 
 
 def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]:
