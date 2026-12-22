@@ -189,10 +189,19 @@ def _tolerate_factory(factory):
         return factory
 
     def wrapped(*args, **kwargs):
+        # Bind first so a TypeError raised inside factory is a real error and is not retried. Extra structlog
+        # arguments that the signature rejects go through _call_with_name, which calls factory once.
+        import inspect
+
         try:
+            signature = inspect.signature(factory)
+        except ValueError:  # no signature to read (some builtins)
             return factory(*args, **kwargs)
+        try:
+            signature.bind(*args, **kwargs)
         except TypeError:
             return _call_with_name(factory, args, kwargs)
+        return factory(*args, **kwargs)
 
     wrapped._echo_factory_wrapped = True
     return wrapped
