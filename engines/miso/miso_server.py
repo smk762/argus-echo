@@ -2039,7 +2039,12 @@ def _to_numpy_audio(audio):
     import numpy as np
 
     arr = audio.detach().cpu()
-    return np.asarray(arr.to_dense() if hasattr(arr, "to_dense") else arr, dtype=np.float32).flatten()
+    if hasattr(arr, "to_dense"):
+        arr = arr.to_dense()
+    # NumPy has no bfloat16; Miso's default load dtype is bfloat16, and decode can keep it.
+    if hasattr(arr, "float"):
+        arr = arr.float()
+    return np.asarray(arr, dtype=np.float32).flatten()
 
 
 def _generate_audio(req: SynthesiseRequest, prepared=None):
