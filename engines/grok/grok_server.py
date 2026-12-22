@@ -1340,7 +1340,10 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
             r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
         except httpx.HTTPError as exc:
             raise _transport_error(exc) from None
-        if not 200 <= r.status_code < 300:  # a 204 No Content is a delete done, not an error
+        # A 404 for a voice this consumer still owns on record is a delete already done whose owners
+        # write failed: take it as deleted so the stale record can be cleared, not orphaned for good.
+        already_gone = r.status_code == 404 and owner is not None
+        if not (200 <= r.status_code < 300 or already_gone):  # a 204 No Content is a delete done, not an error
             raise _upstream_error(r, r.content, what="delete")
         if owners.pop(voice_id, None) is not None:
             _write_owners(owners)
