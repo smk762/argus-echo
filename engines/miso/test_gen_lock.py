@@ -60,7 +60,7 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
         self.mgr.ensure_ready = mock.AsyncMock()
         patches = [
             mock.patch.object(srv, "_mgr", self.mgr),
-            mock.patch.object(srv, "_prepare_generation", lambda req: PREPARED),
+            mock.patch.object(srv, "_prepare_generation", lambda req, consumer=None: PREPARED),
         ]
         for p in patches:
             p.start()

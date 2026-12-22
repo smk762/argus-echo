@@ -1649,19 +1649,43 @@ def _fit_context(base: list, extra: list, text: str, speaker: int, max_audio_ms:
     return base + kept
 
 
-def _resolve_context(req):
+# _resolve_context()'s caller when nobody's bearer is being checked (tests, internal callers).
+_ANY_CALLER = object()
+
+
+def _load_clone_for(clone_id: str, consumer):
+    """A clone's (prompt, meta.json) for a synthesis caller: the owner check and the load, as one step under the
+    clone's write lock. /clone-voice and /clones/import hold that lock while they write the prompt, its owner and
+    the cache entry, so the prompt returned here is the one whose owner was checked. The route's earlier
+    _clone_refused() answers before the model loads, but a clone re-created or imported after it has a new owner.
+    Refused as a missing clone is (docs/api.md#clone-owners)."""
+    companion_id = _clone_prompt_key(clone_id).split("/")[1]
+    with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+            raise ValueError(f"Voice clone not found: {clone_id}")
+        return _load_clone(clone_id), _load_clone_meta(clone_id)
+
+
+def _resolve_context(req, consumer=_ANY_CALLER):
     """Return (speaker_id, context, voice_meta) for a synthesis request.
 
     With a voice_clone_id we build a one-shot conditioning Segment from the
     stored reference (audio + transcript); otherwise context is empty and we use
     the requested/default integer speaker. voice_meta is the clone's meta.json
     (or {}) so callers can apply per-voice sampling defaults such as temperature.
+
+    *consumer* is the caller's ECHO_CLONE_TOKENS name (None for no bearer): an owned clone is loaded only for its
+    owner, checked as the prompt is read (_load_clone_for).
     """
     from generator import Segment
 
     clone_id = getattr(req, "voice_clone_id", None)
     if clone_id:
-        prompt = _load_clone(clone_id)
+        if consumer is _ANY_CALLER:
+            prompt, voice_meta = _load_clone(clone_id), None
+        else:
+            prompt, voice_meta = _load_clone_for(clone_id, consumer)
         import torch
 
         ref_audio = prompt["ref_audio"]
@@ -1670,7 +1694,9 @@ def _resolve_context(req):
         ref_audio = ref_audio.to(torch.float32).flatten()
         speaker = int(prompt.get("speaker", DEFAULT_SPEAKER))
         ref_text = prompt.get("ref_text", "") or ""
-        return speaker, [Segment(speaker=speaker, text=ref_text, audio=ref_audio)], _load_clone_meta(clone_id)
+        if voice_meta is None:
+            voice_meta = _load_clone_meta(clone_id)
+        return speaker, [Segment(speaker=speaker, text=ref_text, audio=ref_audio)], voice_meta
 
     speaker = DEFAULT_SPEAKER
     raw_spk = getattr(req, "speaker", None)
@@ -1684,12 +1710,13 @@ def _resolve_context(req):
     return speaker, [], {}
 
 
-def _prepare_generation(req):
+def _prepare_generation(req, consumer=_ANY_CALLER):
     """Resolve speaker, context, temperature/top-k and the length budget.
 
     Returns (speaker, context, temperature, topk, max_audio_ms). Raises
-    ValueError (→ 422) for a bad clone, speaker or request context."""
-    speaker, context, voice_meta = _resolve_context(req)
+    ValueError (→ 422) for a bad clone, speaker or request context, and for an
+    owned clone when *consumer* (the routes pass the caller's) is not its owner."""
+    speaker, context, voice_meta = _resolve_context(req, consumer)
     temperature, topk = _sampling_params(req, voice_meta)
     max_audio_ms = _max_audio_ms_for(req.text)
     extra = _request_context_segments(req, speaker)
@@ -2214,7 +2241,7 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
         t0 = time.monotonic()
         try:
             # Clone/meta storage I/O happens before taking the single-GPU lock.
-            prepared = await asyncio.to_thread(_prepare_generation, req)
+            prepared = await asyncio.to_thread(_prepare_generation, req, _bearer_consumer(auth))
             if not await _mgr.acquire_gen(job_id, "synthesise", voice_clone_id=req.voice_clone_id):
                 return _busy_response()
             fut = _mgr.run_locked(_generate_audio, req, prepared)
@@ -2333,7 +2360,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # Resolve clone/speaker/sampling up front so a bad voice_clone_id or speaker
         # is a 422, not a 200 with an empty body.
         try:
-            prepared = await asyncio.to_thread(_prepare_generation, req)
+            prepared = await asyncio.to_thread(_prepare_generation, req, _bearer_consumer(auth))
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
         except Exception as exc:  # clone storage I/O, model unloaded mid-request

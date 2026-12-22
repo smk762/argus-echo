@@ -249,6 +249,52 @@ class CloneOwnerTest(_LocalStorageCase):
                     self.assertEqual(self.speak(path, MASK).json()["error"], "reached generation")
                     self.assertEqual(self.speak(path, None, "bob").json()["error"], "reached generation")
 
+    def test_the_owner_is_checked_again_as_the_prompt_is_loaded(self):
+        # The route checks the owner before the model loads, and the prompt is read later. A clone with no owner
+        # that a consumer re-creates or imports in between is theirs: the caller who passed the first check must not
+        # be handed the new owner's voice. The second check and the load are one step under the clone's write lock.
+        self.own("alice", "-")
+        taken_over = mock.AsyncMock(side_effect=lambda: self.own("alice", "argus-mask"))
+        resolved = []
+        real = srv._resolve_context
+
+        def resolve(req, consumer=srv._ANY_CALLER):
+            resolved.append(real(req, consumer))
+            raise ValueError("reached generation")
+
+        for path in ("/synthesise", "/synthesise/stream"):
+            for token, error in ((None, "Voice clone not found: alice"), (COMPOSER, "Voice clone not found: alice"),
+                                 (MASK, "reached generation")):
+                with self.subTest(path=path, token=token):
+                    self.own("alice", "-")
+                    srv._clone_cache.clear()
+                    resolved.clear()
+                    with (
+                        mock.patch.object(srv._mgr, "ensure_ready", taken_over),
+                        mock.patch.object(srv, "_resolve_context", resolve),
+                    ):
+                        r = self.speak(path, token)
+                    self.assertEqual(r.status_code, 422, r.text)
+                    self.assertEqual(r.json()["error"], error)
+                    self.assertEqual(len(resolved), 1 if token == MASK else 0)
+
+    def test_the_owner_check_and_the_load_hold_the_clones_write_lock(self):
+        self.own("alice")
+        lock = srv._clone_write_lock("alice")
+        held = []
+        real_owned, real_load = srv._owned_by_another, srv._load_clone
+        with (
+            mock.patch.object(srv, "_owned_by_another", lambda *a: held.append(lock.locked()) or real_owned(*a)),
+            mock.patch.object(srv, "_load_clone", lambda *a: held.append(lock.locked()) or real_load(*a)),
+        ):
+            prompt, meta = srv._load_clone_for("alice", "argus-mask")
+        self.assertEqual(held, [True, True])
+        self.assertFalse(lock.locked())
+        self.assertEqual(meta["owner"], "argus-mask")
+        self.assertEqual(prompt["ref_text"], "hi")
+        with self.assertRaisesRegex(ValueError, "Voice clone not found: alice"):
+            srv._load_clone_for("alice", None)
+
     def test_a_delete_that_fails_half_way_is_an_error_and_keeps_the_owner(self):
         # A failed object delete used to be skipped and the clone reported deleted. With meta.json gone and prompt.pt
         # left, the clone had no owner, so any caller could download, replace or speak in it.
