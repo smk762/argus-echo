@@ -531,15 +531,28 @@ def _runs(instructions: list[str]) -> list[str]:
 
 
 def _stage_user(instructions: list[str]) -> str:
-    """The user the next instruction runs as: the last USER of the current build stage, else root (each FROM resets
-    it, whatever an earlier stage set)."""
+    """The user the next instruction runs as: the last USER of the current build stage, inheriting from an earlier
+    named stage when FROM names its alias, else root."""
     user = "root"
+    stage_users: dict[str, str] = {}
+    alias: str | None = None
     for i in instructions:
-        keyword = i.split(None, 1)[0].upper()
+        parts = i.split(None, 1)
+        keyword = parts[0].upper()
         if keyword == "FROM":
-            user = "root"
+            tokens = parts[1].split() if len(parts) > 1 else []
+            while tokens and tokens[0].startswith("--"):
+                tokens.pop(0)
+            base = tokens[0].lower() if tokens else ""
+            user = stage_users.get(base, "root")
+            alias = None
+            if len(tokens) >= 3 and tokens[1].upper() == "AS":
+                alias = tokens[2].lower()
+                stage_users[alias] = user
         elif keyword == "USER":
-            user = i.split(None, 1)[1].strip()
+            user = parts[1].strip()
+            if alias is not None:
+                stage_users[alias] = user
     return user
 
 
@@ -586,8 +599,15 @@ def test_the_user_scan_bites() -> None:
     assert _users(_instructions("FROM x\n# USER echo\nCMD y\n")) == []
     assert _stage_user(_instructions("FROM x\nUSER echo\nRUN a\n")) == "echo"
     assert _stage_user(_instructions("FROM x\n# USER echo\nRUN a\n")) == "root"
-    # A new stage starts as root: a USER set in an earlier stage doesn't carry over.
+    # A new stage starts as root: a USER set in an earlier stage doesn't carry over to an unrelated base.
     assert _stage_user(_instructions("FROM x AS build\nUSER echo\nRUN a\nFROM y\nRUN bake\n")) == "root"
+    # A stage built FROM an earlier named stage inherits that stage's last USER (including through an intermediate stage).
+    assert _stage_user(_instructions("FROM x AS base\nUSER echo\nFROM base AS runtime\nRUN bake\n")) == "echo"
+    assert _stage_user(_instructions("FROM x AS base\nUSER echo\nFROM base AS mid\nFROM mid\nRUN bake\n")) == "echo"
+    assert (
+        _stage_user(_instructions("FROM x AS base\nUSER echo\nFROM --platform=linux/amd64 base\nRUN bake\n")) == "echo"
+    )
+    assert _stage_user(_instructions("FROM x AS base\nUSER echo\nFROM base\nUSER root\n")) == "root"
     assert _stage_user(_instructions("FROM x AS build\nUSER echo\nFROM y\nUSER echo\nRUN bake\n")) == "echo"
 
 
@@ -713,19 +733,19 @@ def _unquoted(line: str) -> str:
 def _admin_value_blanks_when_unset(value: str) -> bool:
     """True when *value* is a blank whenever the host variable is missing.
 
-    ``${VAR}``, ``${VAR:-}`` and ``${VAR-}`` (and a quoted blank) always set the container variable, to empty
-    when the host left it unset. A missing value (``VAR:`` or ``- VAR``) is Compose pass-through: a set host
-    value is copied and an unset one is left unset, so the suite file can still fill it.
+    ``$VAR``, ``${VAR}``, ``${VAR:-}`` and ``${VAR-}`` (and a quoted blank) always set the container variable,
+    to empty when the host left it unset. A missing value (``VAR:`` or ``- VAR``) is Compose pass-through: a set
+    host value is copied and an unset one is left unset, so the suite file can still fill it.
     """
     value = value.strip()
     if value == "":
         return False
     if value in {'""', "''"}:
         return True
-    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}", value)
+    match = re.fullmatch(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\})", value)
     if match is None:
         return False
-    default = match.group(2)
+    default = match.group(3)
     return default is None or not default.strip()
 
 
@@ -752,6 +772,8 @@ def test_compose_does_not_blank_default_admin_env() -> None:
     assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN:-}\n")
     assert _blank_admin_env("      ARGUS_ADMIN_INSECURE: ${ARGUS_ADMIN_INSECURE-}\n")
     assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: ${ARGUS_ADMIN_TOKEN}\n")
+    assert _blank_admin_env("      ARGUS_ADMIN_TOKEN: $ARGUS_ADMIN_TOKEN\n")
+    assert _blank_admin_env("      - ARGUS_ADMIN_INSECURE=$ARGUS_ADMIN_INSECURE\n")
     assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: ""\n')
     assert _blank_admin_env("      - ARGUS_ADMIN_INSECURE=${ARGUS_ADMIN_INSECURE:-}\n")
     assert _blank_admin_env("      ARGUS_ADMIN_TOKEN:\n      ARGUS_ADMIN_INSECURE:\n") == []
@@ -1011,19 +1033,17 @@ def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
 
 
 def _voice_policy_resources(doc: str) -> set[str]:
-    """Key suffixes of every Resource ARN in the doc's JSON policy blocks.
+    """Key suffixes of every Resource ARN in the doc's JSON policy blocks and inline statements.
 
     ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. An ARN that is not
     ``voice/<key>`` is kept as written, so a bucket-wide grant cannot disappear from the set.
-    The single-element ``"Resource": ["arn:aws:s3:::voice/..."]`` form is collected from the
-    whole doc as well, so a statement outside a fence still counts.
+    Both array (``"Resource": [...]``) and scalar (``"Resource": "arn:..."``) forms are collected
+    across the whole doc, so a statement outside a fence still counts.
     """
     keys: list[str] = []
-    for block in re.findall(r"```json\b(.*?)```", doc, re.S):
-        for array in re.findall(r'"Resource"\s*:\s*\[(.*?)\]', block, re.S):
-            for arn in re.findall(r"arn:aws:s3:::([^\s\"\\,]+)", array):
-                keys.append(arn.removeprefix("voice/"))
-    keys.extend(re.findall(r'"Resource": \["arn:aws:s3:::voice/([^"]*)"\]', doc))
+    for array, scalar in re.findall(r'"Resource"\s*:\s*(?:\[(.*?)\]|"([^"]*)")', doc, re.S):
+        for arn in re.findall(r"arn:aws:s3:::([^\s\"\\,]+)", array or scalar):
+            keys.append(arn.removeprefix("voice/"))
     return set(keys)
 
 
@@ -1031,8 +1051,11 @@ def _bucket_wildcard(resource: str) -> bool:
     """True when *resource* grants the whole bucket (``voice/*`` → ``*``) rather than one prefix."""
     if resource in {"*", "/*"} or resource.startswith("*"):
         return True
-    # ``voice*`` has no directory; ``generated/voice/*`` does, and is the one allowed prefix.
-    return resource.endswith("*") and "/" not in resource[:-1]
+    # ``voice*`` and ``voice/*`` grant a whole bucket; ``generated/voice/*`` has a prefix after the bucket.
+    if not resource.endswith("*"):
+        return False
+    body = resource[:-1].rstrip("/")
+    return "/" not in body
 
 
 def test_the_miso_s3_docs_keep_voice_clones_private() -> None:
@@ -1086,6 +1109,17 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
         1,
     )
     assert "voice_clones/*" in _voice_policy_resources(same_array)
+
+    # Scalar Resource statements (inside or outside a json fence) and compact spacing must be caught too.
+    assert _voice_policy_resources('```json\n{"Resource": "arn:aws:s3:::voice/*"}\n```') == {"*"}
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::*"}') == {"*"}
+    assert _voice_policy_resources('{"Resource":["arn:aws:s3:::voice/voice_clones/*"]}') == {"voice_clones/*"}
+
+    # Bucket-wide patterns like voice/* must be rejected while scoped prefixes like voice/generated/* pass.
+    assert _bucket_wildcard("voice/*") is True
+    assert _bucket_wildcard("other/*") is True
+    assert _bucket_wildcard("voice/generated/*") is False
+    assert _bucket_wildcard("generated/voice/*") is False
 
 
 def test_the_docs_say_grok_records_who_made_a_voice() -> None:
