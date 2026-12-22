@@ -1197,9 +1197,11 @@ def _read_owners() -> dict[str, str]:
         # Unreadable is not "no owners": failing open would let any consumer delete any voice.
         logger.error("grok_owners_unreadable", error=type(exc).__name__)
         raise ApiError(500, "the voice owner records are unreadable") from None
-    if not isinstance(data, dict):
+    # A malformed entry is unreadable too: dropping it would leave that voice unowned.
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        logger.error("grok_owners_unreadable", error="malformed")
         raise ApiError(500, "the voice owner records are unreadable")
-    return {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
+    return {str(k): v for k, v in data.items()}
 
 
 def _write_owners(owners: dict[str, str]) -> None:
