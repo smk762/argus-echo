@@ -1007,14 +1007,16 @@ async def synthesise(req: SynthesiseRequest):
 
 
 def _store_wav(name: str, pcm: bytes) -> None:
+    name = safe_name(name, pattern=_MEDIA_NAME_RE, label="media name")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DATA_DIR / f".{name}.part"
+    tmp = safe_join(DATA_DIR, f".{name}.part", label="media name")
+    dest = safe_join(DATA_DIR, name, label="media name")
     with wave.open(str(tmp), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
         w.writeframes(pcm)
-    tmp.replace(DATA_DIR / name)
+    tmp.replace(dest)
     _prune_media()
 
 

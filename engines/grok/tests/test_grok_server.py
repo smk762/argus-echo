@@ -213,6 +213,20 @@ def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, 
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
 
 
+def test_store_wav_refuses_a_name_that_leaves_the_data_dir(tmp_path, monkeypatch):
+    # A caller that passed ../ or an absolute name used to write the WAV outside GROK_DATA_DIR.
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    outside = tmp_path.parent / "escaped.wav"
+    outside.unlink(missing_ok=True)
+    with pytest.raises(gs.PathRefused):
+        gs._store_wav("../escaped.wav", PCM)
+    assert not outside.exists()
+    assert list(tmp_path.iterdir()) == []
+    name = "a" * 32 + ".wav"
+    gs._store_wav(name, PCM)
+    assert (tmp_path / name).is_file()
+
+
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
     (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
