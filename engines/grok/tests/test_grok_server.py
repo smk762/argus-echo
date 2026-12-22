@@ -375,6 +375,44 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
 
 
+def test_budget_persist_failure_on_charge_returns_503_without_logging_crash(xai, client, monkeypatch):
+    # When _write_spent raises OSError during _charge, logger.warning must not raise TypeError
+    # from a duplicate event argument; the route must refuse cleanly with 503 before calling xAI.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+
+    def fail_write(_day, _chars):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_spent", fail_write)
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 503
+    assert "GROK_DATA_DIR" in r.json()["error"]
+    assert xai.seen == []
+
+
+def test_budget_persist_failure_on_refund_keeps_charge_and_returns_upstream_error(xai, client, monkeypatch):
+    # When xAI fails after _charge and _refund cannot persist the reduced total, logger.warning
+    # must not raise TypeError; the charge is kept and the upstream 503 error is returned cleanly.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    real_write = gs._write_spent
+    calls = 0
+
+    def fail_on_refund(day, chars):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OSError("read-only filesystem")
+        return real_write(day, chars)
+
+    monkeypatch.setattr(gs, "_write_spent", fail_on_refund)
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 503
+    assert calls == 2
+    assert gs._spent_today() == 5
+
+
 _BUDGET_SCRIPT = """
 import httpx, grok_server as gs
 from fastapi.testclient import TestClient

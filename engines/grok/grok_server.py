@@ -643,7 +643,7 @@ def _charge(chars: int) -> None:
         except OSError as exc:
             logger.warning(
                 "grok_daily_budget_persist_failed",
-                event="grok_daily_budget_unrecorded",
+                reason="grok_daily_budget_unrecorded",
                 chars=chars,
                 error=type(exc).__name__,
             )
@@ -667,7 +667,7 @@ def _refund(chars: int, day: int) -> None:
             # failed write leaves the previous record, so a restart still holds the cap.
             logger.warning(
                 "grok_daily_budget_persist_failed",
-                event="grok_daily_budget_unrefunded",
+                reason="grok_daily_budget_unrefunded",
                 chars=chars,
                 error=type(exc).__name__,
             )
