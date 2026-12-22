@@ -129,10 +129,19 @@ _EGG_NAME = re.compile(r"[#&]egg=(?P<name>[A-Za-z0-9_.-]+)", re.IGNORECASE)
 #: PEP 508 direct reference on an editable line: the distribution is the name before ``@``.
 _NAME_BEFORE_AT = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*@")
 _BANNED_IMAGE_PACKAGES = frozenset({"orjson", "gradio"})
+#: An editable install whose distribution name is not in the line. Not a real package name, so it cannot
+#: collide with one, and the ban check treats it as a hit rather than dropping the line.
+_UNRESOLVABLE_EDITABLE = "<unresolvable>"
 
 
 def _editable_distribution(line: str) -> str | None:
-    """Distribution an ``-e`` / ``--editable`` line installs, from ``#egg=`` or the name before ``@``."""
+    """Distribution an ``-e`` / ``--editable`` line installs, from ``#egg=`` or the name before ``@``.
+
+    Returns ``_UNRESOLVABLE_EDITABLE`` when the line is an editable install but the name is not in the text
+    (``-e .``, ``-e ./path``, ``--editable ./path``, a URL with no ``#egg=``). Those still install a
+    distribution; returning nothing let the option-skip path drop them, so a local checkout of a banned
+    package passed unnoticed. Returns ``None`` only when *line* is not an editable install.
+    """
     match = _EDITABLE_REQ.match(line)
     if not match:
         return None
@@ -143,7 +152,7 @@ def _editable_distribution(line: str) -> str | None:
     req = req.split("#", 1)[0].strip().strip("\"'")
     if name_at := _NAME_BEFORE_AT.match(req):
         return name_at.group("name")
-    return None
+    return _UNRESOLVABLE_EDITABLE
 
 
 def _constraint_names(text: str) -> set[str]:
@@ -152,7 +161,8 @@ def _constraint_names(text: str) -> set[str]:
     ``orjson>=3.10``, ``gradio~=5.0``, ``orjson[extra]`` and ``gradio ; python_version >= "3.10"``
     are ``orjson`` or ``gradio``. A split on ``==`` keeps the specifier in the name, so the ban misses them.
     ``-e`` / ``--editable`` still installs a distribution: the name is the ``#egg=`` fragment, or the name
-    before ``@``. Options that install nothing (``-r``, ``-c``, ``--index-url``, ``--hash``, ...) are skipped.
+    before ``@``. A local path or URL with neither is ``<unresolvable>`` so the ban cannot drop it.
+    Options that install nothing (``-r``, ``-c``, ``--index-url``, ``--hash``, ...) are skipped.
     """
     names: set[str] = set()
     for raw in text.splitlines():
@@ -173,9 +183,17 @@ def _constraint_names(text: str) -> set[str]:
 
 
 def _banned_constraint_hits(paths: list[Path]) -> dict[Path, set[str]]:
-    """Banned names in each constraints file. An empty glob used to pass the guard without reading anything."""
+    """Banned names in each constraints file. An empty glob used to pass the guard without reading anything.
+
+    An editable install whose name is not in the text is a hit too: intersecting with the banned set alone
+    would drop ``<unresolvable>`` and a local checkout of gradio or orjson would pass unnoticed.
+    """
     assert paths, "no *constraints.txt under engines/; the orjson/gradio guard would pass vacuously"
-    return {path: _constraint_names(path.read_text()) & _BANNED_IMAGE_PACKAGES for path in paths}
+    hits: dict[Path, set[str]] = {}
+    for path in paths:
+        names = _constraint_names(path.read_text())
+        hits[path] = (names & _BANNED_IMAGE_PACKAGES) | (names & {_UNRESOLVABLE_EDITABLE})
+    return hits
 
 
 def test_no_image_pins_orjson_or_gradio() -> None:
@@ -243,6 +261,30 @@ def test_the_constraint_name_scan_sees_editable_installs(tmp_path: Path) -> None
         "--index-url https://pypi.org/simple\n"
     )
     assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
+
+
+def test_local_editable_installs_without_egg_are_not_dropped(tmp_path: Path) -> None:
+    # ``-e ./path`` has no ``#egg=`` and no ``name @ url``. The option-skip path used to drop it, so a local
+    # checkout of a banned package passed the ban. The name is not in the text: record it instead of dropping it.
+    for line in (
+        "-e ./path",
+        "-e .",
+        "--editable ./path",
+        "--editable=./path",
+        "--editable .",
+        '-e "./vendor/gradio"',
+        "-e git+https://host/torch.git  # name is not in the text",
+        "-e git+https://host/gradio.git",
+    ):
+        assert _constraint_names(line) == {_UNRESOLVABLE_EDITABLE}, line
+    # A local path that does name the distribution is still that distribution, not an unresolvable line.
+    assert _constraint_names("-e ./vendor/gradio#egg=Gradio") == {"gradio"}
+    banned = tmp_path / "constraints.txt"
+    banned.write_text("-e .\n--editable ./vendor/gradio\n-c other.txt\n")
+    assert _banned_constraint_hits([banned]) == {banned: {_UNRESOLVABLE_EDITABLE}}
+    mixed = tmp_path / "mixed-constraints.txt"
+    mixed.write_text("orjson>=3.10\n-e .\n")
+    assert _banned_constraint_hits([mixed]) == {mixed: {"orjson", _UNRESOLVABLE_EDITABLE}}
 
 
 def test_the_install_scan_joins_continuation_lines() -> None:
