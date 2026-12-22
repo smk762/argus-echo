@@ -690,6 +690,21 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
     def test_download_of_a_missing_clone_is_404(self):
         self.assertEqual(self.client.get("/clones/ghost/download").status_code, 404)
 
+    def test_download_500_does_not_echo_the_exception(self):
+        archive = _archive({"ref_audio": torch.ones(SR), "ref_text": "hi", "speaker": 0}, {"companion_id": "alice"})
+        self.assertEqual(self._import(archive).status_code, 200)
+
+        def boom(_prompt):
+            raise RuntimeError("/data/voice_clones/alice/prompt.pt is unreadable")
+
+        with mock.patch.object(srv, "_prompt_to_safetensors", boom):
+            r = self.client.get("/clones/alice/download")
+        self.assertEqual(r.status_code, 500, r.text)
+        body = r.json()
+        self.assertEqual(body["error"], "Failed to bundle clone")
+        self.assertNotIn("/data/voice_clones", r.text)
+        self.assertTrue(body.get("request_id"))
+
     def test_non_floating_ref_audio_is_rejected(self):
         """Integer and bool waveforms have no agreed scale; only floating-point ref_audio is imported."""
         from safetensors.torch import save

@@ -361,7 +361,14 @@ class ModelManager:
                 except Exception as exc:
                     logger.warning("stt_free_failed", error=str(exc) or type(exc).__name__)
             self.state = ModelState.LOADING
-            self.backend = backend_factory()
+            try:
+                self.backend = backend_factory()
+            except Exception as exc:
+                # Factory failure never reaches _shielded, which is what records ERROR for a failed load.
+                self.state = ModelState.ERROR
+                self.error = str(exc) or type(exc).__name__
+                logger.error("stt_transition_failed", error=self.error)
+                raise RuntimeError(f"stt model not ready (state {self.state.value})") from exc
             await self._shielded(self.backend.load, ModelState.GPU)
         elif self.state == ModelState.CPU:
             await self._shielded(self.backend.to_device, ModelState.GPU)
