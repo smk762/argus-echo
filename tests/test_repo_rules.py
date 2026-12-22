@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -73,6 +74,21 @@ def _install_commands(dockerfile: str, command: str) -> list[str]:
     return [line for line in joined.splitlines() if line.lstrip().startswith("RUN") and command in line]
 
 
+def _install_has_constraint_flag(install: str, flag: str) -> bool:
+    """Whether *install* passes *flag* as its own tokens, e.g. ``-c /tmp/constraints.txt``.
+
+    A substring check would accept the flag in a comment, or as a prefix of another path.
+    """
+    want = shlex.split(flag)
+    if not want:
+        return False
+    try:
+        tokens = shlex.split(install.split("#", 1)[0])
+    except ValueError:
+        return False
+    return any(tokens[i : i + len(want)] == want for i in range(len(tokens) - len(want) + 1))
+
+
 def _pin_lines(text: str) -> list[str]:
     """A constraints file's requirement lines: full-line comments, trailing `# notes`, `\\` continuations and
     `--hash` lines dropped (the pin on the line before a hash is still checked)."""
@@ -93,11 +109,26 @@ def test_every_image_install_is_pinned_to_exact_versions() -> None:
         dockerfile = (ENGINES / engine / "Dockerfile").read_text()
         installs = _install_commands(dockerfile, command)
         assert installs, f"{engine}: no `{command}` found"
-        unpinned = [i for i in installs if flag not in i]
+        unpinned = [i for i in installs if not _install_has_constraint_flag(i, flag)]
         assert unpinned == [], f"{engine}: install without {flag}: {unpinned}"
         pins = _pin_lines((ENGINES / engine / constraints).read_text())
         loose = [p for p in pins if not re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9.+!-]+", p)]
         assert pins and loose == [], f"{engine}: {constraints} has entries that aren't exact pins: {loose}"
+
+
+def test_pin_check_requires_the_constraint_flag_as_its_own_token(tmp_path, monkeypatch) -> None:
+    # A substring check treats a comment that names `-c /tmp/constraints.txt` as a pinned install.
+    engine = tmp_path / "fake"
+    engine.mkdir()
+    (engine / "Dockerfile").write_text("RUN pip install --no-cache-dir fastapi  # -c /tmp/constraints.txt\n")
+    (engine / "constraints.txt").write_text("fastapi==0.110.0\n")
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "ENGINES", tmp_path)
+    monkeypatch.setattr(
+        module, "PINNED_IMAGES", {"fake": ("pip install", "-c /tmp/constraints.txt", "constraints.txt")}
+    )
+    with pytest.raises(AssertionError, match="install without"):
+        test_every_image_install_is_pinned_to_exact_versions()
 
 
 def test_pin_check_accepts_indented_inline_and_hash_lines(tmp_path, monkeypatch) -> None:
