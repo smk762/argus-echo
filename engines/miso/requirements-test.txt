@@ -25,7 +25,10 @@ boto3==1.44.9
 silero-vad==6.2.3
 pyloudnorm==0.2.0
 noisereduce==3.0.3
-soundfile
-httpx
-pytest
-hypothesis
+# TestClient needs httpx; an unpinned resolve can pick a release that fastapi/starlette reject, the same
+# class of CI break the pins above already cover. soundfile matches uv.lock. pytest and hypothesis are
+# test-only, so they are pinned here rather than in server-constraints.txt.
+soundfile==0.13.1
+httpx==0.28.1
+pytest==9.2.0
+hypothesis==6.173.4
