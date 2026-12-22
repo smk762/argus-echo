@@ -48,7 +48,7 @@ class _S3:
 def env(monkeypatch):
     s3 = _S3()
     torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED" + pickle.dumps(obj))  # what the store would hold
+    torch.save = lambda obj, buf: buf.write(b"STORED" + pickle.dumps(obj))  # what the store would hold  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
 
     def no_unpickling(*args, **kwargs):
         raise AssertionError("an uploaded archive reached an unpickler")
@@ -62,13 +62,13 @@ def env(monkeypatch):
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
     # A stored prompt.pt is this server's own: the download path loads it with _load_prompt (torch.load, real
     # torch only). Here a stored clone is the pickled dict the fake torch.save wrote.
-    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(data.removeprefix(b"STORED")))
+    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(data.removeprefix(b"STORED")))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     client = TestClient(xs.app, raise_server_exceptions=False)
     return types.SimpleNamespace(s3=s3, client=client)
 
 
 def _store(env, companion_id, meta=None):
-    env.s3.objects[f"voice_clones/{companion_id}/prompt.pt"] = b"STORED" + pickle.dumps(
+    env.s3.objects[f"voice_clones/{companion_id}/prompt.pt"] = b"STORED" + pickle.dumps(  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
         {"gpt_cond_latent": GPT, "speaker_embedding": SPK}
     )
     if meta is not None:
@@ -109,7 +109,7 @@ def test_round_trip_through_download(env):
     r = _import(env, archive, companion_id="alice-copy")
     assert r.status_code == 200, r.text
     assert (r.json()["name"], r.json()["duration"]) == ("Alice", 7.5)
-    stored = pickle.loads(env.s3.objects["voice_clones/alice-copy/prompt.pt"].removeprefix(b"STORED"))
+    stored = pickle.loads(env.s3.objects["voice_clones/alice-copy/prompt.pt"].removeprefix(b"STORED"))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     assert np.array_equal(stored["gpt_cond_latent"], GPT) and np.array_equal(stored["speaker_embedding"], SPK)
 
 
@@ -137,7 +137,7 @@ def test_a_legacy_prompt_pt_is_refused_unread(env):
         def __reduce__(self):
             return (os.system, (f"touch {marker}",))
 
-    r = _import(env, _zip({"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})}))
+    r = _import(env, _zip({"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
     assert r.status_code == 422
     assert "legacy prompt.pt" in r.json()["error"]
     assert not os.path.exists(marker)

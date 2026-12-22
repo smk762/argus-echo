@@ -37,16 +37,23 @@ built-in voice and custom voice. Give it a consumer's token as `WYOMING_GROK_TOK
 sends the token over https, to loopback, or over plain http only to a host in `WYOMING_GROK_PLAIN_HTTP_HOSTS`
 (default `grok:8031`, the engine on the compose network).
 
+**The bridge's port is a way to spend that token without holding it.** Wyoming has no authentication, so anything
+that can reach `10244` can synthesise through the bridge, billed to your xAI team, up to `GROK_DAILY_CHARS` a day.
+The port is published on `ECHO_BIND` (`127.0.0.1` by default). Home Assistant on another machine needs it on a
+LAN address: before you widen `ECHO_BIND`, firewall `10244` to that machine, give the bridge its own consumer
+(`wyoming:<token>`) so its calls are told apart in the engine's log, and size `GROK_DAILY_CHARS` to what you
+would let that network spend.
+
 ## How it maps onto the contract
 
 | Route | Grok |
 | --- | --- |
 | `POST /synthesise/stream` | xAI's 16-bit PCM at 24 kHz, sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives |
-| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES` |
+| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES`. That limit is one count for the engine, not one per consumer: fetch the WAV soon after the answer, because another consumer's requests can push it out before `GROK_MEDIA_TTL_S` |
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
 | `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
-| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. No owner is recorded, so any consumer's token deletes any of the team's custom voices ([api.md](api.md#security)) |
+| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. A voice made through `/clone-voice` is deleted only by the consumer that made it (`404` to anyone else; the owner is recorded in `GROK_DATA_DIR/owners.json`). A voice with no recorded owner, such as one made in the xAI console, is deleted by any consumer's token ([api.md](api.md#clone-owners)) |
 | `GET /health` | `ResidentHealth` and `ServiceHealth`, `capabilities: ["tts"]`, `engine: grok`, `device: remote`, `hosted: true` |
 
 Not served: `/analyze-clips`, `/clones/{id}/download`, `/clones/import` (xAI keeps the voices) and `/admin/*`
@@ -94,6 +101,9 @@ the US (not Illinois). **Creating a voice through the API needs an xAI Enterpris
 
 xAI chooses a custom voice's id (8 lowercase characters), so the `companion_id` sent to `/clone-voice` becomes the
 voice's **name**, and the answer's `companion_id` (also `voice_clone_id`) is xAI's id. Use that id from then on.
+This is where Grok differs from the other engines, whose answer repeats the `companion_id` you sent: the answer
+also carries the id you sent as `requested_companion_id`, so a client that keys its voices by its own id can
+store the pair. Your own id is not a `voice_clone_id`, and `DELETE /clones/{voice_id}` does not take it.
 Form fields: `audio` (exactly one), `companion_id`, and optionally `voice_name`, `language` and `description`.
 `reference_text` is accepted and ignored. Uploads over `GROK_MAX_CLIP_MB` (25) are `413`.
 

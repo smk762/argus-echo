@@ -33,6 +33,44 @@ class CallWithNameTest(unittest.TestCase):
 
         self.assertEqual(srv._call_with_name(factory, ("echo",), {"x": 1}), ("echo", {"x": 1}))
 
+    def test_a_factory_keeps_the_keywords_its_signature_accepts(self):
+        seen = []
+
+        def factory(name, language=None):
+            seen.append((name, language))
+            return "logger"
+
+        result = srv._call_with_name(
+            factory, ("echo",), {"language": "fr", "cache_logger_on_first_use": True}
+        )
+        self.assertEqual(result, "logger")
+        self.assertEqual(seen, [("echo", "fr")])
+
+
+class TolerateFactoryTest(unittest.TestCase):
+    def test_a_factory_bug_is_not_retried(self):
+        calls = []
+
+        def factory(name=None, **kwargs):
+            calls.append((name, kwargs))
+            raise TypeError("bug inside the factory")
+
+        wrapped = srv._tolerate_factory(factory)
+        with self.assertRaisesRegex(TypeError, "bug inside the factory"):
+            wrapped("echo", cache_logger_on_first_use=True)
+        self.assertEqual(len(calls), 1)
+
+    def test_extra_structlog_arguments_still_reach_a_one_argument_factory(self):
+        seen = []
+
+        def factory(name):
+            seen.append(name)
+            return "logger"
+
+        wrapped = srv._tolerate_factory(factory)
+        self.assertEqual(wrapped("echo", "extra", cache_logger_on_first_use=True), "logger")
+        self.assertEqual(seen, ["echo"])
+
 
 if __name__ == "__main__":
     unittest.main()
