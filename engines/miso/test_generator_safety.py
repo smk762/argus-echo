@@ -152,7 +152,10 @@ class SampleTopkFiniteTest(unittest.TestCase):
 
             poisoned = logits.clone()
             poisoned[0, 1] = float("nan")
-            models.sample_topk(poisoned, 2, 1.0)
+            with mock.patch.object(models.torch, "isfinite", wraps=real_isfinite) as isfinite:
+                poisoned_token = models.sample_topk(poisoned, 2, 1.0)
+            self.assertFalse(isfinite.called)
+            self.assertEqual(tuple(poisoned_token.shape), (1, 1))
         finally:
             models._CHECK_FINITE_LOGITS = previous
 
