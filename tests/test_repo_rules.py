@@ -380,6 +380,14 @@ def test_the_text_splitting_scan_reads_code_not_comments() -> None:
         assert not _passes_text_splitting(source), source
 
 
+def test_miso_test_requirements_pin_the_packages_the_header_warns_about() -> None:
+    # Unpinned httpx, pytest, hypothesis or soundfile can resolve a release the rest of the file does not
+    # constrain: -c server-constraints.txt only pins packages that file names.
+    text = (ENGINES / "miso" / "requirements-test.txt").read_text()
+    for name in ("httpx", "pytest", "hypothesis", "soundfile"):
+        assert re.search(rf"^{re.escape(name)}==\S+", text, re.M), f"{name} is not pinned in requirements-test.txt"
+
+
 def test_the_spacy_scan_bites() -> None:
     for install in ("RUN pip install -c /tmp/constraints.txt coqui-tts spacy", "RUN pip install spacy==3.7.5"):
         assert _SPACY_INSTALL.search(install), install
