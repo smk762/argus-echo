@@ -329,15 +329,32 @@ def test_the_install_scan_joins_continuation_lines() -> None:
 _SPACY_INSTALL = re.compile(r"(?<![\w-])spacy(?![\w-])")
 
 
+#: coqui-tts methods that split long text when ``enable_text_splitting=True``. A helper or another call
+#: that happens to take the same keyword is not the synthesis site the spaCy rule is about.
+_TEXT_SPLIT_CALLS = frozenset({"inference", "inference_stream"})
+
+
+def _call_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
 def _passes_text_splitting(source: str) -> bool:
-    """*source* passes ``enable_text_splitting=True`` as a call's keyword (comments and strings don't count)."""
-    return any(
-        isinstance(node, ast.keyword)
-        and node.arg == "enable_text_splitting"
-        and isinstance(node.value, ast.Constant)
-        and node.value.value is True
-        for node in ast.walk(ast.parse(source))
-    )
+    """*source* passes ``enable_text_splitting=True`` on ``inference`` or ``inference_stream``."""
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call) or _call_name(node.func) not in _TEXT_SPLIT_CALLS:
+            continue
+        for keyword in node.keywords:
+            if (
+                keyword.arg == "enable_text_splitting"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is True
+            ):
+                return True
+    return False
 
 
 def _splits_text(engine: str) -> bool:
@@ -378,6 +395,14 @@ def test_the_text_splitting_scan_reads_code_not_comments() -> None:
         "model.inference(text)",
     ):
         assert not _passes_text_splitting(source), source
+
+
+def test_the_text_splitting_scan_requires_the_inference_call() -> None:
+    # A helper or a config object that takes the same keyword is not the coqui-tts call the spaCy rule is about.
+    # Matching any keyword let the rule pass after inference() dropped the flag, as long as the flag remained elsewhere.
+    assert _passes_text_splitting("model.inference(text, enable_text_splitting=True)")
+    assert not _passes_text_splitting("helper(text, enable_text_splitting=True)")
+    assert not _passes_text_splitting("Config(enable_text_splitting=True)")
 
 
 def test_the_spacy_scan_bites() -> None:
