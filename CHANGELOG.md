@@ -30,6 +30,10 @@
 
 ### Changed
 
+- **Breaking: a Miso server started by hand listens on `127.0.0.1`.** `python miso_server.py` and `run_server.sh`
+  bound every interface while `UVICORN_HOST` was unset, and synthesis is unauthenticated. The image now sets
+  `UVICORN_HOST=0.0.0.0` itself, so containers are unchanged. **Migration:** a hand-started server that other
+  machines call sets `UVICORN_HOST=0.0.0.0` (in `run.env` for `run_server.sh`).
 - **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
   every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local

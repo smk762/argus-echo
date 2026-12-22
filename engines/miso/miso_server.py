@@ -405,11 +405,19 @@ STORAGE_BACKEND = os.getenv("MISO_STORAGE_BACKEND", "local").strip().lower()
 DATA_DIR = os.path.abspath(os.getenv("MISO_DATA_DIR", os.path.join(os.getcwd(), "miso-data")))
 
 
+def _bind_host() -> str:
+    """The address the script listens on: this machine only unless UVICORN_HOST says otherwise."""
+    return os.environ.get("UVICORN_HOST", "").strip() or "127.0.0.1"
+
+
 def _default_public_url() -> str:
     explicit = os.getenv("MISO_PUBLIC_URL", "").strip().rstrip("/")
     if explicit:
         return explicit
     host = os.getenv("MISO_PUBLIC_HOST", "").strip()
+    if not host and is_loopback_host(_bind_host()):
+        # The hostname's address (a LAN one, or Debian's 127.0.1.1) isn't one this server answers on.
+        host = f"[{_bind_host()}]" if ":" in _bind_host() else _bind_host()
     if not host:
         try:
             host = socket.gethostbyname(socket.gethostname())
@@ -3531,6 +3539,8 @@ async def post_admin_wake():
 if __name__ == "__main__":
     import uvicorn
 
-    # The admin gate reads the same value (_listen_host), so it can't take a wider bind for loopback.
-    uvicorn.run("miso_server:app", host=_listen_host(), port=PORT, log_level="info")
+    # Synthesis is unauthenticated, so a server started by hand listens on this machine only until UVICORN_HOST says
+    # otherwise (the image sets it to 0.0.0.0), as `uvicorn` starts the other engines. _listen_host still takes unset
+    # for every interface: the opt-outs it gates need a loopback bind that was asked for, not assumed.
+    uvicorn.run("miso_server:app", host=_bind_host(), port=PORT, log_level="info")
 
