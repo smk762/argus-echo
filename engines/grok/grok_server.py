@@ -1212,10 +1212,16 @@ async def clone_voice(
         raise ApiError(502, "xAI's /custom-voices answer has no voice_id")
     item = _clone_item(voice)
     if consumer is not None:
+        voice_id = item["companion_id"]
         async with _owners_lock:
             owners = _read_owners()
-            owners[item["companion_id"]] = consumer
-            _write_owners(owners)
+            existing = owners.get(voice_id)
+            if existing is not None and existing != consumer:
+                logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
+                raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
+            if existing != consumer:
+                owners[voice_id] = consumer
+                _write_owners(owners)
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
