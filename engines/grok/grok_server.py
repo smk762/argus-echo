@@ -60,17 +60,19 @@ Env vars:
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import functools
 import json
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
 import wave
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -543,9 +545,11 @@ def _error(exc: ApiError) -> JSONResponse:
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
 # GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
-# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. One process, one
-# event loop: no await between the check and the add, so concurrent requests can't both take the last of it. The
-# count is written under DATA_DIR, keyed by the UTC date, so a restart cannot spend the day's budget again.
+# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. Within a process
+# there is one event loop and no await between the check and the add, so concurrent requests can't both take the
+# last of it. Across processes the file is the count: each charge and refund reads it, checks and writes it back
+# under an exclusive lock on daily-chars/.lock, so two processes can't both act on the same total. The count is
+# written under DATA_DIR, keyed by the UTC date, so a restart cannot spend the day's budget again.
 # daily-chars/<YYYY-MM-DD>.json is not a media name, so /media and prune (*.wav) ignore it.
 _spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
 _spent_chars = 0
@@ -618,11 +622,33 @@ def _write_spent(day: int, chars: int) -> None:
 
 
 def _spent_today() -> int:
+    """The day's count as the data directory has it now: another process sharing GROK_DATA_DIR may have added to it
+    since this one last looked, so the copy in memory is never the answer."""
     global _spent_day, _spent_chars
     today = int(time.time() // 86400)
-    if today != _spent_day:
-        _spent_day, _spent_chars = today, _load_spent(today)
+    _spent_day, _spent_chars = today, _load_spent(today)
     return _spent_chars
+
+
+@contextmanager
+def _budget_locked():
+    """Hold the budget's lock: exclusive among every process that shares GROK_DATA_DIR, until the block ends.
+
+    Reading the count, checking it and writing it back is one step only under this. If the lock file cannot be
+    opened the block still runs: the data directory is then not writable, so _write_spent fails and synthesis is
+    refused as before."""
+    try:
+        directory = DATA_DIR / "daily-chars"
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
 
 
 def _charge(chars: int) -> None:
@@ -631,50 +657,52 @@ def _charge(chars: int) -> None:
     The new total is stored before it is kept in memory, so a crash cannot drop a charge that was allowed through.
     """
     global _spent_chars
-    spent = _spent_today()
-    if DAILY_CHARS and spent + chars > DAILY_CHARS:
-        logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
-        raise ApiError(
-            429,
-            f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
-            f"({spent} used, {chars} asked); it resets at midnight UTC",
-            retry_after=int(86400 - time.time() % 86400) + 1,
-        )
-    updated = spent + chars
-    try:
-        _write_spent(_spent_day, updated)
-    except OSError as exc:
-        logger.warning(
-            "grok_daily_budget_persist_failed",
-            event="grok_daily_budget_unrecorded",
-            chars=chars,
-            error=type(exc).__name__,
-        )
-        raise ApiError(
-            503, "the daily character budget could not be recorded under GROK_DATA_DIR; synthesis is refused"
-        ) from None
-    _spent_chars = updated
+    with _budget_locked():
+        spent = _spent_today()
+        if DAILY_CHARS and spent + chars > DAILY_CHARS:
+            logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
+            raise ApiError(
+                429,
+                f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
+                f"({spent} used, {chars} asked); it resets at midnight UTC",
+                retry_after=int(86400 - time.time() % 86400) + 1,
+            )
+        updated = spent + chars
+        try:
+            _write_spent(_spent_day, updated)
+        except OSError as exc:
+            logger.warning(
+                "grok_daily_budget_persist_failed",
+                reason="grok_daily_budget_unrecorded",
+                chars=chars,
+                error=type(exc).__name__,
+            )
+            raise ApiError(
+                503, "the daily character budget could not be recorded under GROK_DATA_DIR; synthesis is refused"
+            ) from None
+        _spent_chars = updated
 
 
 def _refund(chars: int, day: int) -> None:
     """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
     global _spent_chars
-    if day != _spent_day:
-        return
-    updated = max(0, _spent_chars - chars)
-    try:
-        _write_spent(day, updated)
-    except OSError as exc:
-        # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again. A failed
-        # write leaves the previous record, so a restart still holds the cap.
-        logger.warning(
-            "grok_daily_budget_persist_failed",
-            event="grok_daily_budget_unrefunded",
-            chars=chars,
-            error=type(exc).__name__,
-        )
-        return
-    _spent_chars = updated
+    with _budget_locked():
+        if day != int(time.time() // 86400):
+            return  # the day it was charged to is over
+        updated = max(0, _spent_today() - chars)
+        try:
+            _write_spent(day, updated)
+        except OSError as exc:
+            # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again. A
+            # failed write leaves the previous record, so a restart still holds the cap.
+            logger.warning(
+                "grok_daily_budget_persist_failed",
+                reason="grok_daily_budget_unrefunded",
+                chars=chars,
+                error=type(exc).__name__,
+            )
+            return
+        _spent_chars = updated
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
@@ -1009,14 +1037,16 @@ async def synthesise(req: SynthesiseRequest):
 
 
 def _store_wav(name: str, pcm: bytes) -> None:
+    name = safe_name(name, pattern=_MEDIA_NAME_RE, label="media name")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DATA_DIR / f".{name}.part"
+    tmp = safe_join(DATA_DIR, f".{name}.part", label="media name")
+    dest = safe_join(DATA_DIR, name, label="media name")
     with wave.open(str(tmp), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(SAMPLE_RATE)
         w.writeframes(pcm)
-    tmp.replace(DATA_DIR / name)
+    tmp.replace(dest)
     _prune_media()
 
 
@@ -1134,6 +1164,8 @@ async def list_clones():
         token = data.get("pagination_token")
         if not token:
             break
+    if token:
+        raise ApiError(502, "xAI's /custom-voices list is incomplete: more pages remain")
     return {"clones": clones}
 
 
@@ -1171,10 +1203,25 @@ def _read_owners() -> dict[str, str]:
 
 
 def _write_owners(owners: dict[str, str]) -> None:
+    """Replace owners.json. A crash mid-write leaves the previous record; two writers never share one temp file."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DATA_DIR / ".owners.json.part"
-    tmp.write_text(json.dumps(owners, sort_keys=True))
-    tmp.replace(_owners_path())
+    fd, tmp_name = tempfile.mkstemp(prefix=".owners.", suffix=".part", dir=DATA_DIR)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(owners, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(_owners_path())
+        dir_fd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
 
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
@@ -1205,6 +1252,8 @@ async def clone_voice(
             raise ApiError(422, str(exc)) from None
     if description.strip():
         form["description"] = description.strip()[:1000]
+    if consumer is not None:
+        _read_owners()  # unreadable records refuse the clone here, before xAI makes a voice nobody could be given
     filename = audio[0].filename or "reference.wav"
     content_type = audio[0].content_type or "application/octet-stream"
     try:
@@ -1226,10 +1275,27 @@ async def clone_voice(
         raise ApiError(502, "xAI's /custom-voices answer has no voice_id")
     item = _clone_item(voice)
     if consumer is not None:
+        voice_id = item["companion_id"]
         async with _owners_lock:
             owners = _read_owners()
-            owners[item["companion_id"]] = consumer
-            _write_owners(owners)
+            existing = owners.get(voice_id)
+            if existing is not None and existing != consumer:
+                # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they
+                # can delete it.
+                logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
+                raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
+            if existing != consumer:
+                owners[voice_id] = consumer
+                try:
+                    _write_owners(owners)
+                except OSError as exc:
+                    logger.error("grok_owner_write_failed", voice_id=voice_id, error=type(exc).__name__)
+                    removed = await _discard_voice(voice_id)
+                    raise ApiError(
+                        500,
+                        "the voice's owner could not be recorded under GROK_DATA_DIR, so the voice was "
+                        + ("deleted" if removed else f"left at xAI with no owner: delete {voice_id!r}"),
+                    ) from None
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
@@ -1244,6 +1310,20 @@ def _custom_voice_path(voice_id: str) -> str:
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
     return "/custom-voices/" + quote(voice_id, safe="")
+
+
+async def _discard_voice(voice_id: str) -> bool:
+    """Best effort: delete a voice this request just made at xAI and couldn't record an owner for. An unowned voice
+    counts against the team's limit and any consumer's token could delete it. Whether it is gone."""
+    try:
+        r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
+        removed = 200 <= r.status_code < 300 or r.status_code == 404
+    except (httpx.HTTPError, ApiError) as exc:
+        logger.warning("grok_voice_discard_failed", voice_id=voice_id, error=type(exc).__name__)
+        return False
+    if not removed:
+        logger.warning("grok_voice_discard_failed", voice_id=voice_id, status=r.status_code)
+    return removed
 
 
 @app.delete("/clones/{voice_id}", dependencies=[Depends(_clone_consumer)])

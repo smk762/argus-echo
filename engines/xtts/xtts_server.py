@@ -208,6 +208,11 @@ class GpuUnavailable(RuntimeError):
     with this reason."""
 
 
+class ModelSplit(RuntimeError):
+    """Moving the model to the CPU failed part-way, so its weights may be on two devices. It can't be used or moved
+    again: ``_do_move`` drops it, and the next request loads a fresh one."""
+
+
 def _drop_cuda_attributes(model) -> None:
     """Drop CUDA tensors held as plain attributes, which ``Module.cpu()`` does not move (#22).
 
@@ -640,24 +645,31 @@ class XTTSModelManager:
         self._set_weight_files(files)
         logger.info("xtts_loaded_cpu", checkpoint=checkpoint[0] if checkpoint else None, files=len(files))
 
+    def _move_to_cpu(self) -> None:
+        try:
+            self._model.cpu()
+            _drop_cuda_attributes(self._model)
+            _release_cuda_cache()
+            return
+        except Exception as exc:
+            logger.error("xtts_move_to_cpu_failed", error=str(exc), exc_info=True)
+            reason = f"moving XTTS to the CPU failed: {str(exc) or type(exc).__name__}"
+        raise ModelSplit(reason)
+
     def _move_to_device(self, device: str) -> None:
         import torch
 
         if self._model is None:
             return
         if device == "cpu":
-            self._model.cpu()
-            _drop_cuda_attributes(self._model)
-            _release_cuda_cache()
+            self._move_to_cpu()
             return
         try:
             self._model.to(torch.device(device))
         except BaseException as exc:
             # A failed .to() leaves some weights on the GPU: put them all back, or every
             # later request finds a model split across devices while the state says cpu.
-            self._model.cpu()
-            _drop_cuda_attributes(self._model)
-            _release_cuda_cache()
+            self._move_to_cpu()
             if isinstance(exc, Exception) and _is_oom(exc):
                 free = _free_vram_mb()
                 raise GpuUnavailable(
@@ -688,7 +700,28 @@ class XTTSModelManager:
         self._error = None
 
     async def _do_move(self, device: str, state: ModelState) -> None:
-        await asyncio.to_thread(self._move_to_device, device)
+        try:
+            await asyncio.to_thread(self._move_to_device, device)
+        except ModelSplit as exc:
+            # Left as it was, the state would name one device for weights on two, and every later request would run
+            # on them. Dropped, the next request loads the model again. An exception this one was raised under holds
+            # torch's frames, and through them the weights: let it go before the memory is released.
+            _note_gpu_fault(exc.__context__)
+            _note_gpu_fault(exc)
+            exc.__context__ = None
+            self._state = ModelState.ERROR
+            self._error = str(exc)
+            logger.error("xtts_move_failed_model_dropped", device=device, error=self._error)
+            try:
+                self._free_locked()
+            except Exception as free_exc:  # a broken GPU refuses this too; the model is already let go
+                logger.warning("xtts_free_after_failed_move_failed", error=str(free_exc))
+            raise
+        except Exception as exc:
+            _note_gpu_fault(exc)
+            raise
+        if self._model is None:
+            raise RuntimeError("Model was unloaded or freed during move")
         self._state = state
 
     async def _run_transition(self, coro) -> None:
@@ -1185,6 +1218,15 @@ def _is_oom(exc: BaseException) -> bool:
     if isinstance(oom_type, type) and isinstance(exc, oom_type):
         return True
     return "out of memory" in str(exc).lower()
+
+
+def _note_gpu_fault(exc: Optional[BaseException]) -> None:
+    """Mark the worker as needing a restart (``/health`` 503 ``gpu_error``) if a move died on a CUDA error that is not
+    an out-of-memory. A move runs in a lease or on the idle timer, where no route turns its error into that answer."""
+    global _gpu_fault
+    if exc is not None and not isinstance(exc, GpuUnavailable) and not _is_oom(exc) and "cuda" in str(exc).lower():
+        _gpu_fault = str(exc)
+        logger.error("xtts_gpu_fault", error=_gpu_fault)
 
 
 def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]:
@@ -2651,6 +2693,10 @@ def _delete_clone(companion_id: str) -> int:
             keys.append({"Key": obj["Key"]})
 
     if not keys:
+        # Nothing is stored (removed outside this server, or by a delete that failed after S3 had acted): a cached
+        # prompt must not go on speaking for a clone that is gone.
+        with _clone_cache_lock:
+            _clone_cache.pop(f"{prefix}prompt.pt", None)
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
 
     deleted = 0

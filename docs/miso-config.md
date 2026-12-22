@@ -103,7 +103,7 @@ on for the full 30 s.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
-| `UVICORN_HOST` | `0.0.0.0` | The address the server listens on |
+| `UVICORN_HOST` | `0.0.0.0` in the image | The address the server listens on. Unset (a server started by hand, `run_server.sh`), it is `127.0.0.1`: set it to serve other machines, only on a network you trust, since synthesis is unauthenticated |
 | `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. `ARGUS_PUBLISHED_BIND` is argus-cortex's name for the address you publish a hand-started server on; it is not compose's `ECHO_BIND`, which the guard never reads. Compose passes neither variable and the container listens on every interface, so the opt-out never applies in a container, whatever `ECHO_BIND` is |
 
 ## Idle lifecycle
@@ -146,7 +146,7 @@ One generation holds the GPU at a time.
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
 | `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
-| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty the server uses the IP its hostname resolves to |
+| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty, a server listening on loopback (`UVICORN_HOST` unset or a loopback address) uses that address; any other uses the IP its hostname resolves to |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
 default to a MinIO on `localhost`, which suits a quick local test only. The

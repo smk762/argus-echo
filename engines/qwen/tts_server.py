@@ -1345,6 +1345,8 @@ class _UploadBodyCap:
                 return await self._refuse(scope, receive, send, cap)
         seen = 0
         over = False
+        # A start already forwarded cannot be followed by the 413's start.
+        started = False
 
         async def counted():
             nonlocal seen, over
@@ -1357,14 +1359,23 @@ class _UploadBodyCap:
             return message
 
         async def guarded(message):
-            if not over:
-                await send(message)
+            nonlocal started
+            if over:
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
 
         try:
             await self.app(scope, counted, guarded)
         except _BodyOverCap:
             pass
         if over:
+            if started:
+                # Raising aborts the response: the server drops the connection, and
+                # the body is left unfinished. A 413 would be a second start.
+                logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
+                raise _BodyOverCap("response already started")
             await self._refuse(scope, receive, send, cap)
 
     @staticmethod
@@ -2148,44 +2159,55 @@ def _read_s3_bytes(key: str) -> Optional[bytes]:
     return buf.getvalue()
 
 
+def _rollback_meta(companion_id: str, meta_key: str, prev_meta: Optional[bytes]) -> None:
+    """Restore ``meta.json`` to *prev_meta*, or delete it when there was none. A PUT that timed out may still
+    have committed, so a failed ``_put_meta`` is rolled back the same way as a failed ``prompt.pt``."""
+    try:
+        if prev_meta is not None:
+            _upload_to_s3(prev_meta, meta_key, "application/json")
+        else:
+            resp = _get_s3_client().delete_objects(
+                Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]}
+            ) or {}
+            if resp.get("Errors"):
+                logger.warning(
+                    "clone_meta_rollback_failed",
+                    companion_id=companion_id,
+                    key=meta_key,
+                    errors=resp["Errors"],
+                )
+    except Exception as rollback_exc:
+        logger.warning(
+            "clone_meta_rollback_failed",
+            companion_id=companion_id,
+            key=meta_key,
+            error=str(rollback_exc),
+        )
+
+
 def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
     """Write ``meta.json`` and ``prompt.pt`` and update ``_clone_cache``. Hold ``_clone_lock(companion_id)``.
 
     ``meta.json`` is uploaded before ``prompt.pt`` so ``prompt.pt`` is the commit point (``GET /clones`` and
-    existence checks key on ``prompt.pt``). If ``meta.json`` fails, ``prompt.pt`` and ``_clone_cache`` are
-    untouched. If ``prompt.pt`` fails, ``meta.json`` is restored to its previous bytes (or deleted when there
-    were none) and ``_clone_cache`` is evicted so it cannot hold a stale prompt.
+    existence checks key on ``prompt.pt``). If ``meta.json`` fails, it is restored to its previous bytes (or
+    deleted when there were none): the PUT may have committed before the error. ``prompt.pt`` and
+    ``_clone_cache`` stay as they were. If ``prompt.pt`` fails, ``meta.json`` is restored the same way and
+    ``_clone_cache`` is evicted so it cannot hold a stale prompt.
     """
     meta_key = _meta_key(companion_id)
     prev_meta = _read_s3_bytes(meta_key)
 
-    _put_meta(companion_id, meta)
+    try:
+        _put_meta(companion_id, meta)
+    except Exception:
+        _rollback_meta(companion_id, meta_key, prev_meta)
+        raise
     try:
         _upload_to_s3(prompt_bytes, s3_key, "application/octet-stream")
     except Exception:
         with _clone_cache_lock:
             _clone_cache.pop(s3_key, None)
-        try:
-            if prev_meta is not None:
-                _upload_to_s3(prev_meta, meta_key, "application/json")
-            else:
-                resp = _get_s3_client().delete_objects(
-                    Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]}
-                ) or {}
-                if resp.get("Errors"):
-                    logger.warning(
-                        "clone_meta_rollback_failed",
-                        companion_id=companion_id,
-                        key=meta_key,
-                        errors=resp["Errors"],
-                    )
-        except Exception as rollback_exc:
-            logger.warning(
-                "clone_meta_rollback_failed",
-                companion_id=companion_id,
-                key=meta_key,
-                error=str(rollback_exc),
-            )
+        _rollback_meta(companion_id, meta_key, prev_meta)
         raise
 
     with _clone_cache_lock:
@@ -2488,6 +2510,10 @@ def _delete_clone(companion_id: str) -> int:
             keys.append({"Key": obj["Key"]})
 
     if not keys:
+        # Nothing is stored (removed outside this server, or by a delete that failed after S3 had acted): a cached
+        # prompt must not go on speaking for a clone that is gone.
+        with _clone_cache_lock:
+            _clone_cache.pop(_clone_key(companion_id), None)
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
 
     deleted = 0
@@ -2496,7 +2522,11 @@ def _delete_clone(companion_id: str) -> int:
         for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
             batch = keys[i : i + 1000]
             # A per-key failure is not an exception: it comes back in "Errors".
-            resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
+            try:
+                resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
+            except Exception as exc:
+                failed += [f"{k['Key']}: {exc}" for k in batch]
+                continue
             deleted += len(resp.get("Deleted") or [])
             failed += [f"{e.get('Key')}: {e.get('Code')}" for e in resp.get("Errors") or []]
     finally:
@@ -2504,7 +2534,9 @@ def _delete_clone(companion_id: str) -> int:
             _clone_cache.pop(_clone_key(companion_id), None)
     if failed:
         logger.error("clone_delete_partial", companion_id=companion_id, deleted=deleted, failed=failed)
-        raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
+        err = RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
+        err.deleted = deleted
+        raise err
     return deleted
 
 

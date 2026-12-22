@@ -60,11 +60,14 @@ def tensors(draw, shapes):
 
 
 @shared_fixture
-@given(array=tensors(st.just((8,))))
+@given(array=tensors(st.just((8,))).filter(lambda a: a.dtype.kind == "i"))
 def test_integer_tensors_hold_one_value_and_one_other(array):
-    """Integer dtypes get the same uniform fill plus one differing element as float dtypes (the int32 draw was dead)."""
-    if array.dtype.kind == "i":
-        assert len(np.unique(array)) == 2
+    """Integer dtypes get the same uniform fill plus one differing element as float dtypes (the int32 draw was dead).
+
+    Only integer arrays reach the body: the assertion used to sit under an `if`, so a strategy that stopped drawing
+    them would have passed. Now it fails the filter's health check instead."""
+    assert array.dtype.kind == "i"
+    assert len(np.unique(array)) == 2
 
 
 @st.composite
