@@ -1044,3 +1044,15 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
         1,
     )
     assert "voice_clones/*" in _voice_policy_resources(same_array)
+
+
+def test_the_docs_say_grok_records_who_made_a_voice() -> None:
+    # The Grok engine records the consumer behind each /clone-voice in owners.json and answers 404 to another
+    # consumer's DELETE. Two passages went on saying it records no owner, so an operator could not tell who may
+    # delete a billed voice.
+    assert "owners.json" in (ROOT / "engines" / "grok" / "grok_server.py").read_text()
+    for doc in ("docs/api.md", "docs/grok.md"):
+        text = " ".join((ROOT / doc).read_text().split()).lower()
+        assert "owners.json" in text, doc
+        for stale in ("records no owner", "no owner is recorded", "does not check ownership", "it records no owner"):
+            assert stale not in text, (doc, stale)

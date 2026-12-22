@@ -233,6 +233,8 @@ services:
       STT_STREAM_MAX_SESSIONS: ${WHISPER_STREAM_MAX_SESSIONS:-4}
       # POST /transcriptions (from a URL or base64; imported from agent-composer); docs/api.md
       STT_VAD_FILTER: ${WHISPER_VAD_FILTER:-1}
+      # Empty allows no private address: an audio_url must resolve to public addresses only (no loopback, LAN,
+      # compose network or metadata endpoint). An entry here lets that one host through, e.g. minio:9000.
       STT_AUDIO_URL_ALLOWED_HOSTS: ${WHISPER_AUDIO_URL_ALLOWED_HOSTS:-}
       STT_AUDIO_URL_MAX_REDIRECTS: ${WHISPER_AUDIO_URL_MAX_REDIRECTS:-0}
       STT_DOWNLOAD_TIMEOUT: ${WHISPER_DOWNLOAD_TIMEOUT:-30}
@@ -353,6 +355,8 @@ services:
       WYOMING_TTS_LANGUAGE: en
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
+  # Wyoming has no authentication, and this bridge holds a consumer's token: whoever reaches its port can spend xAI
+  # credit through it, up to GROK_DAILY_CHARS a day. Firewall the port before widening ECHO_BIND (docs/grok.md).
   wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-grok]
     build:
