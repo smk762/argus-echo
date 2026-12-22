@@ -749,8 +749,8 @@ class ListClonesTest(_LocalStorageCase):
 
 
 class SttPeerTest(unittest.TestCase):
-    """Where Miso finds the speech-to-text engine: its own variables first, then the suite-wide name
-    (argus_cortex.peers). The suite file is off in tests (conftest.py), so only these variables are read."""
+    """Where Miso finds the speech-to-text engine: its own variables only. The suite-wide ARGUS_WHISPER_URL
+    is not an opt-in. The suite file is off in tests (conftest.py), so only these variables are read."""
 
     NAMES = ("MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
 
@@ -758,11 +758,20 @@ class SttPeerTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {**dict.fromkeys(self.NAMES, ""), **env}):
             return srv._stt_url()
 
-    def test_own_variable_then_the_old_name_then_the_suite_wide_one(self):
+    def test_own_variable_then_the_old_name_not_the_suite_wide_one(self):
         every = {"MISO_STT_URL": "http://own:1/", "MISO_WHISPER_URL": "http://old:2", "ARGUS_WHISPER_URL": "http://suite:3"}
         self.assertEqual(self._resolve(**every), "http://own:1")  # no trailing slash
         self.assertEqual(self._resolve(**{**every, "MISO_STT_URL": ""}), "http://old:2")
-        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://suite:3"), "http://suite:3")
+        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://suite:3"), "")
+
+    def test_empty_miso_stt_url_does_not_send_clips_to_the_suite_whisper(self):
+        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://whisper:8031"), "")
+        self.assertEqual(self._resolve(MISO_STT_URL="", ARGUS_WHISPER_URL="http://whisper:8031"), "")
+        self.assertEqual(self._resolve(MISO_STT_URL="   ", ARGUS_WHISPER_URL="http://whisper:8031"), "")
+        self.assertEqual(
+            self._resolve(MISO_STT_URL="off", MISO_WHISPER_URL="http://old:2", ARGUS_WHISPER_URL="http://suite:3"),
+            "",
+        )
 
     def test_unset_or_off_is_no_transcription(self):
         self.assertEqual(self._resolve(), "")
