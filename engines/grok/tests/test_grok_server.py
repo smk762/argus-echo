@@ -1067,6 +1067,30 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert "nlbqfwie" not in gs._read_owners()
 
 
+def test_a_failed_owners_write_after_the_upstream_delete_is_cleared_on_retry(xai, client, monkeypatch):
+    # The voice went at xAI but the owners write raised: the retry meets xAI's 404 and must still clear the record.
+    mask = "mask-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}")
+    gs._write_owners({"nlbqfwie": "argus-mask"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    real_write = gs._write_owners
+
+    def broken_write(owners):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_owners", broken_write)
+    auth = {"Authorization": f"Bearer {mask}"}
+    assert client.delete("/clones/nlbqfwie", headers=auth).status_code == 500
+    assert gs._read_owners() == {"nlbqfwie": "argus-mask"}
+    monkeypatch.setattr(gs, "_write_owners", real_write)
+    del xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")]  # gone at xAI now: it answers 404
+    retry = client.delete("/clones/nlbqfwie", headers=auth)
+    assert retry.status_code == 200 and retry.json()["status"] == "deleted"
+    assert gs._read_owners() == {}
+    # A voice nobody recorded is still a 404 when xAI has no such voice.
+    assert client.delete("/clones/gone1234", headers=auth).status_code == 404
+
+
 MASK_TOKEN = "mask-token-0123456789abcdef"
 
 
@@ -1113,6 +1137,19 @@ def test_an_id_recorded_as_another_consumers_is_a_409_and_not_deleted(xai, clien
     assert _clone_as_mask(client).status_code == 409
     assert not any(req.method == "DELETE" for req in xai.seen)
     assert gs._read_owners() == {"nlbqfwie": "agent-composer"}
+
+
+@pytest.mark.parametrize("bad", [None, 7, {"consumer": "argus-mask"}])
+def test_a_malformed_owner_record_refuses_delete_and_xai_is_not_called(xai, client, monkeypatch, bad):
+    # A tampered entry must not make its voice look unowned: that would let any consumer delete it.
+    composer = "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"agent-composer:{composer}")
+    gs.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (gs.DATA_DIR / "owners.json").write_text(json.dumps({"nlbqfwie": bad}))
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    r = client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"})
+    assert r.status_code == 500
+    assert not any(req.method == "DELETE" for req in xai.seen)
 
 
 def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):

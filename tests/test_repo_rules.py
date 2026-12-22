@@ -1293,6 +1293,15 @@ def test_the_docs_say_grok_media_is_an_unguessable_capability_url() -> None:
     assert "no directory listing" in text
 
 
+def test_the_docs_say_to_set_grok_public_url_when_widening_the_bind() -> None:
+    # GROK_PUBLIC_URL defaults to localhost. Widening ECHO_BIND without setting it hands a remote client an
+    # audio_url that points at that client's own machine.
+    text = (ROOT / "docs" / "grok.md").read_text()
+    run_it = text.split("## Run it", 1)[1].split("## ", 1)[0]
+    assert "ECHO_BIND" in run_it and "GROK_PUBLIC_URL" in run_it
+    assert "localhost:8145" in run_it
+
+
 def test_the_docs_say_grok_records_who_made_a_voice() -> None:
     # The Grok engine records the consumer behind each /clone-voice in owners.json and answers 404 to another
     # consumer's DELETE. Two passages went on saying it records no owner, so an operator could not tell who may

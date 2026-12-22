@@ -20,7 +20,9 @@ uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker 
 ```
 
 Compose publishes the port on `ECHO_BIND`, which defaults to `127.0.0.1`: only this host reaches the engine until
-you set `ECHO_BIND` to a LAN address or `0.0.0.0`. Synthesis is billed, so it needs a consumer's token from
+you set `ECHO_BIND` to a LAN address or `0.0.0.0`. When you widen `ECHO_BIND`, set `GROK_PUBLIC_URL` to the URL
+clients use to fetch `/synthesise`'s WAV (`audio_url` otherwise stays `http://localhost:8145`, which a remote
+client cannot reach). Synthesis is billed, so it needs a consumer's token from
 `ECHO_CLONE_TOKENS` wherever the port is. `GROK_DAILY_CHARS` is one engine-wide total, not an allowance per
 consumer: every caller shares it, and one consumer can spend all of it
 ([The key and login](#the-key-and-login)).
@@ -163,7 +165,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_VOICES_TTL_S` | `3600` | How long `/speakers` is cached |
 | `GROK_MAX_CLIP_MB` | `25` | `/clone-voice` upload cap |
 | `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) and where the day's character count (`daily-chars`) is stored. The volume has to outlive the process, or a restart clears the budget |
-| `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url` |
+| `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url`. Set it to the URL clients use when `ECHO_BIND` is not loopback |
 | `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept (`0` keeps them) |
 | `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit) |
 
