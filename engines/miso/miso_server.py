@@ -522,6 +522,13 @@ class LocalStorage(Storage):
     def list_keys(self, prefix: str) -> list[str]:
         base = self._path(prefix)
         root = base if os.path.isdir(base) else os.path.dirname(base)
+        # Keys are compared in the form _path() resolved, so "./voices/", "/voices/" and "voices//" list what
+        # "voices/" does. A trailing "/" is kept: "voices/" must not match "voices-old/x".
+        rel_base = os.path.relpath(base, self.root).replace(os.sep, "/")
+        if rel_base == ".":
+            prefix = ""
+        else:
+            prefix = rel_base + ("/" if prefix.endswith("/") else "")
         out: list[str] = []
         for dirpath, _dirs, files in os.walk(root):
             for name in files:
@@ -735,6 +742,8 @@ class MisoModelManager:
         self._load_lock = asyncio.Lock()
         self._gen_lock = asyncio.Lock()  # serialise GPU generation (single GPU)
         self._evict_task: Optional[asyncio.Task] = None
+        # Loads whose caller was cancelled: kept so the task isn't collected before it settles the state.
+        self._detached_loads: set[asyncio.Task] = set()
         # Requests between ensure_ready() and run_locked(): the GPU lock does not
         # cover them yet, but the evict loop must not pull the model away.
         self._holds = 0
@@ -900,7 +909,32 @@ class MisoModelManager:
         """Load or promote the model to MISO_DEVICE. Raises MisoLoadError.
 
         A failed load or promotion keeps nothing: no partial copy stays in RAM
-        or VRAM, so a GPU OOM can simply be retried later."""
+        or VRAM, so a GPU OOM can simply be retried later.
+
+        The work runs as its own task, shielded from the caller. A request cancelled
+        mid-load (its client hung up) can't stop the worker thread, so the task goes
+        on and settles the state: it is never left at LOADING, which every later
+        request would answer with 503, or out of step with where a promotion put
+        the weights."""
+        task = asyncio.ensure_future(self._ensure_ready())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                self._detached_loads.add(task)
+                task.add_done_callback(self._forget_detached_load)
+            raise
+        # Armed here, not in the task: the caller runs on from this line without yielding to the loop, so an
+        # immediate evict (keep-alive 0) can't run before the caller has taken the model.
+        self._arm_evict()
+
+    def _forget_detached_load(self, task: asyncio.Task) -> None:
+        self._detached_loads.discard(task)
+        # Retrieved: _ensure_ready() has logged a failure and set the state.
+        if not task.cancelled() and task.exception() is None:
+            self._arm_evict()  # loaded for a caller that left: the idle lifecycle still applies
+
+    async def _ensure_ready(self) -> None:
         async with self._load_lock:
             failure: Optional[tuple[str, bool, str]] = None
             if self._state in (ModelState.UNLOADED, ModelState.ERROR):
@@ -935,7 +969,6 @@ class MisoModelManager:
                 logger.error(event, error=message, oom=oom, **_mem_fields())
                 raise MisoLoadError(message, oom=oom)
             self._last_used = time.monotonic()
-            self._arm_evict()
 
     async def demote_to_cpu(self, if_idle: bool = False) -> None:
         async with self._load_lock:

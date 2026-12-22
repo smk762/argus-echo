@@ -38,7 +38,13 @@ def parse_manifest(text: str) -> dict[str, str]:
 
 
 def verify(root: Path, pinned: dict[str, str]) -> list[str]:
-    """Errors for files under *root* whose bytes are not the pinned digest. Empty means they match."""
+    """Errors for files under *root* whose bytes are not the pinned digest. Empty means they match.
+
+    A pin set that leaves out a required file checks too little to mean "match", so it is an error here as it is
+    in parse_manifest: a caller that builds *pinned* some other way can't get an empty answer from an empty pin."""
+    missing = [name for name in REQUIRED if name not in pinned]
+    if missing:
+        return [f"{name}: not pinned" for name in missing]
     errors = []
     for name, digest in sorted(pinned.items()):
         matches = [path for path in root.rglob(name) if path.is_file()]

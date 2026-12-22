@@ -4,6 +4,7 @@ no partial copy kept after a failed (OOM) load."""
 
 import asyncio
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -234,6 +235,63 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["model_state"], "unloaded")
         self.assertIn("rss_mb", body)
         self.assertEqual(body["keep_alive_gpu"], -1)
+
+    async def test_a_request_cancelled_during_the_first_load_does_not_leave_the_state_loading(self):
+        """The load's worker thread can't be cancelled. It finishes, and the state must follow it: left at
+        LOADING, every later request was answered 503 "Model still loading" until an admin unload."""
+        started, release = threading.Event(), threading.Event()
+        self._configure(gpu=-1, cpu=-1, load=lambda: (started.set(), release.wait(5)))
+        request = asyncio.ensure_future(self.mgr.ensure_ready())
+        self.assertTrue(await asyncio.to_thread(started.wait, 5))
+        self.assertEqual(self.mgr.state, srv.ModelState.LOADING)
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        release.set()
+        self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.GPU))
+        self.assertIsNotNone(self.mgr.generator)
+        await self.mgr.ensure_ready()  # the next request uses that load
+        self.assertEqual(self.loads, 1)
+
+    async def test_a_cancelled_load_that_fails_still_settles_the_state(self):
+        started, release = threading.Event(), threading.Event()
+
+        def _load():
+            started.set()
+            release.wait(5)
+            raise RuntimeError("checkpoint is corrupt")
+
+        self._configure(gpu=-1, cpu=-1, load=_load)
+        request = asyncio.ensure_future(self.mgr.ensure_ready())
+        self.assertTrue(await asyncio.to_thread(started.wait, 5))
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        with mock.patch.object(srv, "_release_host_memory"):
+            release.set()
+            self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.ERROR))
+        self.assertIn("checkpoint is corrupt", self.mgr.error)
+        self.assertTrue(await self._until(lambda: not self.mgr._detached_loads))
+
+    async def test_a_request_cancelled_during_promotion_leaves_the_state_where_the_weights_are(self):
+        started, release = threading.Event(), threading.Event()
+        self._configure(gpu=-1, cpu=-1)
+        self.mgr._generator, self.mgr._state = _FakeGen(), srv.ModelState.CPU
+
+        def _move(mgr, dev):
+            self.moves.append(dev)
+            started.set()
+            release.wait(5)
+
+        with mock.patch.object(srv.MisoModelManager, "_move", _move):
+            request = asyncio.ensure_future(self.mgr.ensure_ready())
+            self.assertTrue(await asyncio.to_thread(started.wait, 5))
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            release.set()
+            self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.GPU))
+        self.assertEqual(self.moves, ["cuda"])
 
 
 if __name__ == "__main__":

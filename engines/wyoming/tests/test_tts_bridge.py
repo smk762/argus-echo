@@ -98,6 +98,25 @@ class CloneKeyTests(_CacheCase):
         upstream.assert_not_called()
         self.assertEqual([c.args[0].type for c in handler.write_event.call_args_list], ["audio-start", "audio-stop"])
 
+    async def test_a_clone_listing_that_fails_still_answers_with_a_clip(self):
+        """An unlisted clone id makes _synthesize ask the engine for its clones first. That lookup ran outside the
+        error handling, so a listing it could not use ended the connection with no AudioStart or AudioStop."""
+        unusable = {"clones": 5}  # an engine answering 200 with a body that is no list of clones
+        for name, listing in (
+            ("a body that is no list", _sidecar({"clones": unusable}, [])),
+            (
+                "a lookup that raises",
+                mock.patch.object(tts_bridge, "_fetch_clones", mock.AsyncMock(side_effect=RuntimeError("boom"))),
+            ),
+        ):
+            handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+            handler.write_event = mock.AsyncMock()
+            synth = Synthesize(text="hello", voice=SynthesizeVoice(name="clone:alice"))
+            with listing, self.assertLogs(tts_bridge._LOGGER, level="WARNING"):
+                await handler._synthesize(synth)
+            types = [c.args[0].type for c in handler.write_event.call_args_list]
+            self.assertEqual(types, ["audio-start", "audio-stop"], msg=name)
+
     async def test_blank_text_gets_an_empty_clip_and_no_upstream_request(self):
         for text in ("", "   \n\t"):
             handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)

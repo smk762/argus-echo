@@ -2231,16 +2231,33 @@ def _default_meta(companion_id: str, created_at: Optional[float] = None) -> dict
     }
 
 
+class _CappedBuffer(io.BytesIO):
+    """A download target that refuses to hold more than ``limit`` bytes.
+
+    The write that would pass the limit raises, which ends the transfer: an oversized object is not read into memory
+    first and measured afterwards. Every write is checked against where it lands, so a multipart download that
+    writes its parts out of order (seek, then write) is bounded too; the position after the last write says nothing
+    about the object's size."""
+
+    def __init__(self, limit: int, what: str) -> None:
+        super().__init__()
+        self._limit = limit
+        self._what = what
+
+    def write(self, data) -> int:
+        if self.tell() + len(data) > self._limit:
+            raise ValueError(f"{self._what} is unexpectedly large")
+        return super().write(data)
+
+
 def _read_meta(client, companion_id: str) -> Optional[dict]:
     """A clone's ``meta.json`` as a dict, or None if it is missing or unreadable."""
     from botocore.exceptions import ClientError
 
     key = _meta_key(companion_id)
-    buf = io.BytesIO()
+    buf = _CappedBuffer(_MAX_META_BYTES, "meta.json")
     try:
         client.download_fileobj(S3_BUCKET_NAME, key, buf)
-        if buf.tell() > _MAX_META_BYTES:
-            raise ValueError("meta.json is unexpectedly large")
         meta = json.loads(buf.getvalue().decode("utf-8"))
         if not isinstance(meta, dict):
             raise ValueError("meta.json is not an object")

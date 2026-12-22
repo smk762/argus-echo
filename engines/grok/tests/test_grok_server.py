@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -881,6 +882,58 @@ def test_a_replaced_client_is_closed_when_its_loop_is_already_gone(monkeypatch):
         assert first.is_closed and sock.closed
     finally:
         asyncio.run(gs._close_client())
+
+
+def test_a_close_queued_on_a_loop_that_stops_first_is_not_lost(monkeypatch):
+    # From another thread aclose() is only queued on the client's loop (call_soon_threadsafe), and the caller is told
+    # it was scheduled. A loop that stops before it runs the callback closed nothing, and nothing else did either.
+    monkeypatch.setattr(gs, "transport", None)
+    sock = _IdleSocket()
+    client = httpx.AsyncClient()
+    client._transport._pool._connections.append(_IdleConn(_IdleStream(sock)))
+    other = asyncio.new_event_loop()
+    thread = threading.Thread(target=other.run_forever)
+    thread.start()
+    queue_on_loop = other.call_soon_threadsafe
+    try:
+        # The loop accepts the callback and stops before it gets to it.
+        monkeypatch.setattr(other, "call_soon_threadsafe", lambda callback, *args: None)
+        assert gs._schedule_aclose(client, other) is True
+        assert not client.is_closed
+    finally:
+        queue_on_loop(other.stop)
+        thread.join(5)
+        other.close()
+
+    async def open_client():
+        return gs._client()
+
+    try:
+        asyncio.run(open_client())  # the next use of the pool releases what that loop left behind
+        assert client.is_closed and sock.closed
+        assert not gs._unstarted_closes
+    finally:
+        asyncio.run(gs._close_client())
+
+
+def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
+    monkeypatch.setattr(gs, "transport", None)
+    client = httpx.AsyncClient()
+    other = asyncio.new_event_loop()
+    thread = threading.Thread(target=other.run_forever)
+    thread.start()
+    try:
+        assert gs._schedule_aclose(client, other) is True
+        gs._reap_unstarted_closes()  # the loop is running: the reaper keeps its hands off
+        for _ in range(200):
+            if client.is_closed:
+                break
+            time.sleep(0.01)
+        assert client.is_closed and not gs._unstarted_closes
+    finally:
+        other.call_soon_threadsafe(other.stop)
+        thread.join(5)
+        other.close()
 
 
 def test_a_replaced_client_is_closed_when_the_transport_changes(monkeypatch):
