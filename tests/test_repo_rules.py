@@ -1283,6 +1283,16 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
     assert _bucket_wildcard("generated/voice/*") is False
 
 
+def test_the_docs_say_grok_media_is_an_unguessable_capability_url() -> None:
+    # POST /synthesise is token-gated, but GET /media/{name} is not: a player fetches audio_url without the
+    # consumer token. The docs have to say that the name is a uuid4 hex and that listing is off, or an
+    # operator cannot tell whether a guessed name would leak a billed WAV.
+    text = " ".join((ROOT / "docs" / "grok.md").read_text().split()).lower()
+    assert "uuid4" in text
+    assert "takes no token" in text
+    assert "no directory listing" in text
+
+
 def test_the_docs_say_grok_records_who_made_a_voice() -> None:
     # The Grok engine records the consumer behind each /clone-voice in owners.json and answers 404 to another
     # consumer's DELETE. Two passages went on saying it records no owner, so an operator could not tell who may
