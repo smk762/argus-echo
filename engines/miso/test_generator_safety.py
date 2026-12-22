@@ -131,11 +131,23 @@ class SampleTopkFiniteTest(unittest.TestCase):
                     logits[0, 1] = bad
                     with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
                         models.sample_topk(logits, 2, 1.0)
+            # Finite logits that the temperature division pushes past fp16's range: the guard ran before the
+            # division, so these reached the sampler as inf.
+            logits = torch.tensor([[60000.0, 3.0, 0.5, -1.0]], dtype=torch.float16)
+            with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
+                models.sample_topk(logits, 2, 0.1)
         finally:
             if previous is None:
                 del models._CHECK_FINITE_LOGITS
             else:
                 models._CHECK_FINITE_LOGITS = previous
+
+    def test_a_temperature_that_is_not_positive_is_refused(self):
+        logits = torch.tensor([[1.0, 3.0, 0.5, -1.0]])
+        for temperature in (0, 0.0, -1.0, float("nan")):
+            with self.assertRaisesRegex(ValueError, "temperature must be greater than 0"):
+                models.sample_topk(logits, 2, temperature)
+        self.assertEqual(models.sample_topk(logits, 1, 0.1).item(), 1)
 
     def test_hot_path_skips_syncing_finite_check(self):
         # generate/generate_stream -> generate_frame calls sample_topk once per codebook.

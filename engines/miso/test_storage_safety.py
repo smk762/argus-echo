@@ -81,6 +81,16 @@ class LocalStorageTest(unittest.TestCase):
             ["generated/a.wav", "generated/notes.tmp-draft", "generated/report.tmp"],
         )
 
+    def test_a_url_names_the_stored_key_with_reserved_characters_encoded(self):
+        """A key with "#", "?", "%" or a space gave a URL that a client resolves to another path (or none), and
+        put() returned the key as given although it stores the normalised one."""
+        key = "generated/50% off? take #1.wav"
+        url = self.storage.put(key, b"RIFF")
+        self.assertEqual(url, "http://x/media/generated/50%25%20off%3F%20take%20%231.wav")
+        self.assertEqual(self.client.get(url.removeprefix("http://x")).content, b"RIFF")
+        self.assertEqual(self.storage.put("generated//./b.wav", b"RIFF"), "http://x/media/generated/b.wav")
+        self.assertEqual(self.storage.url_for("generated/a.wav"), "http://x/media/generated/a.wav")
+
     def test_put_survives_a_delete_pruning_its_directory(self):
         real_makedirs = os.makedirs
         pruned = []
@@ -168,6 +178,7 @@ class S3CredentialsTest(unittest.TestCase):
         with mock.patch.dict("os.environ", env):
             store = srv.S3Storage()
         self.assertEqual(store.url_for("generated/a.wav"), "https://cdn.example/voice/generated/a.wav")
+        self.assertEqual(store.url_for("generated/a b#c.wav"), "https://cdn.example/voice/generated/a%20b%23c.wav")
 
     def test_an_unusable_public_url_is_refused_at_startup(self):
         creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}

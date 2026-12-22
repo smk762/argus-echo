@@ -90,13 +90,19 @@ _CHECK_FINITE_LOGITS = False
 
 
 def sample_topk(logits: torch.Tensor, topk: int, temperature: float):
-    # NaN/Inf (fp16 overflow) compare false, so they survive the top-k mask and
-    # log_softmax returns NaN probabilities. The guard syncs the device, so it stays
-    # off the per-token path unless _CHECK_FINITE_LOGITS is set.
-    if _CHECK_FINITE_LOGITS and not torch.isfinite(logits).all():
-        raise RuntimeError("sample_topk received non-finite logits")
+    # Dividing by 0 gives inf and NaN, and a negative temperature inverts the distribution. The server clamps
+    # temperature to MISO's minimum; this is for any other caller. A Python comparison: no device sync.
+    if not temperature > 0:
+        raise ValueError(f"temperature must be greater than 0; got {temperature!r}")
 
     logits = logits / temperature
+
+    # NaN/Inf (fp16 overflow) compare false, so they survive the top-k mask and
+    # log_softmax returns NaN probabilities. Checked after the division, which can
+    # itself overflow fp16 at a small temperature. The guard syncs the device, so it
+    # stays off the per-token path unless _CHECK_FINITE_LOGITS is set.
+    if _CHECK_FINITE_LOGITS and not torch.isfinite(logits).all():
+        raise RuntimeError("sample_topk received non-finite logits")
 
     # torch.topk raises outside 1..vocab. 0 and negative disable filtering;
     # a k past the codebook size is clamped rather than crashing.

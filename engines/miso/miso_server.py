@@ -127,7 +127,7 @@ import time
 import traceback
 import uuid
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -475,7 +475,8 @@ class LocalStorage(Storage):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
             raise
-        return self.url_for(key)
+        # The URL names the key as it was stored (_path normalises "a//b" and "./a"), not as it was given.
+        return self.url_for(os.path.relpath(path, self.root).replace(os.sep, "/"))
 
     def get(self, key: str) -> bytes:
         with open(self._path(key), "rb") as f:
@@ -513,7 +514,7 @@ class LocalStorage(Storage):
         return True
 
     def url_for(self, key: str) -> str:
-        return f"{self.public_url}/media/{key}"
+        return f"{self.public_url}/media/{quote(key, safe='/')}"
 
 
 class S3Storage(Storage):
@@ -595,7 +596,7 @@ class S3Storage(Storage):
         return True
 
     def url_for(self, key: str) -> str:
-        return f"{self.public_url}/{key}"
+        return f"{self.public_url}/{quote(key, safe='/')}"
 
 
 def _make_storage() -> Storage:

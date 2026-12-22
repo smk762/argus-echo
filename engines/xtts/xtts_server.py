@@ -2653,6 +2653,10 @@ def _delete_clone(companion_id: str) -> int:
             keys.append({"Key": obj["Key"]})
 
     if not keys:
+        # Nothing is stored (removed outside this server, or by a delete that failed after S3 had acted): a cached
+        # prompt must not go on speaking for a clone that is gone.
+        with _clone_cache_lock:
+            _clone_cache.pop(f"{prefix}prompt.pt", None)
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
 
     deleted = 0
