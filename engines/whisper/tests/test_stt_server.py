@@ -629,6 +629,22 @@ def _binds_admin_open(node: ast.AST) -> bool:
         return any(_names_admin_open(target) for target in node.targets)
     if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
         return _names_admin_open(node.target)
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _names_admin_open(node.target)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return any(_names_admin_open(item.optional_vars) for item in node.items if item.optional_vars is not None)
+    if isinstance(node, ast.ExceptHandler):
+        return node.name is not None and node.name == "_admin_open"
+    if isinstance(node, ast.Import):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
@@ -671,6 +687,15 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "for loop": "for _admin_open in []:\n    pass\n",
+    "async for": "async def f():\n    async for _admin_open in []:\n        pass\n",
+    "with optional_vars": "with x() as _admin_open:\n    pass\n",
+    "async with optional_vars": "async def f():\n    async with x() as _admin_open:\n        pass\n",
+    "except handler": "try:\n    pass\nexcept Exception as _admin_open:\n    pass\n",
+    "import": "import _admin_open\n",
+    "import as": "import other as _admin_open\n",
+    "import from": "from m import _admin_open\n",
+    "import from as": "from m import other as _admin_open\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.

@@ -721,6 +721,22 @@ def _binds_admin_open(node: ast.AST) -> bool:
         return any(_names_admin_open(target) for target in node.targets)
     if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
         return _names_admin_open(node.target)
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _names_admin_open(node.target)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return any(_names_admin_open(item.optional_vars) for item in node.items if item.optional_vars is not None)
+    if isinstance(node, ast.ExceptHandler):
+        return node.name is not None and node.name == "_admin_open"
+    if isinstance(node, ast.Import):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
