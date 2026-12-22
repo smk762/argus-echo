@@ -636,6 +636,17 @@ def test_clones_lists_custom_voices_across_pages(xai, client):
     ]
 
 
+def test_clones_refuses_a_list_that_still_has_another_page(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "CLONE_PAGES", 2)
+    xai.routes[("GET", "/v1/custom-voices")] = httpx.Response(
+        200, json={"voices": [{"voice_id": "aaaaaaaa"}], "pagination_token": "more"}
+    )
+    r = client.get("/clones")
+    assert r.status_code == 502
+    assert "incomplete" in r.json()["error"]
+    assert "clones" not in r.json()
+
+
 def test_clone_without_enterprise_is_403_pointing_at_the_console(xai, client):
     xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(403, json={"error": "enterprise only"})
     r = client.post(
