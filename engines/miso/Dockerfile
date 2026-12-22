@@ -61,6 +61,10 @@ EXPOSE 8031
 ENV HOME=/home/echo
 USER echo
 
+# The server listens on loopback unless UVICORN_HOST says otherwise; the admin gate reads it too (admin_bearer's
+# listen_host). A container's port is published by compose, on ECHO_BIND.
+ENV UVICORN_HOST=0.0.0.0
+
 # Invoke the venv interpreter directly rather than `uv run` — the server deps
 # (fastapi/uvicorn/…) are added via `uv pip install` and are NOT in pyproject,
 # so a `uv run` lockfile re-sync could evict them.

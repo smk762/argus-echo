@@ -1,0 +1,46 @@
+"""Which address `python miso_server.py` listens on. Synthesis is unauthenticated, so a server started by hand stays on
+this machine until UVICORN_HOST says otherwise; the image says so itself."""
+
+import os
+import re
+import runpy
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import uvicorn
+
+import miso_server as srv
+
+
+def _started_host(value):
+    """The host the script hands uvicorn with UVICORN_HOST set to *value* (None: unset)."""
+    with mock.patch.dict(os.environ), mock.patch.object(uvicorn, "run") as run:
+        os.environ.pop("UVICORN_HOST", None)
+        if value is not None:
+            os.environ["UVICORN_HOST"] = value
+        runpy.run_path(srv.__file__, run_name="__main__")
+    run.assert_called_once()
+    return run.call_args.kwargs["host"]
+
+
+class ListenHostTest(unittest.TestCase):
+    def test_a_server_started_by_hand_listens_on_loopback_unless_told_otherwise(self):
+        self.assertEqual(_started_host(None), "127.0.0.1")
+        self.assertEqual(_started_host(""), "127.0.0.1")
+        self.assertEqual(_started_host("0.0.0.0"), "0.0.0.0")
+
+    def test_the_admin_gate_still_takes_unset_for_every_interface(self):
+        # The gate opens its development opt-out only for a loopback bind someone asked for.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("UVICORN_HOST", None)
+            self.assertEqual(srv._listen_host(), "0.0.0.0")
+
+    def test_the_image_listens_on_every_interface(self):
+        # On loopback inside a container, the published port would reach nothing.
+        dockerfile = (Path(srv.__file__).parent / "Dockerfile").read_text()
+        self.assertTrue(re.search(r"^ENV UVICORN_HOST=0\.0\.0\.0$", dockerfile, re.M))
+
+
+if __name__ == "__main__":
+    unittest.main()

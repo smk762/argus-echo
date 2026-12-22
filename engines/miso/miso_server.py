@@ -3505,6 +3505,8 @@ async def post_admin_wake():
 if __name__ == "__main__":
     import uvicorn
 
-    # The admin gate reads the same value (_listen_host), so it can't take a wider bind for loopback.
-    uvicorn.run("miso_server:app", host=_listen_host(), port=PORT, log_level="info")
+    # Synthesis is unauthenticated, so a server started by hand listens on this machine only until UVICORN_HOST says
+    # otherwise (the image sets it to 0.0.0.0), as `uvicorn` starts the other engines. _listen_host still takes unset
+    # for every interface: the opt-outs it gates need a loopback bind that was asked for, not assumed.
+    uvicorn.run("miso_server:app", host=os.environ.get("UVICORN_HOST") or "127.0.0.1", port=PORT, log_level="info")
 

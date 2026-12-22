@@ -103,7 +103,7 @@ on for the full 30 s.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
-| `UVICORN_HOST` | `0.0.0.0` | The address the server listens on |
+| `UVICORN_HOST` | `0.0.0.0` in the image | The address the server listens on. Unset (a server started by hand, `run_server.sh`), it is `127.0.0.1`: set it to serve other machines, only on a network you trust, since synthesis is unauthenticated |
 | `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. `ARGUS_PUBLISHED_BIND` is argus-cortex's name for the address you publish a hand-started server on; it is not compose's `ECHO_BIND`, which the guard never reads. Compose passes neither variable and the container listens on every interface, so the opt-out never applies in a container, whatever `ECHO_BIND` is |
 
 ## Idle lifecycle
