@@ -580,18 +580,36 @@ def test_home_env_scan_rejects_bare_and_blank_instructions() -> None:
     assert _is_home_env(f"ENV HOME=/home/{IMAGE_USER}") is True
 
 
+def test_helpers_handle_blank_or_bare_instructions() -> None:
+    # Blank lines and a keyword with no argument must not raise IndexError in the helpers that split them.
+    for blank in ("", "   ", "\t", "USER", "FROM"):
+        assert _users([blank]) == []
+        assert _runs([blank]) == []
+        assert _stage_user([blank]) == "root"
+        assert _final_stage([blank]) == [blank]
+    assert _users(["", "USER echo"]) == ["echo"]
+    assert _stage_user(["FROM x", "USER echo", " "]) == "echo"
+    assert _final_stage(["FROM a", "", "FROM b", "RUN c"]) == ["FROM b", "RUN c"]
+
+
+def _keyword(instruction: str) -> str:
+    """The instruction's keyword, upper-cased; "" for a blank line."""
+    return (instruction.split(None, 1) or [""])[0].upper()
+
+
 def _users(instructions: list[str]) -> list[str]:
+    instructions = [i for i in instructions if len(i.split(None, 1)) == 2]
     return [i.split(None, 1)[1].strip() for i in instructions if i.split(None, 1)[0].upper() == "USER"]
 
 
 def _final_stage(instructions: list[str]) -> list[str]:
     """The instructions of the last build stage: what the shipped image is made of (earlier stages are discarded)."""
-    starts = [n for n, i in enumerate(instructions) if i.split(None, 1)[0].upper() == "FROM"]
+    starts = [n for n, i in enumerate(instructions) if _keyword(i) == "FROM"]
     return instructions[starts[-1] :] if starts else instructions
 
 
 def _runs(instructions: list[str]) -> list[str]:
-    return [i for i in instructions if i.split(None, 1)[0].upper() == "RUN"]
+    return [i for i in instructions if _keyword(i) == "RUN"]
 
 
 def _stage_user(instructions: list[str]) -> str:
@@ -602,9 +620,11 @@ def _stage_user(instructions: list[str]) -> str:
     alias: str | None = None
     for i in instructions:
         parts = i.split(None, 1)
+        if len(parts) < 2:  # blank, or a keyword with no argument: it changes no user
+            continue
         keyword = parts[0].upper()
         if keyword == "FROM":
-            tokens = parts[1].split() if len(parts) > 1 else []
+            tokens = parts[1].split()
             while tokens and tokens[0].startswith("--"):
                 tokens.pop(0)
             base = tokens[0].lower() if tokens else ""
@@ -962,7 +982,7 @@ _PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
 
 def _piped_installers(dockerfile: str) -> list[str]:
     # Dockerfile keywords are case-insensitive: `run curl ... | sh` is a RUN too.
-    return [i for i in _instructions(dockerfile) if i.split(None, 1)[0].upper() == "RUN" and _PIPED_INSTALLER.search(i)]
+    return [i for i in _instructions(dockerfile) if _keyword(i) == "RUN" and _PIPED_INSTALLER.search(i)]
 
 
 def test_no_engine_image_pipes_a_downloaded_installer_into_a_shell() -> None:
