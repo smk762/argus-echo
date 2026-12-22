@@ -1003,6 +1003,54 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert "nlbqfwie" not in gs._read_owners()
 
 
+MASK_TOKEN = "mask-token-0123456789abcdef"
+
+
+def _clone_as_mask(client):
+    return client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {MASK_TOKEN}"},
+    )
+
+
+@pytest.mark.parametrize(("status", "says"), [(204, "was deleted"), (404, "was deleted"), (500, "'nlbqfwie'")])
+def test_a_voice_whose_owner_cannot_be_recorded_is_deleted_at_xai(xai, client, monkeypatch, status, says):
+    # xAI has made the voice when the owners write fails. Left there it is billable, unowned and open to every
+    # consumer's DELETE; a delete that fails too names the voice so the operator can remove it.
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(status)
+
+    def broken_write(owners):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_owners", broken_write)
+    r = _clone_as_mask(client)
+    assert r.status_code == 500 and says in r.json()["error"], r.text
+    assert [req.url.path for req in xai.seen if req.method == "DELETE"] == ["/v1/custom-voices/nlbqfwie"]
+
+
+def test_unreadable_owner_records_refuse_a_clone_before_xai_makes_the_voice(xai, client, monkeypatch):
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    gs.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (gs.DATA_DIR / "owners.json").write_text("{not json")
+    assert _clone_as_mask(client).status_code == 500
+    assert not xai.seen
+
+
+def test_an_id_recorded_as_another_consumers_is_a_409_and_not_deleted(xai, client, monkeypatch):
+    # The record says the voice is theirs: deleting it here could destroy another consumer's voice.
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    gs._write_owners({"nlbqfwie": "agent-composer"})
+    assert _clone_as_mask(client).status_code == 409
+    assert not any(req.method == "DELETE" for req in xai.seen)
+    assert gs._read_owners() == {"nlbqfwie": "agent-composer"}
+
+
 def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
     """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
     owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
