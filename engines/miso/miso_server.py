@@ -145,16 +145,33 @@ _structlog_get_logger = structlog.get_logger
 
 def _call_with_name(fn, args, kwargs):
     # Choose the calling convention from fn's signature, then call it once: a TypeError raised inside fn is a real
-    # error and propagates (never swapped for a fallback logger).
+    # error and propagates (never swapped for a fallback logger). Extra positionals from newer structlog are
+    # dropped; keywords the signature accepts are kept, and only the rest are dropped.
     import inspect
 
     call_args = (args[0],) if args and isinstance(args[0], str) else ()
     try:
-        inspect.signature(fn).bind(*call_args, **kwargs)
+        signature = inspect.signature(fn)
     except ValueError:  # no signature to read (some builtins): pass the keywords as given
-        pass
-    except TypeError:  # fn doesn't take the keywords: forward only the name
-        kwargs = {}
+        return fn(*call_args, **kwargs)
+    try:
+        signature.bind(*call_args, **kwargs)
+    except TypeError:
+        params = signature.parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs = dict(kwargs)
+        else:
+            kwargs = {
+                key: value
+                for key, value in kwargs.items()
+                if key in params
+                and params[key].kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+        try:
+            signature.bind(*call_args, **kwargs)
+        except TypeError:
+            kwargs = {}
     return fn(*call_args, **kwargs)
 
 
@@ -2039,7 +2056,12 @@ def _to_numpy_audio(audio):
     import numpy as np
 
     arr = audio.detach().cpu()
-    return np.asarray(arr.to_dense() if hasattr(arr, "to_dense") else arr, dtype=np.float32).flatten()
+    if hasattr(arr, "to_dense"):
+        arr = arr.to_dense()
+    # NumPy has no bfloat16; Miso's default load dtype is bfloat16, and decode can keep it.
+    if hasattr(arr, "float"):
+        arr = arr.float()
+    return np.asarray(arr, dtype=np.float32).flatten()
 
 
 def _generate_audio(req: SynthesiseRequest, prepared=None):
