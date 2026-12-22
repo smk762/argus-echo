@@ -141,7 +141,7 @@ def test_pin_check_accepts_indented_inline_and_hash_lines(tmp_path, monkeypatch)
         "    # indented comment\n"
         "fastapi==0.110.0  # inline note\n"
         "pydantic==2.7.1 \\\n"
-        "    --hash=sha256:0123456789abcdef\n"
+        "    --hash=sha256:0123456789abcdef\n",
     )
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "ENGINES", tmp_path)
@@ -157,6 +157,8 @@ _REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
 _EDITABLE_REQ = re.compile(r"^(?:-e|--editable)(?:[=\s]+)(?P<req>.+)$", re.IGNORECASE)
 #: ``#egg=name`` (or ``&egg=name``) on a VCS/URL requirement. Not a comment.
 _EGG_NAME = re.compile(r"[#&]egg=(?P<name>[A-Za-z0-9_.-]+)", re.IGNORECASE)
+#: A trailing ``# comment``. ``#`` after whitespace (or at the start) is a comment; a URL fragment is not.
+_TRAILING_COMMENT = re.compile(r"(^|\s+)#.*$")
 #: PEP 508 direct reference on an editable line: the distribution is the name before ``@``.
 _NAME_BEFORE_AT = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*@")
 _BANNED_IMAGE_PACKAGES = frozenset({"orjson", "gradio"})
@@ -176,11 +178,12 @@ def _editable_distribution(line: str) -> str | None:
     match = _EDITABLE_REQ.match(line)
     if not match:
         return None
-    req = match.group("req").strip().strip("\"'")
+    # Strip a trailing ``# comment`` before ``#egg=`` or ``name @ url``. A comment can itself
+    # contain ``#egg=<name>`` (``-e . # see #egg=other``); that is not the installed distribution.
+    # A URL fragment has no whitespace before ``#``, so a real ``#egg=`` survives the strip.
+    req = _TRAILING_COMMENT.sub("", match.group("req")).strip().strip("\"'")
     if egg := _EGG_NAME.search(req):
         return egg.group("name")
-    # A trailing ``# comment`` is not an egg fragment; strip it before looking for ``name @ url``.
-    req = req.split("#", 1)[0].strip().strip("\"'")
     if name_at := _NAME_BEFORE_AT.match(req):
         return name_at.group("name")
     return _UNRESOLVABLE_EDITABLE
@@ -289,9 +292,35 @@ def test_the_constraint_name_scan_sees_editable_installs(tmp_path: Path) -> None
         "-e git+https://host/orjson.git#egg=orjson\n"
         "--editable gradio @ https://example.com/gradio.whl\n"
         "--hash=sha256:deadbeef\n"
-        "--index-url https://pypi.org/simple\n"
+        "--index-url https://pypi.org/simple\n",
     )
     assert _banned_constraint_hits([banned]) == {banned: {"orjson", "gradio"}}
+
+
+def test_editable_egg_fragment_ignores_a_trailing_comment(tmp_path: Path) -> None:
+    # ``#egg=`` inside a trailing comment is not the distribution. Searching the raw line used to
+    # return that comment's name (``-e . # see #egg=other`` → ``other``).
+    for line in (
+        "-e . # see #egg=other",
+        "-e . # see #egg=orjson",
+        "-e . #egg=gradio",
+        "--editable .  # note #egg=orjson&subdirectory=src",
+        '-e "." # see #egg=gradio',
+    ):
+        assert _editable_distribution(line) == _UNRESOLVABLE_EDITABLE, line
+        assert _constraint_names(line) == {_UNRESOLVABLE_EDITABLE}, line
+    for line, name in (
+        ("-e git+https://host/orjson.git#egg=orjson # trailing note", "orjson"),
+        ("-e orjson @ git+https://host/orjson.git # see #egg=gradio", "orjson"),
+        ('-e "gradio @ https://example.com/gradio.whl" # see #egg=orjson', "gradio"),
+        ("-e git+https://host/orjson.git#egg=orjson&subdirectory=src # comment", "orjson"),
+    ):
+        assert _editable_distribution(line) == name, line
+        assert _constraint_names(line) == {name}, line
+    # Same path the image guard uses: a constraints file, not a hand-built requirement string.
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("-e . # see #egg=orjson\n-e gradio @ https://example.com/gradio.whl # see #egg=orjson\n")
+    assert _banned_constraint_hits([constraints]) == {constraints: {"gradio", _UNRESOLVABLE_EDITABLE}}
 
 
 def test_local_editable_installs_without_egg_are_not_dropped(tmp_path: Path) -> None:
@@ -321,7 +350,7 @@ def test_local_editable_installs_without_egg_are_not_dropped(tmp_path: Path) -> 
 def test_the_install_scan_joins_continuation_lines() -> None:
     dockerfile = "RUN --mount=type=cache \\\n    pip install -c /tmp/constraints.txt torch \\\n        torchaudio\n"
     assert _install_commands(dockerfile, "pip install") == [
-        "RUN --mount=type=cache pip install -c /tmp/constraints.txt torch torchaudio"
+        "RUN --mount=type=cache pip install -c /tmp/constraints.txt torch torchaudio",
     ]
 
 
@@ -770,7 +799,7 @@ def test_no_gpu_engine_defines_a_fail_open_admin_bearer() -> None:
     assert _fail_open_admin_lines("def f():\n    _admin_open = None\n")
     assert _fail_open_admin_lines("_admin_closed = bearer('ARGUS_ADMIN_TOKEN', open_when_unset=False)\n") == []
     assert _fail_open_admin_lines(
-        "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n"
+        "async def _require_admin(conn):\n    await bearer('ARGUS_ADMIN_TOKEN', open_when_unset=True)(conn)\n",
     )
     for engine, path in GPU_ADMIN_SERVERS.items():
         hits = _fail_open_admin_lines((ENGINES / path).read_text())
