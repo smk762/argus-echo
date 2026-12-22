@@ -182,6 +182,16 @@ class CloneOwnerTest(_LocalStorageCase):
         self.assertEqual(self.client.get("/clones").json()["clones"], [])
         self.assertNotIn("voice_clones/new-import/prompt.pt", srv._clone_cache)
 
+    def test_a_file_missing_from_storage_is_not_reported_as_another_consumers_clone(self):
+        # 404 on import means "that id is someone else's". LocalStorage raises FileNotFoundError when its directory
+        # goes away under a write: the server's fault, so a 500.
+        gone = FileNotFoundError(2, "No such file or directory", "/data/voice_clones/new-import")
+        with mock.patch.object(self.storage, "put", side_effect=gone):
+            r = self.import_(MASK, "new-import", replace=False)
+        self.assertEqual(r.status_code, 500, r.text)
+        self.own("alice")
+        self.assertEqual(self.import_(COMPOSER, "alice").status_code, 404)
+
     def test_failed_write_on_replace_preserves_existing_clone_and_owner(self):
         self.own("alice")
         key = "voice_clones/alice/prompt.pt"

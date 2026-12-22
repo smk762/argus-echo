@@ -35,6 +35,14 @@
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
   copies.
 
+### Fixed
+
+- XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
+  and every later request ran on them; now `/health` says `error` and the next request loads the model again.
+  A move that dies on a CUDA error other than out-of-memory makes `/health` `503 gpu_error`, as one in synthesis does.
+- Miso's `/clones/import` answers `404` only when another consumer owns the id. A file missing from its storage was
+  also reported as `404`; it is a `500`.
+
 ## [0.4.0] - 2026-12-14
 
 ### Security
