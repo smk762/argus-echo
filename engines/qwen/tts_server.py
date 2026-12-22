@@ -2479,7 +2479,11 @@ def _delete_clone(companion_id: str) -> int:
         for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
             batch = keys[i : i + 1000]
             # A per-key failure is not an exception: it comes back in "Errors".
-            resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
+            try:
+                resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
+            except Exception as exc:
+                failed += [f"{k['Key']}: {exc}" for k in batch]
+                continue
             deleted += len(resp.get("Deleted") or [])
             failed += [f"{e.get('Key')}: {e.get('Code')}" for e in resp.get("Errors") or []]
     finally:
@@ -2487,7 +2491,9 @@ def _delete_clone(companion_id: str) -> int:
             _clone_cache.pop(_clone_key(companion_id), None)
     if failed:
         logger.error("clone_delete_partial", companion_id=companion_id, deleted=deleted, failed=failed)
-        raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
+        err = RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
+        err.deleted = deleted
+        raise err
     return deleted
 
 
