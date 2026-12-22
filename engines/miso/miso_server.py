@@ -189,10 +189,19 @@ def _tolerate_factory(factory):
         return factory
 
     def wrapped(*args, **kwargs):
+        # Bind first so a TypeError raised inside factory is a real error and is not retried. Extra structlog
+        # arguments that the signature rejects go through _call_with_name, which calls factory once.
+        import inspect
+
         try:
+            signature = inspect.signature(factory)
+        except ValueError:  # no signature to read (some builtins)
             return factory(*args, **kwargs)
+        try:
+            signature.bind(*args, **kwargs)
         except TypeError:
             return _call_with_name(factory, args, kwargs)
+        return factory(*args, **kwargs)
 
     wrapped._echo_factory_wrapped = True
     return wrapped
@@ -3201,8 +3210,9 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
-        logger.error("clone_download_error", companion_id=companion_id, error=str(exc))
-        return JSONResponse(status_code=500, content={"error": f"Failed to bundle clone: {exc}"})
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("clone_download_error", request_id=request_id, companion_id=companion_id, error=str(exc))
+        return JSONResponse(status_code=500, content={"error": "Failed to bundle clone", "request_id": request_id})
     return Response(
         content=data, media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{companion_id}.zip"'},

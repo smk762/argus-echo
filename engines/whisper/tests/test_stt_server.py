@@ -246,6 +246,17 @@ class TranscribeTest(EngineTest):
         self.assertEqual(r.status_code, 503)
         self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
 
+    def test_a_backend_factory_that_raises_leaves_error_not_loading(self):
+        def boom():
+            raise RuntimeError("no such device")
+
+        with mock.patch.object(stt_server, "backend_factory", boom):
+            r = self.post()
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
+        self.assertEqual(stt_server.mgr.error, "no such device")
+        self.assertEqual(self.client.get("/health").json()["model_state"], "error")
+
     def test_a_failed_load_is_freed_before_the_retry(self):
         class BrokenOnce(FakeBackend):
             def load(self):
