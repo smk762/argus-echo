@@ -51,7 +51,7 @@ would let that network spend.
 | Route | Grok |
 | --- | --- |
 | `POST /synthesise/stream` | xAI's 16-bit PCM at 24 kHz, sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives |
-| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES`. That limit is one count for the engine, not one per consumer: fetch the WAV soon after the answer, because another consumer's requests can push it out before `GROK_MEDIA_TTL_S` |
+| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. `{name}` is a uuid4 hex (`uuid.uuid4().hex` plus `.wav`). `GET /media/{name}` takes no token: the name is the capability, so anyone who has `audio_url` can fetch the WAV. There is no directory listing. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES`. That limit is one count for the engine, not one per consumer: fetch the WAV soon after the answer, because another consumer's requests can push it out before `GROK_MEDIA_TTL_S` |
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
 | `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
