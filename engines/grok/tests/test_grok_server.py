@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from urllib.parse import quote
@@ -212,6 +213,20 @@ def test_synthesise_gives_up_on_more_audio_than_the_cap_and_stores_nothing(xai, 
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
 
 
+def test_store_wav_refuses_a_name_that_leaves_the_data_dir(tmp_path, monkeypatch):
+    # A caller that passed ../ or an absolute name used to write the WAV outside GROK_DATA_DIR.
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    outside = tmp_path.parent / "escaped.wav"
+    outside.unlink(missing_ok=True)
+    with pytest.raises(gs.PathRefused):
+        gs._store_wav("../escaped.wav", PCM)
+    assert not outside.exists()
+    assert list(tmp_path.iterdir()) == []
+    name = "a" * 32 + ".wav"
+    gs._store_wav(name, PCM)
+    assert (tmp_path / name).is_file()
+
+
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
     (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
@@ -282,6 +297,63 @@ def test_the_daily_character_budget_stops_synthesis_before_xai(xai, client, monk
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
 
 
+def test_processes_sharing_the_data_directory_share_one_budget(xai, client, monkeypatch):
+    # The day's count is documented as one total for every process on GROK_DATA_DIR, but each process checked its
+    # own copy in memory, read from the file once a day: two of them could each spend the whole budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 5)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    day = int(time.time() // 86400)
+    gs._write_spent(day, gs._load_spent(day) + 2)  # another process sends two characters
+    sent = len(xai.seen)
+    r = client.post("/synthesise", json={"text": "a"})
+    assert r.status_code == 429 and "5 used" in r.json()["error"]
+    assert len(xai.seen) == sent  # refused before xAI
+    assert client.get("/health").json()["daily_chars"]["used"] == 5
+
+
+def test_a_refund_gives_back_from_the_shared_count_not_this_process_copy(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    day = int(time.time() // 86400)
+    gs._write_spent(day, 7)  # another process has sent four more
+    gs._refund(3, day)
+    assert gs._load_spent(day) == 4  # not 0: the other process's characters stay counted
+
+
+def test_a_charge_and_a_refund_hold_the_budget_lock(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    held = []
+    real_flock, real_write = gs.fcntl.flock, gs._write_spent
+
+    def flock(fd, op):
+        held.append(("lock", op == gs.fcntl.LOCK_EX))
+        return real_flock(fd, op)
+
+    def write(day, chars):
+        # A second descriptor on the lock file cannot take it while the charge holds it.
+        fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                real_flock(fd, gs.fcntl.LOCK_EX | gs.fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        held.append(("write", chars))
+        return real_write(day, chars)
+
+    monkeypatch.setattr(gs.fcntl, "flock", flock)
+    monkeypatch.setattr(gs, "_write_spent", write)
+    gs._charge(4)
+    gs._refund(1, int(time.time() // 86400))
+    assert held == [("lock", True), ("write", 4), ("lock", True), ("write", 3)]
+    fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR)
+    try:
+        real_flock(fd, gs.fcntl.LOCK_EX | gs.fcntl.LOCK_NB)  # released once the charge is done
+    finally:
+        os.close(fd)
+
+
 def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai, client, monkeypatch):
     monkeypatch.setattr(gs, "DAILY_CHARS", 10)
     xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
@@ -315,6 +387,44 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     xai.routes[("POST", "/v1/tts")] = _tts_ok()
     assert client.post("/synthesise", json={"text": text}).status_code == 200
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
+def test_budget_persist_failure_on_charge_returns_503_without_logging_crash(xai, client, monkeypatch):
+    # When _write_spent raises OSError during _charge, logger.warning must not raise TypeError
+    # from a duplicate event argument; the route must refuse cleanly with 503 before calling xAI.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+
+    def fail_write(_day, _chars):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_spent", fail_write)
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 503
+    assert "GROK_DATA_DIR" in r.json()["error"]
+    assert xai.seen == []
+
+
+def test_budget_persist_failure_on_refund_keeps_charge_and_returns_upstream_error(xai, client, monkeypatch):
+    # When xAI fails after _charge and _refund cannot persist the reduced total, logger.warning
+    # must not raise TypeError; the charge is kept and the upstream 503 error is returned cleanly.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
+    real_write = gs._write_spent
+    calls = 0
+
+    def fail_on_refund(day, chars):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OSError("read-only filesystem")
+        return real_write(day, chars)
+
+    monkeypatch.setattr(gs, "_write_spent", fail_on_refund)
+    r = client.post("/synthesise", json={"text": "hello"})
+    assert r.status_code == 503
+    assert calls == 2
+    assert gs._spent_today() == 5
 
 
 _BUDGET_SCRIPT = """
@@ -917,6 +1027,44 @@ def test_a_failed_owners_write_after_the_upstream_delete_is_cleared_on_retry(xai
     assert client.delete("/clones/gone1234", headers=auth).status_code == 404
 
 
+def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
+    """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
+    owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
+    import threading
+    import time
+
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    barrier = threading.Barrier(2)
+    real_replace = Path.replace
+
+    def slow_replace(self, target):
+        if self.suffix == ".part" or self.name.endswith(".part"):
+            barrier.wait(timeout=5)
+            time.sleep(0.05)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", slow_replace)
+    errors: list[BaseException] = []
+
+    def write(owners):
+        try:
+            gs._write_owners(owners)
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=write, args=({"voice-a": "mask"},))
+    second = threading.Thread(target=write, args=({"voice-b": "composer"},))
+    first.start()
+    second.start()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert errors == []
+    stored = json.loads((tmp_path / "owners.json").read_text())
+    assert stored in ({"voice-a": "mask"}, {"voice-b": "composer"})
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name != "owners.json"]
+    assert leftovers == []
+
+
 def test_clone_refuses_to_reassign_a_voice_owned_by_another_consumer(xai, client, monkeypatch):
     # If xAI returns a voice_id already owned by another consumer, /clone-voice must answer 409 and keep the owner.
     mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
@@ -1048,55 +1196,69 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
     (tmp_path / _MEDIA_STEM).write_bytes(b"RIFF-OK")
     (tmp_path / (_MEDIA_STEM + ".bak")).write_bytes(b"BAK-SECRET")
     (tmp_path / (_MEDIA_STEM + "\n")).write_bytes(b"NL-SECRET")
-    sentinel = tmp_path.parent / f"passwd-{tmp_path.name}"
+    etc_dir = tmp_path.parent / "etc"
+    etc_dir.mkdir(exist_ok=True)
+    sentinel = etc_dir / "passwd"
     sentinel.write_bytes(b"PASSWD-SECRET")
-    assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
-    keys = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
-    for key in keys:
-        response = client.get("/media/" + quote(key, safe=""))
-        assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
-        assert b"BAK-SECRET" not in response.content
-        assert b"NL-SECRET" not in response.content
-        assert b"PASSWD-SECRET" not in response.content
-    # httpx collapses an unencoded "/media/<stem>/../../etc/passwd" to "/etc/passwd"
-    # before send, so client.get never reaches media() and a 404 would pass even if the
-    # handler joined those segments. Percent-encoded dots are not dot-segments; deliver
-    # them as raw ASGI path bytes (one segment, so /media/{name} matches) and require the
-    # handler's body, not the router's.
-    sent: list[dict] = []
-    raw_path = "/media/" + quote(_MEDIA_STEM + "/../../etc/passwd", safe="").replace(".", "%2E")
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.4"},
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": raw_path,
-        "raw_path": raw_path.encode("ascii"),
-        "root_path": "",
-        "query_string": b"",
-        "headers": [],
-        "client": ("127.0.0.1", 1),
-        "server": ("testserver", 80),
-    }
+    try:
+        assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
+        traversal = _MEDIA_STEM + "/../../etc/passwd"
+        keys = (traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+        for key in keys:
+            response = client.get("/media/" + quote(key, safe=""))
+            assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
+            assert b"BAK-SECRET" not in response.content
+            assert b"NL-SECRET" not in response.content
+            assert b"PASSWD-SECRET" not in response.content
 
-    async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        async def _raw_asgi(path: str, raw_path: bytes) -> tuple[int, bytes]:
+            sent: list[dict] = []
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": raw_path,
+                "root_path": "",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 1),
+                "server": ("testserver", 80),
+            }
 
-    async def send(message):
-        sent.append(message)
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def run():
-        await gs.app(scope, receive, send)
+            async def send(message):
+                sent.append(message)
 
-    asyncio.run(run())
-    assert sent[0]["status"] == 404, sent
-    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
-    assert json.loads(body) == {"error": "not found"}
-    assert b"PASSWD-SECRET" not in body
-    assert b"BAK-SECRET" not in body
-    assert b"NL-SECRET" not in body
-    assert xai.seen == []
+            await gs.app(scope, receive, send)
+            body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+            return sent[0]["status"], body
+
+        # ASGI requires scope["path"] to be percent-decoded while raw_path holds the wire bytes.
+        raw_traversal = ("/media/" + quote(traversal, safe="").replace(".", "%2E")).encode("ascii")
+        status, body = asyncio.run(_raw_asgi("/media/" + traversal, raw_traversal))
+        assert status == 404
+        assert b"PASSWD-SECRET" not in body
+
+        # A decoded single-segment dot-segment reaches media() itself and must be refused by the handler.
+        status, body = asyncio.run(_raw_asgi("/media/..", b"/media/%2E%2E"))
+        assert status == 404
+        assert json.loads(body) == {"error": "not found"}
+
+        # Exercise media() directly with the decoded traversal targeting the real sentinel at tmp_path.parent/etc/passwd.
+        direct = asyncio.run(gs.media(traversal))
+        assert direct.status_code == 404
+        assert json.loads(direct.body) == {"error": "not found"}
+        assert b"PASSWD-SECRET" not in direct.body
+        assert b"BAK-SECRET" not in direct.body
+        assert b"NL-SECRET" not in direct.body
+        assert xai.seen == []
+    finally:
+        sentinel.unlink(missing_ok=True)
 
 
 def test_media_does_not_follow_a_symlink_outside_the_media_dir(xai, client, tmp_path):

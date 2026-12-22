@@ -127,7 +127,7 @@ import time
 import traceback
 import uuid
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -145,16 +145,33 @@ _structlog_get_logger = structlog.get_logger
 
 def _call_with_name(fn, args, kwargs):
     # Choose the calling convention from fn's signature, then call it once: a TypeError raised inside fn is a real
-    # error and propagates (never swapped for a fallback logger).
+    # error and propagates (never swapped for a fallback logger). Extra positionals from newer structlog are
+    # dropped; keywords the signature accepts are kept, and only the rest are dropped.
     import inspect
 
     call_args = (args[0],) if args and isinstance(args[0], str) else ()
     try:
-        inspect.signature(fn).bind(*call_args, **kwargs)
+        signature = inspect.signature(fn)
     except ValueError:  # no signature to read (some builtins): pass the keywords as given
-        pass
-    except TypeError:  # fn doesn't take the keywords: forward only the name
-        kwargs = {}
+        return fn(*call_args, **kwargs)
+    try:
+        signature.bind(*call_args, **kwargs)
+    except TypeError:
+        params = signature.parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs = dict(kwargs)
+        else:
+            kwargs = {
+                key: value
+                for key, value in kwargs.items()
+                if key in params
+                and params[key].kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+        try:
+            signature.bind(*call_args, **kwargs)
+        except TypeError:
+            kwargs = {}
     return fn(*call_args, **kwargs)
 
 
@@ -388,11 +405,19 @@ STORAGE_BACKEND = os.getenv("MISO_STORAGE_BACKEND", "local").strip().lower()
 DATA_DIR = os.path.abspath(os.getenv("MISO_DATA_DIR", os.path.join(os.getcwd(), "miso-data")))
 
 
+def _bind_host() -> str:
+    """The address the script listens on: this machine only unless UVICORN_HOST says otherwise."""
+    return os.environ.get("UVICORN_HOST", "").strip() or "127.0.0.1"
+
+
 def _default_public_url() -> str:
     explicit = os.getenv("MISO_PUBLIC_URL", "").strip().rstrip("/")
     if explicit:
         return explicit
     host = os.getenv("MISO_PUBLIC_HOST", "").strip()
+    if not host and is_loopback_host(_bind_host()):
+        # The hostname's address (a LAN one, or Debian's 127.0.1.1) isn't one this server answers on.
+        host = f"[{_bind_host()}]" if ":" in _bind_host() else _bind_host()
     if not host:
         try:
             host = socket.gethostbyname(socket.gethostname())
@@ -475,7 +500,8 @@ class LocalStorage(Storage):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
             raise
-        return self.url_for(key)
+        # The URL names the key as it was stored (_path normalises "a//b" and "./a"), not as it was given.
+        return self.url_for(os.path.relpath(path, self.root).replace(os.sep, "/"))
 
     def get(self, key: str) -> bytes:
         with open(self._path(key), "rb") as f:
@@ -513,7 +539,7 @@ class LocalStorage(Storage):
         return True
 
     def url_for(self, key: str) -> str:
-        return f"{self.public_url}/media/{key}"
+        return f"{self.public_url}/media/{quote(key, safe='/')}"
 
 
 class S3Storage(Storage):
@@ -595,7 +621,7 @@ class S3Storage(Storage):
         return True
 
     def url_for(self, key: str) -> str:
-        return f"{self.public_url}/{key}"
+        return f"{self.public_url}/{quote(key, safe='/')}"
 
 
 def _make_storage() -> Storage:
@@ -1623,19 +1649,43 @@ def _fit_context(base: list, extra: list, text: str, speaker: int, max_audio_ms:
     return base + kept
 
 
-def _resolve_context(req):
+# _resolve_context()'s caller when nobody's bearer is being checked (tests, internal callers).
+_ANY_CALLER = object()
+
+
+def _load_clone_for(clone_id: str, consumer):
+    """A clone's (prompt, meta.json) for a synthesis caller: the owner check and the load, as one step under the
+    clone's write lock. /clone-voice and /clones/import hold that lock while they write the prompt, its owner and
+    the cache entry, so the prompt returned here is the one whose owner was checked. The route's earlier
+    _clone_refused() answers before the model loads, but a clone re-created or imported after it has a new owner.
+    Refused as a missing clone is (docs/api.md#clone-owners)."""
+    companion_id = _clone_prompt_key(clone_id).split("/")[1]
+    with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+            raise ValueError(f"Voice clone not found: {clone_id}")
+        return _load_clone(clone_id), _load_clone_meta(clone_id)
+
+
+def _resolve_context(req, consumer=_ANY_CALLER):
     """Return (speaker_id, context, voice_meta) for a synthesis request.
 
     With a voice_clone_id we build a one-shot conditioning Segment from the
     stored reference (audio + transcript); otherwise context is empty and we use
     the requested/default integer speaker. voice_meta is the clone's meta.json
     (or {}) so callers can apply per-voice sampling defaults such as temperature.
+
+    *consumer* is the caller's ECHO_CLONE_TOKENS name (None for no bearer): an owned clone is loaded only for its
+    owner, checked as the prompt is read (_load_clone_for).
     """
     from generator import Segment
 
     clone_id = getattr(req, "voice_clone_id", None)
     if clone_id:
-        prompt = _load_clone(clone_id)
+        if consumer is _ANY_CALLER:
+            prompt, voice_meta = _load_clone(clone_id), None
+        else:
+            prompt, voice_meta = _load_clone_for(clone_id, consumer)
         import torch
 
         ref_audio = prompt["ref_audio"]
@@ -1644,7 +1694,9 @@ def _resolve_context(req):
         ref_audio = ref_audio.to(torch.float32).flatten()
         speaker = int(prompt.get("speaker", DEFAULT_SPEAKER))
         ref_text = prompt.get("ref_text", "") or ""
-        return speaker, [Segment(speaker=speaker, text=ref_text, audio=ref_audio)], _load_clone_meta(clone_id)
+        if voice_meta is None:
+            voice_meta = _load_clone_meta(clone_id)
+        return speaker, [Segment(speaker=speaker, text=ref_text, audio=ref_audio)], voice_meta
 
     speaker = DEFAULT_SPEAKER
     raw_spk = getattr(req, "speaker", None)
@@ -1658,12 +1710,13 @@ def _resolve_context(req):
     return speaker, [], {}
 
 
-def _prepare_generation(req):
+def _prepare_generation(req, consumer=_ANY_CALLER):
     """Resolve speaker, context, temperature/top-k and the length budget.
 
     Returns (speaker, context, temperature, topk, max_audio_ms). Raises
-    ValueError (→ 422) for a bad clone, speaker or request context."""
-    speaker, context, voice_meta = _resolve_context(req)
+    ValueError (→ 422) for a bad clone, speaker or request context, and for an
+    owned clone when *consumer* (the routes pass the caller's) is not its owner."""
+    speaker, context, voice_meta = _resolve_context(req, consumer)
     temperature, topk = _sampling_params(req, voice_meta)
     max_audio_ms = _max_audio_ms_for(req.text)
     extra = _request_context_segments(req, speaker)
@@ -2038,7 +2091,12 @@ def _to_numpy_audio(audio):
     import numpy as np
 
     arr = audio.detach().cpu()
-    return np.asarray(arr.to_dense() if hasattr(arr, "to_dense") else arr, dtype=np.float32).flatten()
+    if hasattr(arr, "to_dense"):
+        arr = arr.to_dense()
+    # NumPy has no bfloat16; Miso's default load dtype is bfloat16, and decode can keep it.
+    if hasattr(arr, "float"):
+        arr = arr.float()
+    return np.asarray(arr, dtype=np.float32).flatten()
 
 
 def _generate_audio(req: SynthesiseRequest, prepared=None):
@@ -2183,7 +2241,7 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
         t0 = time.monotonic()
         try:
             # Clone/meta storage I/O happens before taking the single-GPU lock.
-            prepared = await asyncio.to_thread(_prepare_generation, req)
+            prepared = await asyncio.to_thread(_prepare_generation, req, _bearer_consumer(auth))
             if not await _mgr.acquire_gen(job_id, "synthesise", voice_clone_id=req.voice_clone_id):
                 return _busy_response()
             fut = _mgr.run_locked(_generate_audio, req, prepared)
@@ -2240,6 +2298,22 @@ class StreamAborted(RuntimeError):
     """A /synthesise/stream body that ended before the utterance was complete."""
 
 
+class _PCMStreamResponse(StreamingResponse):
+    """A stream that sets *stop* however the response ends: finished, failed, cancelled, or before its body was
+    iterated at all (the client gone while the headers went out). The body generator's own ``finally`` never runs
+    in that last case, and without *stop* the producer would hold the GPU lock for the stall timeout."""
+
+    def __init__(self, content, stop: threading.Event, **kwargs):
+        super().__init__(content, **kwargs)
+        self._stop = stop
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stop.set()
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM (pcm_f32le) with low first-byte latency.
@@ -2286,7 +2360,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # Resolve clone/speaker/sampling up front so a bad voice_clone_id or speaker
         # is a 422, not a 200 with an empty body.
         try:
-            prepared = await asyncio.to_thread(_prepare_generation, req)
+            prepared = await asyncio.to_thread(_prepare_generation, req, _bearer_consumer(auth))
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
         except Exception as exc:  # clone storage I/O, model unloaded mid-request
@@ -2394,8 +2468,9 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             # No awaits here: under a disconnect they would be cancelled again.
             stop.set()
 
-    return StreamingResponse(
+    return _PCMStreamResponse(
         body_iter(),
+        stop,
         media_type="application/octet-stream",
         headers={
             "X-Sample-Rate": str(SAMPLE_RATE),
@@ -2939,18 +3014,38 @@ def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
 
 
 def _delete_clone_objects(cid: str) -> bool:
+    """Delete every object of a clone. Hold ``_clone_write_lock(cid)``.
+
+    ``prompt.pt`` goes first and ``meta.json`` last, and ``meta.json`` stays if anything else could not be deleted:
+    it holds the owner, and a prompt left behind without it would be an unowned clone, open to every caller. A
+    delete that fails raises (the route answers 500), so a clone that is still partly stored is never reported as
+    deleted; the next delete finishes it. The cache entry goes either way."""
     prefix = f"voice_clones/{cid}/"
     keys = [k for k in _storage.list_keys(prefix) if k.startswith(prefix)]
     if not keys:
         return False
 
+    prompt_key, meta_key = _clone_prompt_key(cid), f"{prefix}meta.json"
+    keys.sort(key=lambda k: (k == meta_key, k != prompt_key, k))
     removed = 0
-    for key in keys:
-        if _storage.delete(key):
-            removed += 1
-        _clone_cache.pop(key, None)
-
-    _clone_cache.pop(_clone_prompt_key(cid), None)
+    failed: list[str] = []
+    try:
+        for key in keys:
+            if key == meta_key and failed:
+                failed.append(f"{key}: kept, it records the owner")
+                break
+            try:
+                if _storage.delete(key):
+                    removed += 1
+            except Exception as exc:
+                failed.append(f"{key}: {exc}")
+    finally:
+        for key in keys:
+            _clone_cache.pop(key, None)
+        _clone_cache.pop(prompt_key, None)
+    if failed:
+        logger.error("clone_delete_partial", companion_id=cid, deleted=removed, failed=failed)
+        raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
     logger.info("voice_deleted", companion_id=cid, keys=keys)
     return removed > 0
 
@@ -3122,6 +3217,10 @@ class CloneExistsError(Exception):
     """The import's target companion_id already has a clone (and replace was not set)."""
 
 
+class CloneOwnedByOtherError(Exception):
+    """The import's target companion_id is another consumer's clone. Answered as a missing clone is (404)."""
+
+
 def _import_clone(
     zip_bytes: bytes, companion_override: str, name_override: str, replace: bool = False, owner: str | None = None
 ) -> dict:
@@ -3130,7 +3229,7 @@ def _import_clone(
     The target id comes from the override, else the archive's own metadata, so
     an existing clone under it is never replaced unless ``replace`` is true
     (``CloneExistsError`` otherwise), as on the XTTS engine, and never when
-    another consumer owns it (``FileNotFoundError``, whatever ``replace`` says). An archive holding
+    another consumer owns it (``CloneOwnedByOtherError``, whatever ``replace`` says). An archive holding
     only a legacy prompt.pt is refused unread: uploaded bytes never reach
     torch.load or any other unpickler."""
     import torch
@@ -3224,7 +3323,7 @@ def _import_clone(
     }
     with _clone_write_lock(companion_id):
         if _owned_by_another(companion_id, owner):
-            raise FileNotFoundError(f"Voice clone not found: {companion_id}")
+            raise CloneOwnedByOtherError(f"Voice clone not found: {companion_id}")
         if not replace and _storage.exists(s3_key):
             raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
         _store_clone_objects(companion_id, s3_key, buf.getvalue(), meta, prompt)
@@ -3251,7 +3350,7 @@ async def import_clone(
         meta = await asyncio.to_thread(_import_clone, data, companion_id, voice_name, replace, owner=consumer)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
-    except FileNotFoundError as exc:  # another consumer's clone
+    except CloneOwnedByOtherError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
@@ -3467,6 +3566,8 @@ async def post_admin_wake():
 if __name__ == "__main__":
     import uvicorn
 
-    # The admin gate reads the same value (_listen_host), so it can't take a wider bind for loopback.
-    uvicorn.run("miso_server:app", host=_listen_host(), port=PORT, log_level="info")
+    # Synthesis is unauthenticated, so a server started by hand listens on this machine only until UVICORN_HOST says
+    # otherwise (the image sets it to 0.0.0.0), as `uvicorn` starts the other engines. _listen_host still takes unset
+    # for every interface: the opt-outs it gates need a loopback bind that was asked for, not assumed.
+    uvicorn.run("miso_server:app", host=_bind_host(), port=PORT, log_level="info")
 

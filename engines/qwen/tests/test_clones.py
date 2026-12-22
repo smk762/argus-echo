@@ -434,6 +434,16 @@ class DownloadDeleteTests(_Base):
         self.assertEqual(sorted(self.s3.objects), ["voice_clones/alice2/prompt.pt"])  # the prefix is exact
         self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
 
+    def test_deleting_a_clone_that_is_already_gone_still_evicts_its_cached_prompt(self):
+        # The objects were removed without this server's delete (a lifecycle rule, another process). The 404 used to
+        # be raised before the eviction, so synthesis went on using the cached prompt of a clone that was gone.
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+        self.s3.objects.clear()
+        self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+        self.assertEqual(self.client.delete("/clones/alice").status_code, 404)
+        self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+
     def test_partial_delete_is_500(self):
         self.store("alice", [icl_item()], {"name": "Alice"})
         self.s3.refuse_delete.add("voice_clones/alice/meta.json")
@@ -818,6 +828,29 @@ class CloneVoiceMetaTests(_Base):
         self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
         self.assertIs(tts_server._clone_cache[key], cached)
         self.assertTrue(tts_server._load_prompt(self.s3.objects[key])[0].x_vector_only_mode)
+
+    def test_meta_write_that_commits_then_fails_is_rolled_back_on_replace(self):
+        # A timeout after S3 stored the new meta.json must not leave meta describing a prompt.pt that was never replaced.
+        self.store("carol", [xvec_item()], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"})
+        key = "voice_clones/carol/prompt.pt"
+        before_prompt = self.s3.objects[key]
+        before_meta = self.s3.objects["voice_clones/carol/meta.json"]
+        real_put = tts_server._put_meta
+
+        def commit_then_fail(companion_id, meta):
+            real_put(companion_id, meta)
+            raise RuntimeError("meta write timed out")
+
+        client = TestClient(tts_server.app, raise_server_exceptions=False)
+        with mock.patch.object(tts_server, "_put_meta", side_effect=commit_then_fail):
+            r = client.post(
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "New Carol", "replace": "true"},
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
 
     def test_failed_prompt_upload_rolls_back_meta_on_new_clone(self):
         real_put = self.s3.put_object
