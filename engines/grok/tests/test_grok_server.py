@@ -1189,3 +1189,15 @@ def test_media_does_not_open_a_resolved_path_outside_the_media_dir(xai, client, 
     assert response.status_code == 404
     assert b"OUTSIDE-SECRET" not in response.content
     assert secret.read_bytes() == b"OUTSIDE-SECRET"
+
+
+def test_store_wav_refuses_path_traversal_and_unsafe_names(xai, tmp_path):
+    assert tmp_path == gs.DATA_DIR
+    escaped = tmp_path.parent / f"escape-{tmp_path.name}.wav"
+    for bad in (f"../{escaped.name}", "sub/nested.wav", "../.part", "not-hex.wav", _MEDIA_STEM + "\n"):
+        with pytest.raises(gs.PathRefused):
+            gs._store_wav(bad, b"\x00\x00")
+    assert not escaped.exists()
+    gs._store_wav(_MEDIA_STEM, b"\x00\x00")
+    assert (tmp_path / _MEDIA_STEM).is_file()
+    assert not (tmp_path / f".{_MEDIA_STEM}.part").exists()
