@@ -284,3 +284,41 @@ class CloneOwnerTest(_LocalStorageCase):
         self.assertEqual(prompt["ref_text"], "hi")
         with self.assertRaisesRegex(ValueError, "Voice clone not found: alice"):
             srv._load_clone_for("alice", None)
+
+    def test_a_delete_that_fails_half_way_is_an_error_and_keeps_the_owner(self):
+        # A failed object delete used to be skipped and the clone reported deleted. With meta.json gone and prompt.pt
+        # left, the clone had no owner, so any caller could download, replace or speak in it.
+        self.own("alice")
+        srv._load_clone("alice")
+        client = TestClient(srv.app, raise_server_exceptions=False)
+        real_delete, real_list = self.storage.delete, self.storage.list_keys
+
+        def delete(key):
+            if key.endswith("prompt.pt"):
+                raise OSError("device busy")
+            return real_delete(key)
+
+        with (
+            mock.patch.object(self.storage, "delete", delete),
+            # meta.json listed first, as a walk may give it: the order of the listing must not decide what survives
+            mock.patch.object(self.storage, "list_keys", lambda prefix: sorted(real_list(prefix))),
+        ):
+            r = client.delete("/clones/alice", headers=self.auth(MASK))
+        self.assertEqual(r.status_code, 500, r.text)
+        self.assertIn("not deleted", r.json()["error"])
+        self.assertEqual(self.meta()["owner"], "argus-mask")
+        self.assertIn("voice_clones/alice/prompt.pt", self.stored())
+        self.assertNotIn("voice_clones/alice/prompt.pt", srv._clone_cache)
+        self.assertEqual(self.download(COMPOSER).status_code, 404)
+        # The owner's next delete finishes it.
+        self.assertEqual(self.delete(MASK).status_code, 200)
+        self.assertEqual(self.stored(), {})
+        self.assertEqual(self.delete(MASK).status_code, 404)
+
+    def test_a_delete_removes_the_owner_record_last(self):
+        self.own("alice")
+        order = []
+        real_delete = self.storage.delete
+        with mock.patch.object(self.storage, "delete", lambda key: order.append(key) or real_delete(key)):
+            self.assertEqual(self.delete(MASK).status_code, 200)
+        self.assertEqual(order, ["voice_clones/alice/prompt.pt", "voice_clones/alice/meta.json"])

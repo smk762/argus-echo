@@ -127,7 +127,7 @@ import time
 import traceback
 import uuid
 import zipfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -475,7 +475,8 @@ class LocalStorage(Storage):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
             raise
-        return self.url_for(key)
+        # The URL names the key as it was stored (_path normalises "a//b" and "./a"), not as it was given.
+        return self.url_for(os.path.relpath(path, self.root).replace(os.sep, "/"))
 
     def get(self, key: str) -> bytes:
         with open(self._path(key), "rb") as f:
@@ -513,7 +514,7 @@ class LocalStorage(Storage):
         return True
 
     def url_for(self, key: str) -> str:
-        return f"{self.public_url}/media/{key}"
+        return f"{self.public_url}/media/{quote(key, safe='/')}"
 
 
 class S3Storage(Storage):
@@ -595,7 +596,7 @@ class S3Storage(Storage):
         return True
 
     def url_for(self, key: str) -> str:
-        return f"{self.public_url}/{key}"
+        return f"{self.public_url}/{quote(key, safe='/')}"
 
 
 def _make_storage() -> Storage:
@@ -2267,6 +2268,22 @@ class StreamAborted(RuntimeError):
     """A /synthesise/stream body that ended before the utterance was complete."""
 
 
+class _PCMStreamResponse(StreamingResponse):
+    """A stream that sets *stop* however the response ends: finished, failed, cancelled, or before its body was
+    iterated at all (the client gone while the headers went out). The body generator's own ``finally`` never runs
+    in that last case, and without *stop* the producer would hold the GPU lock for the stall timeout."""
+
+    def __init__(self, content, stop: threading.Event, **kwargs):
+        super().__init__(content, **kwargs)
+        self._stop = stop
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stop.set()
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM (pcm_f32le) with low first-byte latency.
@@ -2421,8 +2438,9 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             # No awaits here: under a disconnect they would be cancelled again.
             stop.set()
 
-    return StreamingResponse(
+    return _PCMStreamResponse(
         body_iter(),
+        stop,
         media_type="application/octet-stream",
         headers={
             "X-Sample-Rate": str(SAMPLE_RATE),
@@ -2966,18 +2984,38 @@ def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
 
 
 def _delete_clone_objects(cid: str) -> bool:
+    """Delete every object of a clone. Hold ``_clone_write_lock(cid)``.
+
+    ``prompt.pt`` goes first and ``meta.json`` last, and ``meta.json`` stays if anything else could not be deleted:
+    it holds the owner, and a prompt left behind without it would be an unowned clone, open to every caller. A
+    delete that fails raises (the route answers 500), so a clone that is still partly stored is never reported as
+    deleted; the next delete finishes it. The cache entry goes either way."""
     prefix = f"voice_clones/{cid}/"
     keys = [k for k in _storage.list_keys(prefix) if k.startswith(prefix)]
     if not keys:
         return False
 
+    prompt_key, meta_key = _clone_prompt_key(cid), f"{prefix}meta.json"
+    keys.sort(key=lambda k: (k == meta_key, k != prompt_key, k))
     removed = 0
-    for key in keys:
-        if _storage.delete(key):
-            removed += 1
-        _clone_cache.pop(key, None)
-
-    _clone_cache.pop(_clone_prompt_key(cid), None)
+    failed: list[str] = []
+    try:
+        for key in keys:
+            if key == meta_key and failed:
+                failed.append(f"{key}: kept, it records the owner")
+                break
+            try:
+                if _storage.delete(key):
+                    removed += 1
+            except Exception as exc:
+                failed.append(f"{key}: {exc}")
+    finally:
+        for key in keys:
+            _clone_cache.pop(key, None)
+        _clone_cache.pop(prompt_key, None)
+    if failed:
+        logger.error("clone_delete_partial", companion_id=cid, deleted=removed, failed=failed)
+        raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
     logger.info("voice_deleted", companion_id=cid, keys=keys)
     return removed > 0
 

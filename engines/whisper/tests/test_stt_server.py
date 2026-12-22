@@ -799,6 +799,8 @@ class StreamTest(EngineTest):
             ws.send_text(json.dumps({"type": "end"}))
             msgs = self.collect(ws, {"final"})
         self.assertEqual(msgs[-1]["type"], "final")
+        self.assertEqual(self.backend.calls[0]["n"], 13 * stt_server.VAD_FRAME)
+        self.assertEqual(msgs[-1]["end"], round(13 * stt_server.VAD_FRAME / stt_server.SAMPLE_RATE, 3))
 
     def test_silence_only_sends_nothing_and_loads_nothing(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:

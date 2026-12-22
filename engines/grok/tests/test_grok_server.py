@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import wave
 from pathlib import Path
 from urllib.parse import quote
@@ -280,6 +281,63 @@ def test_the_daily_character_budget_stops_synthesis_before_xai(xai, client, monk
         assert 0 < int(r.headers["retry-after"]) <= 86401
     assert len(xai.seen) == sent, "a refused request reached xAI"
     assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_processes_sharing_the_data_directory_share_one_budget(xai, client, monkeypatch):
+    # The day's count is documented as one total for every process on GROK_DATA_DIR, but each process checked its
+    # own copy in memory, read from the file once a day: two of them could each spend the whole budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 5)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    day = int(time.time() // 86400)
+    gs._write_spent(day, gs._load_spent(day) + 2)  # another process sends two characters
+    sent = len(xai.seen)
+    r = client.post("/synthesise", json={"text": "a"})
+    assert r.status_code == 429 and "5 used" in r.json()["error"]
+    assert len(xai.seen) == sent  # refused before xAI
+    assert client.get("/health").json()["daily_chars"]["used"] == 5
+
+
+def test_a_refund_gives_back_from_the_shared_count_not_this_process_copy(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    day = int(time.time() // 86400)
+    gs._write_spent(day, 7)  # another process has sent four more
+    gs._refund(3, day)
+    assert gs._load_spent(day) == 4  # not 0: the other process's characters stay counted
+
+
+def test_a_charge_and_a_refund_hold_the_budget_lock(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    held = []
+    real_flock, real_write = gs.fcntl.flock, gs._write_spent
+
+    def flock(fd, op):
+        held.append(("lock", op == gs.fcntl.LOCK_EX))
+        return real_flock(fd, op)
+
+    def write(day, chars):
+        # A second descriptor on the lock file cannot take it while the charge holds it.
+        fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                real_flock(fd, gs.fcntl.LOCK_EX | gs.fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        held.append(("write", chars))
+        return real_write(day, chars)
+
+    monkeypatch.setattr(gs.fcntl, "flock", flock)
+    monkeypatch.setattr(gs, "_write_spent", write)
+    gs._charge(4)
+    gs._refund(1, int(time.time() // 86400))
+    assert held == [("lock", True), ("write", 4), ("lock", True), ("write", 3)]
+    fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR)
+    try:
+        real_flock(fd, gs.fcntl.LOCK_EX | gs.fcntl.LOCK_NB)  # released once the charge is done
+    finally:
+        os.close(fd)
 
 
 def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai, client, monkeypatch):
@@ -891,6 +949,82 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {mask}"}).status_code == 200
     # Deleted: the owner record goes with it.
     assert "nlbqfwie" not in gs._read_owners()
+
+
+def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
+    """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
+    owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
+    import threading
+    import time
+
+    monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
+    barrier = threading.Barrier(2)
+    real_replace = Path.replace
+
+    def slow_replace(self, target):
+        if self.suffix == ".part" or self.name.endswith(".part"):
+            barrier.wait(timeout=5)
+            time.sleep(0.05)
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", slow_replace)
+    errors: list[BaseException] = []
+
+    def write(owners):
+        try:
+            gs._write_owners(owners)
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=write, args=({"voice-a": "mask"},))
+    second = threading.Thread(target=write, args=({"voice-b": "composer"},))
+    first.start()
+    second.start()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert errors == []
+    stored = json.loads((tmp_path / "owners.json").read_text())
+    assert stored in ({"voice-a": "mask"}, {"voice-b": "composer"})
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name != "owners.json"]
+    assert leftovers == []
+
+
+def test_clone_refuses_to_reassign_a_voice_owned_by_another_consumer(xai, client, monkeypatch):
+    # If xAI returns a voice_id already owned by another consumer, /clone-voice must answer 409 and keep the owner.
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    first = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert first.status_code == 201
+    assert gs._read_owners()["nlbqfwie"] == "argus-mask"
+
+    # A different consumer getting the same voice_id back is refused with 409 and does not take ownership.
+    conflict = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {composer}"},
+    )
+    assert conflict.status_code == 409
+    assert "argus-mask" not in conflict.text
+    assert gs._read_owners()["nlbqfwie"] == "argus-mask"
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+
+    # The existing owner can still re-bind the voice_id.
+    same = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert same.status_code == 201
+    assert gs._read_owners()["nlbqfwie"] == "argus-mask"
 
 
 # ── voice ids and stored media names ─────────────────────────────────────────
