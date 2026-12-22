@@ -30,6 +30,18 @@ class ListenHostTest(unittest.TestCase):
         self.assertEqual(_started_host(""), "127.0.0.1")
         self.assertEqual(_started_host("0.0.0.0"), "0.0.0.0")
 
+    def test_the_default_audio_url_names_an_address_the_server_answers_on(self):
+        # Bound to loopback, the hostname's address (a LAN one, or Debian's 127.0.1.1) refuses the connection.
+        cases = ((None, "127.0.0.1"), ("127.0.0.1", "127.0.0.1"), ("::1", "[::1]"), ("0.0.0.0", "192.0.2.7"))
+        for bind, host in cases:
+            with self.subTest(bind=bind), mock.patch.dict(os.environ):
+                for name in ("UVICORN_HOST", "MISO_PUBLIC_URL", "MISO_PUBLIC_HOST"):
+                    os.environ.pop(name, None)
+                if bind:
+                    os.environ["UVICORN_HOST"] = bind
+                with mock.patch.object(srv.socket, "gethostbyname", return_value="192.0.2.7"):
+                    self.assertEqual(srv._default_public_url(), f"http://{host}:{srv.PORT}")
+
     def test_the_admin_gate_still_takes_unset_for_every_interface(self):
         # The gate opens its development opt-out only for a loopback bind someone asked for.
         with mock.patch.dict(os.environ):
