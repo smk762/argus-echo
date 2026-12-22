@@ -1132,6 +1132,8 @@ async def list_clones():
         token = data.get("pagination_token")
         if not token:
             break
+    if token:
+        raise ApiError(502, "xAI's /custom-voices list is incomplete: more pages remain")
     return {"clones": clones}
 
 
