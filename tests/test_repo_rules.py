@@ -229,7 +229,7 @@ def test_the_constraint_name_scan_sees_editable_installs(tmp_path: Path) -> None
         "--hash=sha256:abc",
         "--hash sha256:abc",
         "# -e git+https://host/orjson.git#egg=orjson",
-        "-e git+https://host/torch.git  # not a banned distribution",
+        "-r other-requirements.txt  # -e git+https://host/torch.git",
     ):
         assert _constraint_names(line) == set(), line
     # A comment that names a banned distribution is not an install of it.
