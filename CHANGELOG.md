@@ -87,8 +87,10 @@
   `Authorization: Bearer <token>` with a token from `ECHO_CLONE_TOKENS` (`consumer:token` pairs), answer `401`
   without one, and are closed (`503`) while none is configured unless `ECHO_CLONE_INSECURE=1`. The engine logs the
   consumer's name on each call (never the token) and records it as the clone's `owner` in `meta.json` on create
-  and import; ownership is not yet enforced on download or delete. `GET /clones`, `/speakers`, `/analyze-clips`
-  and synthesis are unchanged. **Migration:**
+  and import. An owned clone answers `404` to every other caller on `GET /clones/{id}/download`,
+  `DELETE /clones/{id}`, `/clone-voice` under its id and `/clones/import` onto it. `GET /clones`, `/speakers`,
+  `/analyze-clips` and synthesis are unchanged.
+  **Migration:**
   1. Generate one token per consumer (`openssl rand -hex 32`) and set
      `ECHO_CLONE_TOKENS=argus-mask:<token-a>,agent-composer:<token-b>` in `.env` or the suite file.
   2. argus-mask (Voices page) and agent-composer (`rag-chat` `/api/voice/clones*` and its `/clone-voice` proxy)
