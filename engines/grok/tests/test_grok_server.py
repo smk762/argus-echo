@@ -1120,55 +1120,69 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
     (tmp_path / _MEDIA_STEM).write_bytes(b"RIFF-OK")
     (tmp_path / (_MEDIA_STEM + ".bak")).write_bytes(b"BAK-SECRET")
     (tmp_path / (_MEDIA_STEM + "\n")).write_bytes(b"NL-SECRET")
-    sentinel = tmp_path.parent / f"passwd-{tmp_path.name}"
+    etc_dir = tmp_path.parent / "etc"
+    etc_dir.mkdir(exist_ok=True)
+    sentinel = etc_dir / "passwd"
     sentinel.write_bytes(b"PASSWD-SECRET")
-    assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
-    keys = (_MEDIA_STEM + "/../../etc/passwd", _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
-    for key in keys:
-        response = client.get("/media/" + quote(key, safe=""))
-        assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
-        assert b"BAK-SECRET" not in response.content
-        assert b"NL-SECRET" not in response.content
-        assert b"PASSWD-SECRET" not in response.content
-    # httpx collapses an unencoded "/media/<stem>/../../etc/passwd" to "/etc/passwd"
-    # before send, so client.get never reaches media() and a 404 would pass even if the
-    # handler joined those segments. Percent-encoded dots are not dot-segments; deliver
-    # them as raw ASGI path bytes (one segment, so /media/{name} matches) and require the
-    # handler's body, not the router's.
-    sent: list[dict] = []
-    raw_path = "/media/" + quote(_MEDIA_STEM + "/../../etc/passwd", safe="").replace(".", "%2E")
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.4"},
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": raw_path,
-        "raw_path": raw_path.encode("ascii"),
-        "root_path": "",
-        "query_string": b"",
-        "headers": [],
-        "client": ("127.0.0.1", 1),
-        "server": ("testserver", 80),
-    }
+    try:
+        assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
+        traversal = _MEDIA_STEM + "/../../etc/passwd"
+        keys = (traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+        for key in keys:
+            response = client.get("/media/" + quote(key, safe=""))
+            assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
+            assert b"BAK-SECRET" not in response.content
+            assert b"NL-SECRET" not in response.content
+            assert b"PASSWD-SECRET" not in response.content
 
-    async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        async def _raw_asgi(path: str, raw_path: bytes) -> tuple[int, bytes]:
+            sent: list[dict] = []
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": raw_path,
+                "root_path": "",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 1),
+                "server": ("testserver", 80),
+            }
 
-    async def send(message):
-        sent.append(message)
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def run():
-        await gs.app(scope, receive, send)
+            async def send(message):
+                sent.append(message)
 
-    asyncio.run(run())
-    assert sent[0]["status"] == 404, sent
-    body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
-    assert json.loads(body) == {"error": "not found"}
-    assert b"PASSWD-SECRET" not in body
-    assert b"BAK-SECRET" not in body
-    assert b"NL-SECRET" not in body
-    assert xai.seen == []
+            await gs.app(scope, receive, send)
+            body = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+            return sent[0]["status"], body
+
+        # ASGI requires scope["path"] to be percent-decoded while raw_path holds the wire bytes.
+        raw_traversal = ("/media/" + quote(traversal, safe="").replace(".", "%2E")).encode("ascii")
+        status, body = asyncio.run(_raw_asgi("/media/" + traversal, raw_traversal))
+        assert status == 404
+        assert b"PASSWD-SECRET" not in body
+
+        # A decoded single-segment dot-segment reaches media() itself and must be refused by the handler.
+        status, body = asyncio.run(_raw_asgi("/media/..", b"/media/%2E%2E"))
+        assert status == 404
+        assert json.loads(body) == {"error": "not found"}
+
+        # Exercise media() directly with the decoded traversal targeting the real sentinel at tmp_path.parent/etc/passwd.
+        direct = asyncio.run(gs.media(traversal))
+        assert direct.status_code == 404
+        assert json.loads(direct.body) == {"error": "not found"}
+        assert b"PASSWD-SECRET" not in direct.body
+        assert b"BAK-SECRET" not in direct.body
+        assert b"NL-SECRET" not in direct.body
+        assert xai.seen == []
+    finally:
+        sentinel.unlink(missing_ok=True)
 
 
 def test_media_does_not_follow_a_symlink_outside_the_media_dir(xai, client, tmp_path):
