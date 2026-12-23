@@ -5,6 +5,8 @@ name: Engines
 # XTTS fakes the model and runs on CPU torch;
 # Whisper takes a fake model and VAD, so faster-whisper is not installed; Grok fakes api.x.ai, so needs no key.
 # Each engine's test dependencies are in its requirements-test.txt, which ai-code-auditor's validate_patch also reads.
+# Each engine is tested on the Python its image runs: 3.12 for Miso (its environment is capped below 3.13), 3.13
+# for the others.
 
 on:
   push:
@@ -54,7 +56,7 @@ jobs:
         env:
           UV_INDEX: ${{ matrix.engine == 'xtts' && 'https://download.pytorch.org/whl/cpu' || '' }}
           UV_INDEX_STRATEGY: ${{ matrix.engine == 'xtts' && 'unsafe-best-match' || 'first-index' }}
-        run: uv run --no-project --python 3.12 --with-requirements requirements-test.txt python -m pytest -q tests
+        run: uv run --no-project --python 3.13 --with-requirements requirements-test.txt python -m pytest -q tests
 
   wyoming:
     runs-on: ubuntu-latest
@@ -67,9 +69,9 @@ jobs:
       - name: ruff (full, root config)
         run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: imports
-        run: uv run --no-project --python 3.12 --with-requirements requirements.txt python -c "import tts_bridge, asr_bridge"
+        run: uv run --no-project --python 3.13 --with-requirements requirements.txt python -c "import tts_bridge, asr_bridge"
       - name: pytest
-        run: uv run --no-project --python 3.12 --with-requirements requirements.txt --with pytest python -m pytest -q tests
+        run: uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest python -m pytest -q tests
 
   compose:
     runs-on: ubuntu-latest
@@ -88,6 +90,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: >-
-          uv run --no-project --python 3.12 --with "argus-cortex[yaml]>=0.23.0,<0.24"
+          uv run --no-project --python 3.13 --with "argus-cortex[yaml]>=0.23.0,<0.24"
           python -c "from argus_cortex.gpu_wire import load_tenant_manifest as load;
           m = load('gpu-tenant.yaml'); print(m.tenant, [r.name for r in m.residents])"

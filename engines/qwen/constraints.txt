@@ -2,7 +2,8 @@
 # from ghcr.io/smk762/argus-echo-qwen:0.1.0 (python 3.12, its installed packages), the environment #30's 3090
 # reproducibility measurement ran (torch 2.6.0+cu124, qwen-tts 0.1.1, transformers 4.57.3), so the audio doesn't
 # change. Every pip install in the Dockerfile uses it (`-c`); /health image.runtime reports what's installed.
-# pip and setuptools (from the base image) aren't listed. gradio and the packages only it needs, orjson among them,
+# pip (from the base image) isn't listed; setuptools is, because torch needs it and the python 3.13 base image the
+# engine now runs on (#198) doesn't bring it. gradio and the packages only it needs, orjson among them,
 # were removed: the image installs qwen-tts with --no-deps (see the Dockerfile).
 #
 # torch and torchaudio carry no local label (+cu124): `==2.6.0` matches 2.6.0+cu124 on the CUDA index and
@@ -82,6 +83,7 @@ s3transfer==0.19.3
 safetensors==0.8.0
 scikit-learn==1.9.1
 scipy==1.18.1
+setuptools==84.2.1
 six==1.17.0
 soundfile==0.14.0
 sox==1.5.0

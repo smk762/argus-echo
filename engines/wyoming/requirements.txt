@@ -3,3 +3,5 @@ httpx>=0.27
 # net.plaintext_credential_host: the suite's rule for when a token may cross plain http (tts_bridge.py TTS_TOKEN).
 argus-cortex[remote]>=0.23.0,<0.24
 numpy>=1.26
+# wyoming resamples with `audioop`, which left the stdlib in 3.13; this is the same C module as a package.
+audioop-lts>=0.2.1; python_version >= "3.13"

@@ -2,7 +2,7 @@
 #
 # argus-echo's Qwen3-TTS engine. Build from the repo root:
 #   docker build -f engines/qwen/Dockerfile engines/qwen
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 
