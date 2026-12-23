@@ -59,6 +59,8 @@
   needs and the base image stopped bringing in 3.12. The Wyoming bridge installs `audioop-lts`, so resampling
   keeps the C `audioop`. Miso stays on 3.12: its environment is locked for `>=3.12,<3.13`. `engines.yml` tests each
   engine on the Python its image runs.
+  Seeded XTTS and Qwen audio is byte-identical between the 3.12 and 3.13 images (#232, measured on an RTX 4060;
+  docs/api.md#reproducibility).
 - **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
   every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
