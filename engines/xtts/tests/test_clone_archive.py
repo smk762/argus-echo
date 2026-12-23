@@ -114,6 +114,34 @@ def test_download_carries_prompt_safetensors_and_meta(env):
     assert xs._safetensors_metadata(data) == {"format": "xtts-clone", "format_version": "1", "engine": "xtts"}
 
 
+def test_download_propagates_non_404_s3_errors_on_meta(env):
+    from botocore.exceptions import ClientError
+
+    _store(env, "alice", {"companion_id": "alice", "name": "Alice"})
+    real_download = env.s3.download_fileobj
+    meta_reads = 0
+
+    def flaky_meta(Bucket, Key, buf):
+        nonlocal meta_reads
+        if Key.endswith("/meta.json"):
+            meta_reads += 1
+            if meta_reads >= 2:  # owner check succeeds, then zip build hits an S3 error
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+        return real_download(Bucket, Key, buf)
+
+    env.s3.download_fileobj = flaky_meta
+    r = env.client.get("/clones/alice/download")
+    assert r.status_code == 500, r.text
+    assert meta_reads == 2
+
+    # A genuine 404/NoSuchKey on meta.json still exports prompt.safetensors alone.
+    env.s3.download_fileobj = real_download
+    del env.s3.objects["voice_clones/alice/meta.json"]
+    ok = env.client.get("/clones/alice/download")
+    assert ok.status_code == 200, ok.text
+    assert zipfile.ZipFile(io.BytesIO(ok.content)).namelist() == ["prompt.safetensors"]
+
+
 def test_round_trip_through_download(env):
     _store(env, "alice", {"companion_id": "alice", "name": "Alice", "total_seconds": 7.5})
     archive = env.client.get("/clones/alice/download").content

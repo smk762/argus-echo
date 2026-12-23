@@ -33,12 +33,14 @@ dependencies = [
 ]
 
 [tool.setuptools]
+# Inference modules only; miso_server.py is run directly from source (Dockerfile uses uv sync --no-install-project
+# and copies miso_server.py alongside these files rather than installing it from a wheel).
 py-modules = ["generator", "models", "moshi_compat", "watermarking"]
 
 [tool.uv]
 # Dependency cooldown: resolve only versions published at least a week ago, so a fresh (possibly malicious or broken)
 # release never lands in uv.lock the day it appears. Kept above override-dependencies because Semgrep's
-# uv-missing-dependency-cooldown scan stops at the "[" in list values.
+# uv-missing-dependency-cooldown scan stops at opening brackets in list values or comments.
 exclude-newer = "7 days"
 # The suite's own package is exempt: echo takes each argus-cortex release as it is published (same maintainers).
 exclude-newer-package = { argus-cortex = false }

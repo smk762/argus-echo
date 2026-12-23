@@ -153,6 +153,7 @@ def test_speak_measures_the_stream() -> None:
     ("headers", "pcm", "why"),
     [
         ({"X-Sample-Rate": "24000"}, PCM, "bad stream headers"),
+        ({**STREAM_HEADERS, "X-Audio-Format": "opus"}, PCM, "bad stream headers"),
         (STREAM_HEADERS, PCM[:-1], "not a whole number"),
         (STREAM_HEADERS, b"", "no audio"),
     ],
@@ -166,6 +167,11 @@ def test_speak_rejects_a_bad_stream(headers, pcm, why) -> None:
 def test_stream_format_seconds() -> None:
     fmt = StreamFormat.from_headers({"x-sample-rate": "24000", "x-audio-format": "pcm_s16le", "x-channels": "1"})
     assert fmt.seconds(48000) == 1.0
+
+
+def test_stream_format_rejects_unknown_audio_format() -> None:
+    with pytest.raises(ValueError, match="unsupported audio format"):
+        StreamFormat.from_headers({"x-sample-rate": "24000", "x-audio-format": "opus", "x-channels": "1"})
 
 
 def test_request_keeps_engine_specific_fields() -> None:
