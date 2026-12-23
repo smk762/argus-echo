@@ -1324,3 +1324,17 @@ def test_the_docs_say_grok_records_who_made_a_voice() -> None:
         assert "owners.json" in text, doc
         for stale in ("records no owner", "no owner is recorded", "does not check ownership", "it records no owner"):
             assert stale not in text, (doc, stale)
+
+
+def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
+    # github-release explicitly supports re-runs, so publish-pypi and publish-testpypi must skip
+    # already-uploaded files when github.run_attempt > 1 rather than blocking github-release.
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    publishes = re.findall(
+        r"(?m)^      - uses:\s*pypa/gh-action-pypi-publish@\S+.*?(?=\n  \S|\n      - |\Z)",
+        workflow,
+        re.S,
+    )
+    assert len(publishes) == 2
+    for step in publishes:
+        assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
