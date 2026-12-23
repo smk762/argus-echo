@@ -20,7 +20,6 @@ if "torch" not in sys.modules:
     sys.modules["torch"] = _torch
 
 import numpy as np  # noqa: E402
-
 import tts_server  # noqa: E402
 from test_stream import S1, S2, S3, TEXT, Collector, _manager, _post  # noqa: E402
 

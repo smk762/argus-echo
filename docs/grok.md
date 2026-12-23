@@ -62,6 +62,20 @@ Not served: `/analyze-clips`, `/clones/{id}/download`, `/clones/import` (xAI kee
 (there is nothing to unload, evict or wake). The engine is not in `gpu-tenant.yaml` and doesn't register with
 argus-iris.
 
+## Watermarking
+
+Grok adds no mark of its own.
+[xAI's watermarking docs](https://docs.x.ai/developers/advanced-api-usage/watermarking) state that audio from
+the voice APIs, including custom voices, is watermarked by default. A team admin can opt a voice model out in
+the Console, except when the end user's location (from the request IP) is the EU, the EEA or California, or the
+request sends `x-watermark: true`. xAI reports the result on its response as `x-watermark`.
+
+This engine's relay does not read a caller's `x-watermark` header, does not send one to xAI, and does not copy
+xAI's `x-watermark` onto `/synthesise` or `/synthesise/stream`. A live check of this team's Console setting was
+not run: the default above is what the vendor docs state, not a measurement of this deployment.
+
+Echo offers no detection HTTP route for Grok or any other engine. Per-engine marks: [api.md](api.md#security).
+
 ### Request fields
 
 | Field | On Grok |
