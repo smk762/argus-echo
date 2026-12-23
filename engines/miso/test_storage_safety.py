@@ -215,6 +215,18 @@ class S3CredentialsTest(unittest.TestCase):
             self.assertFalse(store.delete("voice_clones/alice/prompt.pt"), code)
             store._client.delete_object.assert_not_called()
 
+    def test_missing_bucket_404_is_raised_not_reported_missing(self):
+        from botocore.exceptions import ClientError
+
+        for code in ("404", "NotFound"):
+            store = self._s3_with_head_error(code)
+            store._client.head_bucket.side_effect = ClientError({"Error": {"Code": "404"}}, "HeadBucket")
+            with self.assertRaises(ClientError, msg=code):
+                store.exists("voice_clones/alice/prompt.pt")
+            with self.assertRaises(ClientError, msg=code):
+                store.delete("voice_clones/alice/prompt.pt")
+            store._client.delete_object.assert_not_called()
+
     def test_other_s3_errors_are_raised_not_reported_missing(self):
         from botocore.exceptions import ClientError
 

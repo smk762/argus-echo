@@ -171,6 +171,33 @@ class SamplingParamsTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 srv.SynthesiseRequest(text="hi", seed=bad)
 
+    def test_synthesise_returns_json_error_on_encode_or_storage_failure(self):
+        import contextlib
+        from fastapi.testclient import TestClient
+
+        @contextlib.asynccontextmanager
+        async def _fake_hold():
+            yield
+
+        client = TestClient(srv.app, raise_server_exceptions=False)
+        audio = np.zeros(240, dtype=np.float32)
+        with (
+            mock.patch.object(srv._mgr, "hold", _fake_hold),
+            mock.patch.object(srv._mgr, "ensure_ready", mock.AsyncMock()),
+            mock.patch.object(srv._mgr, "_generator", _Generator()),
+            mock.patch.object(srv, "_resolve_context", return_value=(0, [], {})),
+            mock.patch.object(srv, "_generate_audio", return_value=audio),
+        ):
+            with mock.patch("soundfile.write", side_effect=RuntimeError("encode boom")):
+                r = client.post("/synthesise", json={"text": "hello"})
+            self.assertEqual(r.status_code, 500, r.text)
+            self.assertIn("encode", r.json()["error"].lower())
+
+            with mock.patch.object(srv._storage, "put", side_effect=OSError("disk full")):
+                r = client.post("/synthesise", json={"text": "hello"})
+            self.assertEqual(r.status_code, 503, r.text)
+            self.assertIn("store", r.json()["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

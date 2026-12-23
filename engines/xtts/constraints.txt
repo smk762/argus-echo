@@ -2,8 +2,9 @@
 # Taken from `pip freeze` inside ghcr.io/smk762/argus-echo-xtts:0.1.0 (python 3.11.18), the image #30's 3090
 # reproducibility measurement ran, so the audio doesn't change. Both pip installs in the Dockerfile use it
 # (`-c`); /health image.runtime reports what's actually installed.
-# The image moved to python 3.12 for argus-cortex 0.23 (which needs 3.12+); these pins resolve there unchanged,
-# apart from argus-cortex itself.
+# The image has since moved to python 3.13 (#198). The pins resolve there unchanged, plus the backports of the
+# stdlib modules 3.13 removed, which audioread and librosa pull in (audioop-lts, standard-aifc, standard-chunk,
+# standard-sunau), and setuptools, which torch needs and the base image no longer brings.
 #
 # torch and torchaudio carry no local label (+cu124): `==2.6.0` matches 2.6.0+cu124 on the CUDA index and
 # 2.6.0+cpu on the CPU one, so XTTS_TORCH_INDEX_URL still picks the build.
@@ -20,6 +21,7 @@ anyascii==0.3.3
 anyio==4.16.0
 argus-cortex==0.23.0
 attrs==26.1.0
+audioop-lts==0.3.1
 audioread==3.1.0
 blis==1.3.4
 boto3==1.44.9
@@ -121,6 +123,7 @@ s3transfer==0.19.3
 safetensors==0.8.0
 scikit-learn==1.9.1
 scipy==1.17.1
+setuptools==84.2.1
 shellingham==1.5.4
 silero-vad==6.2.3
 six==1.17.0
@@ -131,6 +134,9 @@ spacy==3.8.18
 spacy-legacy==3.0.12
 spacy-loggers==1.0.5
 srsly==2.5.6
+standard-aifc==3.13.0
+standard-chunk==3.13.0
+standard-sunau==3.13.0
 starlette==1.10.0
 structlog==26.1.0
 sympy==1.13.1

@@ -162,6 +162,14 @@ The GPU was an RTX 3090 (driver 580.178.04). Not measured: Miso, Qwen 1.7B, a fi
 path, other GPU models or torch versions, and the published 0.1.1+ images. Treat those as the "expected" rows
 below until someone hashes two runs.
 
+**Measured again on Python 3.12 and 3.13** (2026-12-23, #232). The same cases, seeds and comparison ran on four
+images built from this repo: XTTS and Qwen on `python:3.12-slim` (`dev` at `079d4bf`) and on `python:3.13-slim`
+(#198), with the pinned stack in each (torch 2.6.0+cu124, cuDNN 9.1.0; coqui-tts 0.28.0 with transformers 4.57.5,
+qwen-tts 0.1.1 with transformers 4.57.3), stock weights on `cuda:0`. On each image every seed-42 pair was
+**identical** and every seed-43 run **differed**. The 3.12 and 3.13 images also gave the **same bytes as each
+other** in every case, so the interpreter version changes no audio. The GPU was an RTX 4060 (driver 610.43.02),
+so this adds a second GPU model; outputs were not compared between the 3090 and the 4060, or with the 3.11 image.
+
 With everything above fixed, the table says what to expect for each engine; the measured cases are marked.
 
 | Engine | `/synthesise`, same seed twice | `/synthesise/stream`, same seed twice | Stream vs `/synthesise` |

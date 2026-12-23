@@ -6,7 +6,7 @@
 #
 # The XTTS-v2 weights are under the Coqui Public Model License (non-commercial);
 # building this image accepts it (COQUI_TOS_AGREED below).
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 
@@ -22,6 +22,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # Every package's exact version (#32): both installs below are constrained by it, so a revision implies its
 # library stack. See the file's header for how it was made and how to change it.
 COPY constraints.txt /tmp/constraints.txt
+
+# setuptools first, from PyPI at its pinned version: torch needs it, the base image doesn't bring it, and the
+# PyTorch index used below carries only old releases of it.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -c /tmp/constraints.txt setuptools
 
 # torch + torchaudio with CUDA support (build arg selects wheel index).
 ARG XTTS_TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124

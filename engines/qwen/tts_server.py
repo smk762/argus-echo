@@ -1916,14 +1916,25 @@ def _s3_object_exists(key: str) -> bool:
 # One lock per companion_id spans the existence check through the upload, so two
 # concurrent replace=false clones of the same id can't both pass the check. The
 # sidecar runs a single uvicorn worker, so an in-process lock is enough.
-_clone_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+_clone_locks: "weakref.WeakValueDictionary[str, threading.Lock]" = weakref.WeakValueDictionary()
+_clone_locks_guard = threading.Lock()
+_clone_voice_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
 
 
-def _clone_lock(companion_id: str) -> asyncio.Lock:
-    lock = _clone_locks.get(companion_id)
+def _clone_lock(companion_id: str) -> threading.Lock:
+    with _clone_locks_guard:
+        lock = _clone_locks.get(companion_id)
+        if lock is None:
+            lock = threading.Lock()
+            _clone_locks[companion_id] = lock
+        return lock
+
+
+def _clone_voice_lock(companion_id: str) -> asyncio.Lock:
+    lock = _clone_voice_locks.get(companion_id)
     if lock is None:
         lock = asyncio.Lock()
-        _clone_locks[companion_id] = lock
+        _clone_voice_locks[companion_id] = lock
     return lock
 
 
@@ -2061,11 +2072,19 @@ async def clone_voice(
         return _upload_refused(exc)
     del audio_bytes
 
-    lock = _clone_lock(companion_id)
-    async with lock:
-        if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+    def _check_before_lease() -> str | None:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                return "owned"
+            if not replace and _s3_object_exists(s3_key):
+                return "exists"
+            return None
+
+    async with _clone_voice_lock(companion_id):
+        refusal = await asyncio.to_thread(_check_before_lease)
+        if refusal == "owned":
             return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
-        if not replace and await asyncio.to_thread(_s3_object_exists, s3_key):
+        if refusal == "exists":
             return JSONResponse(
                 status_code=409,
                 content={"error": f"Voice clone {companion_id!r} already exists; send replace=true to overwrite"},
@@ -2130,7 +2149,15 @@ async def _clone_voice_leased(
         "owner": owner,
         "created_at": time.time(),
     }
-    await asyncio.to_thread(_store_clone_objects, companion_id, s3_key, prompt_bytes, meta, clone_prompt)
+    def _store_checked() -> bool:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, owner):
+                return False
+            _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, clone_prompt)
+            return True
+
+    if not await asyncio.to_thread(_store_checked):
+        return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
 
     logger.info("voice_cloned", companion_id=companion_id, duration=duration, s3_key=s3_key)
     return {**meta, "duration": duration}
@@ -2475,11 +2502,14 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
     """Download a clone's prompt and metadata as ``<companion_id>.zip``. Another consumer's clone is a 404."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
-    try:
-        async with _clone_lock(companion_id):
-            if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+    def _download_checked() -> bytes:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
                 raise FileNotFoundError(f"Voice clone not found: {companion_id}")
-            data = await asyncio.to_thread(_build_clone_zip, companion_id)
+            return _build_clone_zip(companion_id)
+
+    try:
+        data = await asyncio.to_thread(_download_checked)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2546,11 +2576,14 @@ async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_
     A partial delete (some objects refused by S3) is a 500, never ``deleted``."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
-    try:
-        async with _clone_lock(companion_id):
-            if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+    def _delete_checked() -> int:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
                 raise FileNotFoundError(f"Voice clone not found: {companion_id}")
-            objects = await asyncio.to_thread(_delete_clone, companion_id)
+            return _delete_clone(companion_id)
+
+    try:
+        objects = await asyncio.to_thread(_delete_checked)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2735,10 +2768,11 @@ async def import_clone(
         return _upload_refused(exc)
     try:
         target, items, src_meta = await asyncio.to_thread(_parse_clone_archive, data, companion_id, voice_name)
-        async with _clone_lock(target):
-            return await asyncio.to_thread(
-                _store_imported_clone, target, items, src_meta, voice_name, replace, owner=consumer
-            )
+        def _import_checked() -> dict:
+            with _clone_lock(target):
+                return _store_imported_clone(target, items, src_meta, voice_name, replace, owner=consumer)
+
+        return await asyncio.to_thread(_import_checked)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
     except FileNotFoundError as exc:  # another consumer's clone

@@ -269,3 +269,11 @@ class DescribeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_resampling_uses_the_c_audioop_not_wyomings_python_copy():
+    # Python 3.13 dropped the stdlib audioop. Without the audioop-lts backport in requirements.txt, wyoming falls
+    # back to its pure-Python pyaudioop for every chunk the ASR bridge converts.
+    import wyoming.audio
+
+    assert wyoming.audio.audioop.__name__ == "audioop"

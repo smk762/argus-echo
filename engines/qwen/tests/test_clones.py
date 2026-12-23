@@ -1261,6 +1261,41 @@ class OwnerTests(_Base):
                 self.assertEqual(call(COMPOSER).status_code, 404)
         self.assertEqual(held, [True] * 4)
 
+    def test_cancelling_request_does_not_release_clone_lock_while_worker_thread_runs(self):
+        import asyncio
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        real_owned = tts_server._owned_by_another
+
+        def blocking_owned(companion_id, consumer):
+            entered.set()
+            release.wait(5)
+            return real_owned(companion_id, consumer)
+
+        self.own("alice")
+
+        async def scenario():
+            task = asyncio.create_task(tts_server.delete_clone("alice", consumer="argus-mask"))
+            await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            lock = tts_server._clone_locks.get("alice")
+            still_held = lock is not None and lock.locked()
+            release.set()
+            # Give the worker thread a moment to finish and release the lock.
+            for _ in range(50):
+                if lock is None or not lock.locked():
+                    break
+                await asyncio.sleep(0.02)
+            return still_held, (lock is None or not lock.locked())
+
+        with mock.patch.object(tts_server, "_owned_by_another", blocking_owned):
+            still_held, released_after = asyncio.run(scenario())
+        self.assertTrue(still_held, "cancelling the request released the clone lock while the worker thread still ran")
+        self.assertTrue(released_after)
+
 
 class FakeTensorEqualityTests(unittest.TestCase):
     def test_equality_compares_values_not_just_shape_and_dtype(self):
