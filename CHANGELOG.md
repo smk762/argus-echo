@@ -12,6 +12,11 @@
   set and not used). A `/clone-voice` that would have used that fallback logs `clone_stt_suite_fallback_ignored`;
   one that sends clips logs `clone_reference_to_stt` with the variable that opted in. **Migration:** a deployment
   that relied on the 0.4.0 fallthrough must set `MISO_STT_URL` explicitly (for example `http://whisper:8031`).
+- **Miso's synthesis owner check has no way past it, and `GET /clones` gives no transcript.** Inside the server,
+  a caller that left out the consumer skipped the owner check on an owned clone (the routes always passed it, so
+  no request did). Left out, it is now the caller with no bearer, who gets no owned clone. `GET /clones`, which
+  takes no token, leaves a `ref_text` or `reference_text` field out of each `meta.json` it lists: this server
+  never wrote one there, but a `meta.json` from an older writer could carry the clone's reference transcript.
 - **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ECHO_CLONE_INSECURE=1`, named
   for cloning, also opened Grok's billed `POST /synthesise` and `POST /synthesise/stream` while no
   `ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
@@ -24,7 +29,8 @@
   before synthesis and reloaded on the next request. A request is `503` if that count cannot be recorded, so xAI
   is not called without it. The limit stays one total for the engine, shared by every consumer and by every
   process that shares that directory, not a per-consumer allowance. A record that cannot be read is treated as
-  already spent, so a corrupt file cannot reset the cap. **Migration:** none. Deleting that file, or pointing
+  already spent, so a corrupt file cannot reset the cap. The check and the charge run under a lock file in that
+  directory; a request that cannot take the lock is `503` too, never run without it. **Migration:** none. Deleting that file, or pointing
   `GROK_DATA_DIR` at an empty directory, starts the day again.
 - **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
@@ -34,8 +40,11 @@
 - **A Grok voice is its owner's.** Grok's `DELETE /clones/{voice_id}` took any consumer's token, so one consumer
   could delete a voice another made. Grok now records the consumer that made each voice through `/clone-voice` in
   `GROK_DATA_DIR/owners.json` and answers `404` to every other caller on `DELETE`, under a lock, as Miso, XTTS and
-  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release) stays open. If
-  the owner can't be recorded, `/clone-voice` answers `500` and deletes the voice it made at xAI (best effort).
+  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release, or after
+  `owners.json` was lost) is nobody's: every consumer's token gets `404` and xAI is not called, so a missing
+  record never opens the team's voices to every consumer. If the owner can't be recorded, `/clone-voice` answers
+  `500` and deletes the voice it made at xAI (best effort). **Migration:** delete a voice with no record in the
+  xAI console, or add `"<voice_id>": "<consumer>"` to `GROK_DATA_DIR/owners.json` to give it to a consumer.
 
 ### Changed
 

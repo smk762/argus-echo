@@ -55,7 +55,7 @@ would let that network spend.
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
 | `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
-| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. A voice made through `/clone-voice` is deleted only by the consumer that made it (`404` to anyone else; the owner is recorded in `GROK_DATA_DIR/owners.json`). A voice with no recorded owner, such as one made in the xAI console, is deleted by any consumer's token ([api.md](api.md#clone-owners)) |
+| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. A voice made through `/clone-voice` is deleted only by the consumer that made it (`404` to anyone else; the owner is recorded in `GROK_DATA_DIR/owners.json`). A voice with no recorded owner, such as one made in the xAI console, is deleted by no consumer's token (`404`): delete it in the console, or record its owner in `owners.json` ([api.md](api.md#clone-owners)) |
 | `GET /health` | `ResidentHealth` and `ServiceHealth`, `capabilities: ["tts"]`, `engine: grok`, `device: remote`, `hosted: true` |
 
 Not served: `/analyze-clips`, `/clones/{id}/download`, `/clones/import` (xAI keeps the voices) and `/admin/*`
@@ -137,8 +137,11 @@ so three things bound who can spend it and how much:
   total for the engine, shared by every consumer and by every process that shares `GROK_DATA_DIR`: it is not a
   per-consumer budget, so one consumer can use all of it. It is stored under `GROK_DATA_DIR` as
   `daily-chars/<YYYY-MM-DD>.json`, keyed by the UTC date, and reloaded after a restart, crash or redeploy, so
-  restarting the process does not reset the day's spend. If that count cannot be recorded, synthesis is `503` and
-  xAI is not called. A record that cannot be read counts as already spent, so a corrupt file cannot clear the day.
+  restarting the process does not reset the day's spend. A request's characters are checked and added in one step,
+  before xAI is called, under a lock (`daily-chars/.lock`) that every process sharing the directory takes, so
+  requests arriving together can't each pass the check on the same count; what xAI then refuses is given back.
+  If the count cannot be recorded, or that lock cannot be taken, synthesis is `503` and xAI is not called. A
+  record that cannot be read counts as already spent, so a corrupt file cannot clear the day.
   Deleting the day's file, or an empty `GROK_DATA_DIR`, starts the day again. `GROK_DAILY_CHARS=0` removes the
   limit.
 

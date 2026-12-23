@@ -390,6 +390,51 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
 
 
+@pytest.mark.parametrize("broken", ["unopenable", "symlink", "flock"])
+def test_a_budget_lock_that_cannot_be_taken_refuses_synthesis(xai, client, monkeypatch, tmp_path, broken):
+    # Only the lock makes read-check-write one step among the processes sharing GROK_DATA_DIR. The lock file can
+    # fail on its own while the day's count stays writable, and each process running unlocked would then pass the
+    # check on the same count: no lock, no synthesis.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    sent = len(xai.seen)
+    lock = tmp_path / "daily-chars" / ".lock"
+    if broken == "unopenable":
+        lock.unlink()
+        lock.mkdir()  # os.open(O_RDWR) fails; daily-chars/ itself stays writable
+    elif broken == "symlink":
+        lock.unlink()
+        lock.symlink_to(tmp_path / "elsewhere.lock")
+    else:
+
+        def no_lock(fd, op):
+            raise OSError("no locks available")
+
+        monkeypatch.setattr(gs.fcntl, "flock", no_lock)
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "abc"})
+        assert r.status_code == 503, (path, r.status_code, r.text)
+        assert "GROK_DATA_DIR" in r.json()["error"]
+    assert len(xai.seen) == sent, "a request that held no budget lock reached xAI"
+    assert not (tmp_path / "elsewhere.lock").exists()
+    assert gs._spent_today() == 3
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_a_refund_that_cannot_take_the_budget_lock_keeps_the_charge(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    gs._charge(4)
+    writes = []
+    monkeypatch.setattr(gs, "_write_spent", lambda day, chars: writes.append(chars))
+    lock = tmp_path / "daily-chars" / ".lock"
+    lock.unlink()
+    lock.mkdir()
+    gs._refund(4, int(time.time() // 86400))  # no raise: the caller is already answering xAI's error
+    assert writes == [], "a refund was written without the budget lock"
+    assert gs._spent_today() == 4
+
+
 def test_budget_persist_failure_on_charge_returns_503_without_logging_crash(xai, client, monkeypatch):
     # When _write_spent raises OSError during _charge, logger.warning must not raise TypeError
     # from a duplicate event argument; the route must refuse cleanly with 503 before calling xAI.
@@ -921,8 +966,18 @@ def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
     client = httpx.AsyncClient()
     other = asyncio.new_event_loop()
     thread = threading.Thread(target=other.run_forever)
+    dropped: list[httpx.AsyncClient] = []
+    real_drop = gs._drop_transport
+    monkeypatch.setattr(gs, "_drop_transport", lambda c: dropped.append(c) or real_drop(c))
     thread.start()
     try:
+        # thread.start() returns before run_forever() is running, and the reaper takes a loop that is not running
+        # yet for one that stopped: it would close the client itself, and every assertion below would still hold.
+        for _ in range(500):
+            if other.is_running():
+                break
+            time.sleep(0.01)
+        assert other.is_running()
         assert gs._schedule_aclose(client, other) is True
         gs._reap_unstarted_closes()  # the loop is running: the reaper keeps its hands off
         for _ in range(200):
@@ -930,6 +985,7 @@ def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
                 break
             time.sleep(0.01)
         assert client.is_closed and not gs._unstarted_closes
+        assert dropped == []  # closed by aclose() on its own loop, not by the reaper dropping its transport
     finally:
         other.call_soon_threadsafe(other.stop)
         thread.join(5)
@@ -1060,11 +1116,73 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     other = client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"})
     assert other.status_code == 404
     assert not any(req.method == "DELETE" for req in xai.seen)
-    # A voice with no recorded owner (made in the console) stays open to every consumer.
-    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {composer}"}).status_code == 200
     assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {mask}"}).status_code == 200
     # Deleted: the owner record goes with it.
     assert "nlbqfwie" not in gs._read_owners()
+
+
+def test_a_voice_with_no_recorded_owner_is_deleted_by_no_consumers_token(xai, client, monkeypatch):
+    # No record is not "anyone's". The voice may be console-made, another engine's on the same key, or one whose
+    # owner write failed; and owners.json may simply be lost. xAI's delete cannot be undone, so every named
+    # consumer gets the 404 another consumer's voice gets, and xAI is not called.
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("DELETE", "/v1/custom-voices/console1")] = httpx.Response(204)
+    for token in (mask, composer):
+        r = client.delete("/clones/console1", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 404, r.text
+        assert r.json()["error"] == "voice 'console1' not found"
+    assert xai.seen == []
+    # An operator who wants a consumer to manage it records the owner; then only that consumer deletes it.
+    gs._write_owners({"console1": "argus-mask"})
+    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {mask}"}).status_code == 200
+    assert gs._read_owners() == {}
+
+
+def test_lost_owner_records_do_not_open_every_voice_to_every_consumer(xai, client, monkeypatch):
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    r = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert r.status_code == 201
+    (gs.DATA_DIR / "owners.json").unlink()  # GROK_DATA_DIR was not on a volume, or the file was removed
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+    assert not any(req.method == "DELETE" for req in xai.seen)
+
+
+def test_a_voice_left_at_xai_by_a_failed_owner_write_is_not_open_to_other_consumers(xai, client, monkeypatch):
+    # /clone-voice could not record the owner, and its own clean-up delete failed too: the voice stays at xAI with
+    # no record. That failure path must not make a voice any consumer can delete.
+    composer = "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(500)
+    real_write = gs._write_owners
+
+    def broken_write(owners):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_owners", broken_write)
+    r = _clone_as_mask(client)
+    assert r.status_code == 500 and "in the xAI console" in r.json()["error"], r.text
+    monkeypatch.setattr(gs, "_write_owners", real_write)
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    sent = len(xai.seen)
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+    assert len(xai.seen) == sent
+
+
+def test_the_anonymous_development_caller_still_deletes_a_voice_with_no_owner(xai, client):
+    # ECHO_CLONE_INSECURE on loopback (conftest) names no consumer, so nothing separates one caller from another.
+    xai.routes[("DELETE", "/v1/custom-voices/console1")] = httpx.Response(204)
+    assert client.delete("/clones/console1").status_code == 200
 
 
 def test_a_failed_owners_write_after_the_upstream_delete_is_cleared_on_retry(xai, client, monkeypatch):
@@ -1105,8 +1223,8 @@ def _clone_as_mask(client):
 
 @pytest.mark.parametrize(("status", "says"), [(204, "was deleted"), (404, "was deleted"), (500, "'nlbqfwie'")])
 def test_a_voice_whose_owner_cannot_be_recorded_is_deleted_at_xai(xai, client, monkeypatch, status, says):
-    # xAI has made the voice when the owners write fails. Left there it is billable, unowned and open to every
-    # consumer's DELETE; a delete that fails too names the voice so the operator can remove it.
+    # xAI has made the voice when the owners write fails. Left there it is billable and no consumer's token can
+    # delete it; a delete that fails too names the voice so the operator can remove it in the console.
     monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
     xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
     xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(status)
@@ -1153,39 +1271,42 @@ def test_a_malformed_owner_record_refuses_delete_and_xai_is_not_called(xai, clie
 
 
 def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
-    """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
-    owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
+    """Overlapping _write_owners calls must not share one temp file: a mixed or missing owners.json would drop the
+    records DELETE /clones/{id} uses to refuse another consumer. Only the outcome is checked, so a writer that
+    serializes its writes passes as one with a temp file per call does."""
     import threading
     import time
 
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
-    barrier = threading.Barrier(2)
     real_replace = Path.replace
 
     def slow_replace(self, target):
-        if self.suffix == ".part" or self.name.endswith(".part"):
-            barrier.wait(timeout=5)
-            time.sleep(0.05)
+        time.sleep(0.02)  # widen the window between writing the temp file and renaming it; nothing waits on it
         return real_replace(self, target)
 
     monkeypatch.setattr(Path, "replace", slow_replace)
+    maps = [{f"voice-{n}": f"consumer-{n}", "pad": "x" * (n * 512)} for n in range(8)]
     errors: list[BaseException] = []
+    start = threading.Event()
 
     def write(owners):
+        start.wait(5)
         try:
             gs._write_owners(owners)
         except BaseException as exc:
             errors.append(exc)
 
-    first = threading.Thread(target=write, args=({"voice-a": "mask"},))
-    second = threading.Thread(target=write, args=({"voice-b": "composer"},))
-    first.start()
-    second.start()
-    first.join(timeout=10)
-    second.join(timeout=10)
+    threads = [threading.Thread(target=write, args=(owners,)) for owners in maps]
+    for thread in threads:
+        thread.start()
+    start.set()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert not any(thread.is_alive() for thread in threads)
     assert errors == []
     stored = json.loads((tmp_path / "owners.json").read_text())
-    assert stored in ({"voice-a": "mask"}, {"voice-b": "composer"})
+    assert stored in maps  # one writer's whole map, never a mix of two
+    assert gs._read_owners() == stored
     leftovers = [p.name for p in tmp_path.iterdir() if p.name != "owners.json"]
     assert leftovers == []
 
@@ -1328,7 +1449,12 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
     try:
         assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
         traversal = _MEDIA_STEM + "/../../etc/passwd"
-        keys = (traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+        # _MEDIA_STEM is a file, so the OS answers ENOTDIR for the key above: only a handler that resolves the path
+        # itself could follow it. This one the filesystem follows to the sentinel as it stands, so a handler that
+        # opened DATA_DIR / key with no check would serve it.
+        live_traversal = "../etc/passwd"
+        assert (gs.DATA_DIR / live_traversal).read_bytes() == b"PASSWD-SECRET"
+        keys = (traversal, live_traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
         for key in keys:
             response = client.get("/media/" + quote(key, safe=""))
             assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
@@ -1364,23 +1490,25 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
             return sent[0]["status"], body
 
         # ASGI requires scope["path"] to be percent-decoded while raw_path holds the wire bytes.
-        raw_traversal = ("/media/" + quote(traversal, safe="").replace(".", "%2E")).encode("ascii")
-        status, body = asyncio.run(_raw_asgi("/media/" + traversal, raw_traversal))
-        assert status == 404
-        assert b"PASSWD-SECRET" not in body
+        for key in (traversal, live_traversal):
+            raw_traversal = ("/media/" + quote(key, safe="").replace(".", "%2E")).encode("ascii")
+            status, body = asyncio.run(_raw_asgi("/media/" + key, raw_traversal))
+            assert status == 404, key
+            assert b"PASSWD-SECRET" not in body
 
         # A decoded single-segment dot-segment reaches media() itself and must be refused by the handler.
         status, body = asyncio.run(_raw_asgi("/media/..", b"/media/%2E%2E"))
         assert status == 404
         assert json.loads(body) == {"error": "not found"}
 
-        # Exercise media() directly with the decoded traversal targeting the real sentinel at tmp_path.parent/etc/passwd.
-        direct = asyncio.run(gs.media(traversal))
-        assert direct.status_code == 404
-        assert json.loads(direct.body) == {"error": "not found"}
-        assert b"PASSWD-SECRET" not in direct.body
-        assert b"BAK-SECRET" not in direct.body
-        assert b"NL-SECRET" not in direct.body
+        # Exercise media() directly with each decoded traversal; live_traversal is the one the OS follows to the sentinel.
+        for key in (traversal, live_traversal):
+            direct = asyncio.run(gs.media(key))
+            assert direct.status_code == 404, key
+            assert json.loads(direct.body) == {"error": "not found"}
+            assert b"PASSWD-SECRET" not in direct.body
+            assert b"BAK-SECRET" not in direct.body
+            assert b"NL-SECRET" not in direct.body
         assert xai.seen == []
     finally:
         sentinel.unlink(missing_ok=True)

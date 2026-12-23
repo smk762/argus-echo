@@ -1695,10 +1695,6 @@ def _fit_context(base: list, extra: list, text: str, speaker: int, max_audio_ms:
     return base + kept
 
 
-# _resolve_context()'s caller when nobody's bearer is being checked (tests, internal callers).
-_ANY_CALLER = object()
-
-
 def _load_clone_for(clone_id: str, consumer):
     """A clone's (prompt, meta.json) for a synthesis caller: the owner check and the load, as one step under the
     clone's write lock. /clone-voice and /clones/import hold that lock while they write the prompt, its owner and
@@ -1713,7 +1709,7 @@ def _load_clone_for(clone_id: str, consumer):
         return _load_clone(clone_id), _load_clone_meta(clone_id)
 
 
-def _resolve_context(req, consumer=_ANY_CALLER):
+def _resolve_context(req, consumer=None):
     """Return (speaker_id, context, voice_meta) for a synthesis request.
 
     With a voice_clone_id we build a one-shot conditioning Segment from the
@@ -1722,16 +1718,14 @@ def _resolve_context(req, consumer=_ANY_CALLER):
     (or {}) so callers can apply per-voice sampling defaults such as temperature.
 
     *consumer* is the caller's ECHO_CLONE_TOKENS name (None for no bearer): an owned clone is loaded only for its
-    owner, checked as the prompt is read (_load_clone_for).
+    owner, checked as the prompt is read (_load_clone_for). There is no way past the check: a caller that passes
+    no consumer is the caller with no bearer, and gets no owned clone.
     """
     from generator import Segment
 
     clone_id = getattr(req, "voice_clone_id", None)
     if clone_id:
-        if consumer is _ANY_CALLER:
-            prompt, voice_meta = _load_clone(clone_id), None
-        else:
-            prompt, voice_meta = _load_clone_for(clone_id, consumer)
+        prompt, voice_meta = _load_clone_for(clone_id, consumer)
         import torch
 
         ref_audio = prompt["ref_audio"]
@@ -1740,8 +1734,6 @@ def _resolve_context(req, consumer=_ANY_CALLER):
         ref_audio = ref_audio.to(torch.float32).flatten()
         speaker = int(prompt.get("speaker", DEFAULT_SPEAKER))
         ref_text = prompt.get("ref_text", "") or ""
-        if voice_meta is None:
-            voice_meta = _load_clone_meta(clone_id)
         return speaker, [Segment(speaker=speaker, text=ref_text, audio=ref_audio)], voice_meta
 
     speaker = DEFAULT_SPEAKER
@@ -1756,12 +1748,12 @@ def _resolve_context(req, consumer=_ANY_CALLER):
     return speaker, [], {}
 
 
-def _prepare_generation(req, consumer=_ANY_CALLER):
+def _prepare_generation(req, consumer=None):
     """Resolve speaker, context, temperature/top-k and the length budget.
 
     Returns (speaker, context, temperature, topk, max_audio_ms). Raises
     ValueError (→ 422) for a bad clone, speaker or request context, and for an
-    owned clone when *consumer* (the routes pass the caller's) is not its owner."""
+    owned clone when *consumer* (the routes pass the caller's) is not its owner; left out, it is nobody's."""
     speaker, context, voice_meta = _resolve_context(req, consumer)
     temperature, topk = _sampling_params(req, voice_meta)
     max_audio_ms = _max_audio_ms_for(req.text)
@@ -2956,6 +2948,10 @@ async def clone_voice(
 # ── GET /clones, download, import ─────────────────────────────────────────────
 
 
+# What a clone was made to say: never part of the unauthenticated listing.
+_UNLISTED_META_FIELDS = frozenset({"ref_text", "reference_text"})
+
+
 def _list_clones() -> list[dict]:
     clones: list[dict] = []
     for key in _storage.list_keys("voice_clones/"):
@@ -2965,7 +2961,9 @@ def _list_clones() -> list[dict]:
             meta = json.loads(_storage.get(key).decode("utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError("meta.json is not an object")
-            clones.append(meta)
+            # The listing takes no token. This server keeps a clone's transcript in prompt.pt, which only its owner
+            # reads, but a meta.json written by something older (or by hand) may carry one.
+            clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
         except Exception as exc:
             logger.warning("clone_meta_unreadable", key=key, error=str(exc))
 
