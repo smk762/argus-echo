@@ -3,7 +3,8 @@
 [Qwen3-TTS](https://huggingface.co/Qwen) (12 Hz, 0.6B or 1.7B) loads two models: **Base**, which clones a voice
 from one reference clip, and **CustomVoice**, which has built-in speakers that a delivery `instruction` or a
 `voice_description` steers (1.7B only: qwen-tts ignores instructions on 0.6B). 10 languages. The 0.6B pair fits an
-8 GB card.
+8 GB card. The 1.7B pair (`TTS_LOAD_MODELS=both`) was tried on dragon's RTX 4060 (8188 MiB) and did not fit:
+Base loaded, then CustomVoice ran out of memory (#6).
 
 Source: [engines/qwen/tts_server.py](../engines/qwen/tts_server.py). Contract: [api.md](api.md). Published on
 `8142` by `compose.yaml` (`--profile qwen`). The weights are Apache-2.0 and are baked into the image at build
