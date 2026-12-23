@@ -4,6 +4,7 @@ No torch, qwen_tts or S3 needed: torch is stubbed and S3 helpers are patched.
 Needs fastapi, python-multipart, httpx and structlog.
 Run from engines/qwen/: uv run --no-project --python 3.13 --with-requirements requirements-test.txt python -m pytest -q tests
 """
+
 import asyncio
 import contextlib
 import json
@@ -378,8 +379,10 @@ class CloneVoiceTests(unittest.TestCase):
             exists.assert_not_called()
 
     def test_refuses_to_overwrite_existing_clone(self):
-        with mock.patch.object(tts_server, "_s3_object_exists", return_value=True) as exists, \
-                mock.patch.object(tts_server, "_clone_voice_leased") as leased:
+        with (
+            mock.patch.object(tts_server, "_s3_object_exists", return_value=True) as exists,
+            mock.patch.object(tts_server, "_clone_voice_leased") as leased,
+        ):
             r = self._post(companion_id="alice_1")
         self.assertEqual(r.status_code, 409)
         exists.assert_called_once_with("voice_clones/alice_1/prompt.pt")
@@ -392,8 +395,10 @@ class CloneVoiceTests(unittest.TestCase):
         tts_server._mgr._state = ModelState.GPU
         try:
             for exists_val, data in ((False, {}), (True, {"replace": "true"})):
-                with mock.patch.object(tts_server, "_s3_object_exists", return_value=exists_val), \
-                        mock.patch.object(tts_server, "_clone_voice_leased", side_effect=fake_leased):
+                with (
+                    mock.patch.object(tts_server, "_s3_object_exists", return_value=exists_val),
+                    mock.patch.object(tts_server, "_clone_voice_leased", side_effect=fake_leased),
+                ):
                     r = self._post(companion_id="Bob-2", **data)
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["voice_clone_id"], "voice_clones/Bob-2/prompt.pt")
@@ -422,20 +427,21 @@ class CloneVoiceTests(unittest.TestCase):
 
             transport = httpx.ASGITransport(app=tts_server.app)
             async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-                return await asyncio.gather(*(
-                    c.post("/clone-voice", files=files, data={"companion_id": "bob"}) for _ in range(2)
-                ))
+                return await asyncio.gather(
+                    *(c.post("/clone-voice", files=files, data={"companion_id": "bob"}) for _ in range(2))
+                )
 
         tts_server._mgr._state = ModelState.GPU
         try:
-            with mock.patch.object(tts_server, "_s3_object_exists", side_effect=exists), \
-                    mock.patch.object(tts_server, "_clone_voice_leased", side_effect=fake_leased):
+            with (
+                mock.patch.object(tts_server, "_s3_object_exists", side_effect=exists),
+                mock.patch.object(tts_server, "_clone_voice_leased", side_effect=fake_leased),
+            ):
                 codes = sorted(r.status_code for r in asyncio.run(run()))
             self.assertEqual(codes, [200, 409])
         finally:
             tts_server._mgr._state = ModelState.UNLOADED
             tts_server._mgr._idle.set()
-
 
 
 class SynthesiseFileIoTests(unittest.TestCase):
@@ -480,8 +486,15 @@ class SynthesiseFileIoTests(unittest.TestCase):
         # Every way the WAV can reach the disk, not just a bare open() in tts_server:
         # soundfile writes through libsndfile, tempfile opens through io.open.
         targets = [
-            (builtins, "open"), (io, "open"), (os, "open"), (os, "unlink"),
-            (tempfile, "NamedTemporaryFile"), (sf, "write"), (sf, "read"), (sf, "info"), (sf, "SoundFile"),
+            (builtins, "open"),
+            (io, "open"),
+            (os, "open"),
+            (os, "unlink"),
+            (tempfile, "NamedTemporaryFile"),
+            (sf, "write"),
+            (sf, "read"),
+            (sf, "info"),
+            (sf, "SoundFile"),
         ]
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(tts_server, "_generate_audio", fake_generate))
@@ -527,8 +540,10 @@ class GenerationErrorMappingTests(unittest.TestCase):
     def test_no_speaker_and_no_listed_speakers_is_422(self):
         custom = mock.Mock()
         custom.get_supported_speakers.return_value = None
-        with mock.patch.object(tts_server, "_mgr", mock.Mock(custom_model=custom)), \
-                mock.patch.object(tts_server, "DEFAULT_SPEAKER", ""):
+        with (
+            mock.patch.object(tts_server, "_mgr", mock.Mock(custom_model=custom)),
+            mock.patch.object(tts_server, "DEFAULT_SPEAKER", ""),
+        ):
             resp = asyncio.run(tts_server._plan_generation(tts_server.SynthesiseRequest(text="hi"), "req-1"))
         self.assertEqual(resp.status_code, 422)
         self.assertEqual(json.loads(resp.body)["available_speakers"], [])
@@ -539,9 +554,11 @@ class S3CredentialTests(unittest.TestCase):
 
     def test_missing_credentials_are_refused(self):
         for key, secret in (("", ""), ("key", ""), ("", "secret")):
-            with mock.patch.object(tts_server, "S3_ACCESS_KEY_ID", key), \
-                    mock.patch.object(tts_server, "S3_SECRET_ACCESS_KEY", secret), \
-                    mock.patch.object(tts_server, "_s3_client", None):
+            with (
+                mock.patch.object(tts_server, "S3_ACCESS_KEY_ID", key),
+                mock.patch.object(tts_server, "S3_SECRET_ACCESS_KEY", secret),
+                mock.patch.object(tts_server, "_s3_client", None),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
                     tts_server._require_s3_credentials()
                 with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
@@ -562,17 +579,21 @@ class S3CredentialTests(unittest.TestCase):
             async with tts_server.lifespan(tts_server.app):
                 pass
 
-        with mock.patch.object(tts_server, "S3_ACCESS_KEY_ID", ""), \
-                mock.patch.object(tts_server, "S3_SECRET_ACCESS_KEY", ""):
-            with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
-                asyncio.run(start())
+        with (
+            mock.patch.object(tts_server, "S3_ACCESS_KEY_ID", ""),
+            mock.patch.object(tts_server, "S3_SECRET_ACCESS_KEY", ""),
+            self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"),
+        ):
+            asyncio.run(start())
 
     def test_configured_credentials_reach_boto3(self):
         boto3 = mock.Mock()
-        with mock.patch.object(tts_server, "S3_ACCESS_KEY_ID", "key"), \
-                mock.patch.object(tts_server, "S3_SECRET_ACCESS_KEY", "secret"), \
-                mock.patch.object(tts_server, "_s3_client", None), \
-                mock.patch.dict(sys.modules, {"boto3": boto3}):
+        with (
+            mock.patch.object(tts_server, "S3_ACCESS_KEY_ID", "key"),
+            mock.patch.object(tts_server, "S3_SECRET_ACCESS_KEY", "secret"),
+            mock.patch.object(tts_server, "_s3_client", None),
+            mock.patch.dict(sys.modules, {"boto3": boto3}),
+        ):
             tts_server._get_s3_client()
         kwargs = boto3.client.call_args.kwargs
         self.assertEqual((kwargs["aws_access_key_id"], kwargs["aws_secret_access_key"]), ("key", "secret"))
@@ -685,8 +706,10 @@ class GenerationErrorTests(unittest.TestCase):
         custom = self._custom()
         custom.get_supported_speakers.return_value = ["vivian", "ryan"]
         custom.generate_custom_voice.return_value = ([np.zeros(10, dtype="<f4")], 24000)
-        with mock.patch.object(tts_server, "_mgr", _Models(custom=custom)), \
-                mock.patch.object(tts_server, "DEFAULT_SPEAKER", ""):
+        with (
+            mock.patch.object(tts_server, "_mgr", _Models(custom=custom)),
+            mock.patch.object(tts_server, "DEFAULT_SPEAKER", ""),
+        ):
             req = tts_server.SynthesiseRequest(text="hi", voice_description="a calm voice", emotion="happy")
             audio, rate = asyncio.run(tts_server._generate_audio_leased(req))
         self.assertEqual((len(audio), rate), (10, 24000))
@@ -701,8 +724,10 @@ class GenerationErrorTests(unittest.TestCase):
         base = mock.Mock(spec=["generate_voice_clone"])  # no generate_voice_design, as the real Base model
         custom = self._custom()
         custom.generate_custom_voice.return_value = ([np.zeros(10, dtype="<f4")], 24000)
-        with mock.patch.object(tts_server, "_mgr", _Models(base=base, custom=custom)), \
-                mock.patch.object(tts_server, "DEFAULT_SPEAKER", "vivian"):
+        with (
+            mock.patch.object(tts_server, "_mgr", _Models(base=base, custom=custom)),
+            mock.patch.object(tts_server, "DEFAULT_SPEAKER", "vivian"),
+        ):
             req = tts_server.SynthesiseRequest(text="hi", voice_description="a gravelly old sailor")
             audio, rate = asyncio.run(tts_server._generate_audio_leased(req))
         self.assertEqual(len(audio), 10)
@@ -738,8 +763,10 @@ class GenerationErrorTests(unittest.TestCase):
         ):
             custom = mock.Mock()
             custom.generate_custom_voice.side_effect = exc
-            with mock.patch.object(tts_server, "_gpu_memory_info", return_value=None), \
-                    mock.patch.object(tts_server, "logger") as log:
+            with (
+                mock.patch.object(tts_server, "_gpu_memory_info", return_value=None),
+                mock.patch.object(tts_server, "logger") as log,
+            ):
                 got, body = self._run(_Models(custom=custom), text="hi", speaker="ryan")
             self.assertEqual(got, status, exc)
             self.assertNotIn("/srv/models", str(body), exc)
@@ -765,10 +792,10 @@ class ListSpeakersTests(unittest.TestCase):
 
         custom = mock.Mock()
         custom.get_supported_speakers.return_value = ["vivian", "Ryan", "ono_anna", "sohee", "someone_new"]
-        with mock.patch.object(tts_server, "_mgr", _Leased(custom=custom)), \
-                mock.patch.object(tts_server, "_get_supported_languages", return_value=["en", "zh"]):
+        with (
+            mock.patch.object(tts_server, "_mgr", _Leased(custom=custom)),
+            mock.patch.object(tts_server, "_get_supported_languages", return_value=["en", "zh"]),
+        ):
             body = asyncio.run(tts_server.list_speakers())
         langs = {s["id"]: s["language"] for s in body["speakers"]}
-        self.assertEqual(
-            langs, {"vivian": "zh", "Ryan": "en", "ono_anna": "ja", "sohee": "ko", "someone_new": None}
-        )
+        self.assertEqual(langs, {"vivian": "zh", "Ryan": "en", "ono_anna": "ja", "sohee": "ko", "someone_new": None})
