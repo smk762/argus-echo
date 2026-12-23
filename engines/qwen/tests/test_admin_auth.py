@@ -18,9 +18,8 @@ if "torch" not in sys.modules:
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
     sys.modules["torch"] = _torch
 
-from fastapi.testclient import TestClient  # noqa: E402
-
 import tts_server  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 ROUTES = ("/admin/evict", "/admin/unload", "/admin/wake")
 

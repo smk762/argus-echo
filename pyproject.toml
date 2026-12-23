@@ -78,9 +78,9 @@ plugins = ["pydantic.mypy"]
 [tool.ruff]
 target-version = "py312"
 line-length = 120
-# engines/ are servers salvaged from earlier repos, each with its own environment. whisper, wyoming and grok are held
-# to these rules; the others are linted only for real errors in CI's engine jobs until each is cleaned up (#8).
-extend-exclude = ["src/argus_echo/_version.py", "engines/miso", "engines/xtts", "engines/qwen"]
+# engines/ are servers salvaged from earlier repos, each with its own environment. whisper, wyoming, grok and qwen
+# are held to these rules; miso and xtts are linted only for real errors in CI's engine jobs until each is cleaned up (#8).
+extend-exclude = ["src/argus_echo/_version.py", "engines/miso", "engines/xtts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]

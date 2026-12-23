@@ -121,22 +121,34 @@ class SpeechTokenizerMovesWithTheModelTest(unittest.TestCase):
 
 class S3EndpointRefusedAtStartupTest(unittest.TestCase):
     def _check(self, **overrides):
-        values = {"S3_ACCESS_KEY_ID": "k", "S3_SECRET_ACCESS_KEY": "s", "S3_ENDPOINT_URL": "https://s3.example",
-                  "S3_BUCKET_NAME": "voice-qwen", "S3_PUBLIC_URL": "", **overrides}
+        values = {
+            "S3_ACCESS_KEY_ID": "k",
+            "S3_SECRET_ACCESS_KEY": "s",
+            "S3_ENDPOINT_URL": "https://s3.example",
+            "S3_BUCKET_NAME": "voice-qwen",
+            "S3_PUBLIC_URL": "",
+            **overrides,
+        }
         with mock.patch.multiple(tts_server, **values):
             tts_server._require_s3_credentials()
 
     def _upload_url(self, **overrides):
-        values = {"S3_ENDPOINT_URL": "https://s3.example", "S3_BUCKET_NAME": "voice-qwen", "S3_PUBLIC_URL": "",
-                  "_get_s3_client": lambda: mock.Mock(), **overrides}
+        values = {
+            "S3_ENDPOINT_URL": "https://s3.example",
+            "S3_BUCKET_NAME": "voice-qwen",
+            "S3_PUBLIC_URL": "",
+            "_get_s3_client": lambda: mock.Mock(),
+            **overrides,
+        }
         with mock.patch.multiple(tts_server, **values):
             return tts_server._upload_to_s3(b"wav", "generated/a.wav")
 
     def test_the_public_url_defaults_to_the_configured_endpoint_and_bucket(self):
         for public in ("", "  "):  # compose passes an empty S3_PUBLIC_URL when the deployment sets none
             with self.subTest(public=public):
-                url = self._upload_url(S3_ENDPOINT_URL="https://s3.example:9000/", S3_BUCKET_NAME="clones",
-                                       S3_PUBLIC_URL=public)
+                url = self._upload_url(
+                    S3_ENDPOINT_URL="https://s3.example:9000/", S3_BUCKET_NAME="clones", S3_PUBLIC_URL=public
+                )
                 self.assertEqual(url, "https://s3.example:9000/clones/generated/a.wav")
 
     def test_an_explicit_public_url_is_kept(self):

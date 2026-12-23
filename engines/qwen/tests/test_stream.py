@@ -23,7 +23,6 @@ if "torch" not in sys.modules:
     sys.modules["torch"] = _torch
 
 import numpy as np  # noqa: E402
-
 import tts_server  # noqa: E402
 from argus_cortex import ModelState  # noqa: E402
 from tts_server import TTSModelManager  # noqa: E402
@@ -54,7 +53,10 @@ class SplitSentencesTests(unittest.TestCase):
         self.assertEqual(tts_server._split_sentences(f"{S1} Bye."), [f"{S1} Bye."])
 
     def test_cjk_punctuation_and_blank_lines(self):
-        a, b = "今天天气很好，我们一起去公园散步吧，好不好呀朋友们。", "明天可能会下雨，所以记得带上雨伞出门，别忘了哦朋友们！"
+        a, b = (
+            "今天天气很好，我们一起去公园散步吧，好不好呀朋友们。",
+            "明天可能会下雨，所以记得带上雨伞出门，别忘了哦朋友们！",
+        )
         self.assertEqual(tts_server._split_sentences(a + b), [a, b])
         self.assertEqual(tts_server._split_sentences(f"{S1[:-1]}\n\n{S2}"), [S1[:-1], S2])
 
@@ -96,9 +98,17 @@ def _manager(custom) -> TTSModelManager:
 async def _post(body: dict, on_message, disconnect: asyncio.Event, spec_version: str = "2.4"):
     raw = json.dumps(body).encode()
     scope = {
-        "type": "http", "asgi": {"version": "3.0", "spec_version": spec_version}, "http_version": "1.1",
-        "method": "POST", "scheme": "http", "path": "/synthesise/stream", "raw_path": b"/synthesise/stream",
-        "query_string": b"", "root_path": "", "client": ("t", 1), "server": ("t", 80),
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/synthesise/stream",
+        "raw_path": b"/synthesise/stream",
+        "query_string": b"",
+        "root_path": "",
+        "client": ("t", 1),
+        "server": ("t", 80),
         "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode())],
     }
     sent = False
@@ -196,8 +206,11 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         )
         for body, custom, status in cases:
             mgr = _manager(custom)
-            with mock.patch.object(tts_server, "_mgr", mgr), mock.patch.object(tts_server, "DEFAULT_SPEAKER", ""), \
-                    mock.patch.object(tts_server, "_gpu_memory_info", return_value=None):
+            with (
+                mock.patch.object(tts_server, "_mgr", mgr),
+                mock.patch.object(tts_server, "DEFAULT_SPEAKER", ""),
+                mock.patch.object(tts_server, "_gpu_memory_info", return_value=None),
+            ):
                 out = Collector()
                 await _post(body, out, asyncio.Event())
             self.assertEqual(out.status, status, body)
@@ -208,8 +221,10 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         base = mock.Mock()
         mgr = _manager(FakeCustom())
         mgr._base_model = base
-        with mock.patch.object(tts_server, "_mgr", mgr), \
-                mock.patch.object(tts_server, "_get_clone_prompt", side_effect=ValueError("Voice clone not found")):
+        with (
+            mock.patch.object(tts_server, "_mgr", mgr),
+            mock.patch.object(tts_server, "_get_clone_prompt", side_effect=ValueError("Voice clone not found")),
+        ):
             out = Collector()
             await _post({"text": TEXT, "voice_clone_id": "voice_clones/nobody/prompt.pt"}, out, asyncio.Event())
         self.assertEqual(out.status, 422)
@@ -222,8 +237,10 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         base.generate_voice_clone.side_effect = lambda text, **kw: ([np.zeros(4, dtype="<f4")], 24000)
         mgr = _manager(None)
         mgr._base_model = base
-        with mock.patch.object(tts_server, "_mgr", mgr), \
-                mock.patch.object(tts_server, "_get_clone_prompt", return_value=prompt) as load:
+        with (
+            mock.patch.object(tts_server, "_mgr", mgr),
+            mock.patch.object(tts_server, "_get_clone_prompt", return_value=prompt) as load,
+        ):
             out = Collector()
             await _post({"text": TEXT, "voice_clone_id": "voice_clones/a/prompt.pt"}, out, asyncio.Event())
         self.assertEqual(out.status, 200)
@@ -238,9 +255,8 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         custom = FakeCustom(fail_on={2: RuntimeError("boom")})
         mgr = self._use(custom)
         out = Collector()
-        with mock.patch.object(tts_server, "logger") as log:
-            with self.assertRaises(tts_server.StreamAborted):
-                await _post({"text": TEXT, "speaker": "ryan"}, out, asyncio.Event())
+        with mock.patch.object(tts_server, "logger") as log, self.assertRaises(tts_server.StreamAborted):
+            await _post({"text": TEXT, "speaker": "ryan"}, out, asyncio.Event())
         self.assertEqual(out.status, 200)
         self.assertEqual(len(out.chunks), 1)
         self.assertFalse(out.ended)  # no final empty body message: the stream was not ended
@@ -260,12 +276,12 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                     task = asyncio.ensure_future(
                         _post({"text": TEXT, "speaker": "ryan"}, out, hangup, spec_version=spec_version)
                     )
-                    await _until(lambda: len(custom.texts) == 2)
+                    await _until(lambda custom=custom: len(custom.texts) == 2)
                     hangup.set()  # the client goes away while sentence 2 renders
                     await asyncio.wait_for(task, 2)
                     self.assertEqual(mgr._in_use, 1)  # sentence 2's thread still runs: lease kept
                     gate.set()
-                    await _until(lambda: mgr._in_use == 0)
+                    await _until(lambda mgr=mgr: mgr._in_use == 0)
                     await asyncio.sleep(0.05)
                 self.assertEqual(custom.texts, [S1, S2])  # sentence 3 was never rendered
                 self.assertEqual(len(out.chunks), 1)

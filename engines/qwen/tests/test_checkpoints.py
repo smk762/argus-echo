@@ -25,12 +25,11 @@ if "torch" not in sys.modules:
     sys.modules["torch"] = _torch
 
 import numpy as np  # noqa: E402
+import tts_server  # noqa: E402
+from argus_cortex import ModelState  # noqa: E402
 from argus_cortex import hashing as cortex_hashing  # noqa: E402
 from argus_cortex.hashing import sha256_hex  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-
-import tts_server  # noqa: E402
-from argus_cortex import ModelState  # noqa: E402
 from tts_server import TTSModelManager  # noqa: E402
 
 TOKEN = "s3cret"
@@ -79,8 +78,9 @@ class CheckpointTestCase(unittest.TestCase):
         self.root = self.tmp / "ckpt"
         self.root.mkdir()
         self.stock = {
-            "Qwen/Qwen3-TTS-12Hz-0.6B-Base": _write_model(self.tmp / "stock-base", tts_model_type="base",
-                                                          weights=b"stock base"),
+            "Qwen/Qwen3-TTS-12Hz-0.6B-Base": _write_model(
+                self.tmp / "stock-base", tts_model_type="base", weights=b"stock base"
+            ),
             "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice": _write_model(self.tmp / "stock-cv", weights=b"stock cv"),
         }
         self.calls = []  # torch.manual_seed and generate calls, in order
@@ -264,9 +264,7 @@ class AdminLoadTests(CheckpointTestCase):
             with self.assertRaisesRegex(RuntimeError, "unexpected EOF"):
                 self.lease_once()
             self.assertEqual(self.mgr.state, ModelState.ERROR)
-            self.assertEqual(
-                self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None}
-            )
+            self.assertEqual(self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None})
             self.lease_once()  # the next request loads stock
         self.assertEqual(self.loads[-2:], list(self.stock))
         self.assertIsNone(self.mgr.weights["checkpoint"])
@@ -280,9 +278,12 @@ class AdminLoadTests(CheckpointTestCase):
         def broken(device):
             raise RuntimeError("CUDA error: unspecified launch failure")
 
-        with mock.patch.object(self.mgr, "_move_to_device", broken), mock.patch.object(tts_server, "DEVICE", "cuda:0"):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(self.mgr.demote_to_cpu())
+        with (
+            mock.patch.object(self.mgr, "_move_to_device", broken),
+            mock.patch.object(tts_server, "DEVICE", "cuda:0"),
+            self.assertRaises(RuntimeError),
+        ):
+            asyncio.run(self.mgr.demote_to_cpu())
         self.assertEqual(self.mgr.state, ModelState.ERROR)
         self.assertIsNone(self.mgr.base_model)
         self.assertEqual(self.mgr.weights, {"checkpoint": None, "fingerprint": None, "files": None, "models": None})
@@ -311,7 +312,10 @@ class AdminLoadTests(CheckpointTestCase):
     def test_health_reports_the_image_identity(self):
         image = self.client.get("/health").json()["image"]
         self.assertEqual((image["version"], image["revision"]), (None, None))
-        with mock.patch.object(tts_server, "ECHO_VERSION", "0.2.0"), mock.patch.object(tts_server, "ECHO_REVISION", "abc"):
+        with (
+            mock.patch.object(tts_server, "ECHO_VERSION", "0.2.0"),
+            mock.patch.object(tts_server, "ECHO_REVISION", "abc"),
+        ):
             image = self.client.get("/health").json()["image"]
         self.assertEqual((image["version"], image["revision"]), ("0.2.0", "abc"))
 
@@ -319,8 +323,13 @@ class AdminLoadTests(CheckpointTestCase):
         """#32: the library versions that shape the audio, so a revision isn't mistaken for a fixed stack."""
         import importlib.metadata
 
-        versions = {"qwen-tts": "0.1.1", "transformers": "4.57.3", "accelerate": "1.12.0", "torchaudio": "2.6.0",
-                    "numpy": "2.4.6"}
+        versions = {
+            "qwen-tts": "0.1.1",
+            "transformers": "4.57.3",
+            "accelerate": "1.12.0",
+            "torchaudio": "2.6.0",
+            "numpy": "2.4.6",
+        }
         tts_server._runtime.cache_clear()
         self.addCleanup(tts_server._runtime.cache_clear)
         with mock.patch.object(importlib.metadata, "version", lambda name: versions[name]):
@@ -332,8 +341,10 @@ class AdminLoadTests(CheckpointTestCase):
 class SeedTests(CheckpointTestCase):
     def test_synthesise_seeds_every_rng_before_sampling(self):
         seeded = []
-        with mock.patch.object(tts_server.random, "seed", lambda s: seeded.append(("random", s))), \
-                mock.patch.object(np.random, "seed", lambda s: seeded.append(("numpy", s))):
+        with (
+            mock.patch.object(tts_server.random, "seed", lambda s: seeded.append(("random", s))),
+            mock.patch.object(np.random, "seed", lambda s: seeded.append(("numpy", s))),
+        ):
             r = self.client.post("/synthesise", json={"text": "hello there", "speaker": "ryan", "seed": 42})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["seed"], 42)
@@ -356,8 +367,14 @@ class SeedTests(CheckpointTestCase):
         self.assertEqual(len(r.content), 3 * 10 * 4)
         self.assertEqual(
             self.calls,
-            [("manual_seed", 100), ("generate", s1), ("manual_seed", 101), ("generate", s2),
-             ("manual_seed", 102), ("generate", s3)],
+            [
+                ("manual_seed", 100),
+                ("generate", s1),
+                ("manual_seed", 101),
+                ("generate", s2),
+                ("manual_seed", 102),
+                ("generate", s3),
+            ],
         )
 
     def test_out_of_range_seeds_are_refused(self):
@@ -391,9 +408,8 @@ class SeedTests(CheckpointTestCase):
     def test_a_seeded_wait_that_times_out_lets_unseeded_ones_go(self):
         gate = tts_server._RngGate()
         with gate.shared():
-            with self.assertRaises(tts_server.RngBusy):
-                with gate.exclusive(0.05):
-                    pass
+            with self.assertRaises(tts_server.RngBusy), gate.exclusive(0.05):
+                pass
             with gate.shared(0.05):  # no longer held back by the seeded one that gave up
                 pass
 
@@ -406,22 +422,30 @@ class SeedTests(CheckpointTestCase):
 class FingerprintTests(CheckpointTestCase):
     # The worked example in docs/api.md ("Weights fingerprint"): keep the two in step.
     DOC_FILES = [
-        {"name": "custom_voice/model.safetensors",
-         "sha256": "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c"},
-        {"name": "custom_voice/config.json",
-         "sha256": "b79606fb3afea5bd1609ed40b622142f1c98125abcfe89a76a661b0e8e343910"},
-        {"name": "base/model.safetensors",
-         "sha256": "cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2"},
+        {
+            "name": "custom_voice/model.safetensors",
+            "sha256": "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c",
+        },
+        {
+            "name": "custom_voice/config.json",
+            "sha256": "b79606fb3afea5bd1609ed40b622142f1c98125abcfe89a76a661b0e8e343910",
+        },
+        {
+            "name": "base/model.safetensors",
+            "sha256": "cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2",
+        },
     ]
 
     def test_fingerprints_match_the_documented_example(self):
         f = self.DOC_FILES
-        self.assertEqual(tts_server._slot_fingerprint(f, "custom_voice"),
-                         "b955ea711653a31092cf4acad596e71ac31cb8f85c6feabe209f32ada86fecfb")
-        self.assertEqual(tts_server._slot_fingerprint(f, "base"),
-                         "8763f2a5235402fc83d026fd46b563e7fa6c7b0c9d12a3cad770d4856148eebc")
-        self.assertEqual(tts_server._fingerprint(f),
-                         "e205d97735019470b091f339590c5f050f068b0f7817439400ed4337db73c89c")
+        self.assertEqual(
+            tts_server._slot_fingerprint(f, "custom_voice"),
+            "b955ea711653a31092cf4acad596e71ac31cb8f85c6feabe209f32ada86fecfb",
+        )
+        self.assertEqual(
+            tts_server._slot_fingerprint(f, "base"), "8763f2a5235402fc83d026fd46b563e7fa6c7b0c9d12a3cad770d4856148eebc"
+        )
+        self.assertEqual(tts_server._fingerprint(f), "e205d97735019470b091f339590c5f050f068b0f7817439400ed4337db73c89c")
         by_hand = (
             b"custom_voice/config.json:b79606fb3afea5bd1609ed40b622142f1c98125abcfe89a76a661b0e8e343910\n"
             b"custom_voice/model.safetensors:9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c\n"
@@ -482,7 +506,9 @@ class FingerprintTests(CheckpointTestCase):
         self.assertEqual(r.headers["x-echo-checkpoint"], "forge/run%207")
         self.assertEqual(r.headers["x-echo-weights"], models["custom_voice"]["fingerprint"])
         with mock.patch.object(tts_server, "_get_clone_prompt", lambda clone_id: ["prompt"]):
-            r = self.client.post("/synthesise/stream", json={"text": "hi", "voice_clone_id": "voice_clones/x/prompt.pt"})
+            r = self.client.post(
+                "/synthesise/stream", json={"text": "hi", "voice_clone_id": "voice_clones/x/prompt.pt"}
+            )
         self.assertEqual(r.headers["x-echo-model"], "base")
         self.assertEqual(r.headers["x-echo-checkpoint"], "")  # base is stock here
         self.assertEqual(r.headers["x-echo-weights"], models["base"]["fingerprint"])
@@ -529,8 +555,10 @@ class FingerprintTests(CheckpointTestCase):
         loaded = self.mgr.weights
         hashed = []
         real = tts_server._sha256
-        with mock.patch.object(tts_server, "DEVICE", "cuda:0"), \
-                mock.patch.object(tts_server, "_sha256", lambda p: hashed.append(p) or real(p)):
+        with (
+            mock.patch.object(tts_server, "DEVICE", "cuda:0"),
+            mock.patch.object(tts_server, "_sha256", lambda p: hashed.append(p) or real(p)),
+        ):
             asyncio.run(self.mgr.demote_to_cpu())
             self.assertEqual(self.mgr.state, ModelState.CPU)
             self.lease_once()  # promotes the same models back
