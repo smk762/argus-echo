@@ -4,6 +4,14 @@
 
 ### Security
 
+- **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty
+  `MISO_STT_URL` again means no transcription. It no longer falls through to `ARGUS_WHISPER_URL` (environment or
+  suite file), and compose no longer copies that name into `MISO_STT_URL`. Set `MISO_STT_URL`, or the old name
+  `MISO_WHISPER_URL`, to an absolute `http(s)` URL before clip audio is sent; `off` keeps transcription off.
+  `/health` reports `stt_enabled`, `stt_source` and `stt_suite_whisper_ignored` (true when a suite Whisper URL is
+  set and not used). A `/clone-voice` that would have used that fallback logs `clone_stt_suite_fallback_ignored`;
+  one that sends clips logs `clone_reference_to_stt` with the variable that opted in. **Migration:** a deployment
+  that relied on the 0.4.0 fallthrough must set `MISO_STT_URL` explicitly (for example `http://whisper:8031`).
 - **Miso's synthesis owner check has no way past it, and `GET /clones` gives no transcript.** Inside the server,
   a caller that left out the consumer skipped the owner check on an owned clone (the routes always passed it, so
   no request did). Left out, it is now the caller with no bearer, who gets no owned clone. `GET /clones`, which
@@ -186,11 +194,11 @@
   keeps transcription off. **Migration:** this changes where voice audio goes. On a host that sets
   `ARGUS_WHISPER_URL` (environment or suite file) and left `MISO_STT_URL` empty, upgrading starts sending the
   reference clips of every `/clone-voice` with an empty `reference_text` to that engine; set `MISO_STT_URL=off` to
-  keep them on the Miso host. A value that is not an absolute `http(s)` URL now stops Miso at startup, naming the
+  keep them on the Miso host. **Withdrawn:** an empty `MISO_STT_URL` no longer falls through (see Unreleased). A value that is not an absolute `http(s)` URL now stops Miso at startup, naming the
   variable, instead of failing on the first clone.
 - compose: a Wyoming bridge whose `WYOMING_*_ENGINE_URL` is unset uses the engine's suite-wide URL when the shell
   or `.env` sets it (`ARGUS_XTTS_URL`, `ARGUS_MISO_URL`, `ARGUS_TTS_URL` for Qwen, `ARGUS_WHISPER_URL`), then the
-  engine in the compose project as before; `MISO_STT_URL` falls back to `ARGUS_WHISPER_URL` the same way.
+  engine in the compose project as before. `MISO_STT_URL` no longer falls back to `ARGUS_WHISPER_URL` (see Unreleased).
 - `GET /health` is no longer listed in an engine's `/openapi.json` (`install_health` registers it outside the
   document).
 - `gpu-tenant.yaml` gives Qwen `vram_mb: 5800`, measured for compose's default (0.6b with `both`, which can clone)

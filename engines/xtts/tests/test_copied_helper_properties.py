@@ -45,6 +45,10 @@ def _load(engine: str, module: str):
     # Miso wraps structlog's get_logger and configure at import. Put them back, so this engine's other tests run
     # with the structlog they run with when this file isn't collected.
     kept = (structlog.get_logger, structlog.stdlib.get_logger, structlog.configure)
+    # Servers import modules that sit beside them (miso: stt_opt_in). pytest's cwd is this engine, so that
+    # directory has to be on the path for the import, the same as when the server is started from there.
+    engine_dir = str(ENGINES_DIR / engine)
+    sys.path.insert(0, engine_dir)
     try:
         spec = importlib.util.spec_from_file_location(module, ENGINES_DIR / engine / f"{module}.py")
         server = importlib.util.module_from_spec(spec)
@@ -52,6 +56,7 @@ def _load(engine: str, module: str):
         spec.loader.exec_module(server)
     finally:
         structlog.get_logger, structlog.stdlib.get_logger, structlog.configure = kept
+        sys.path.remove(engine_dir)
     return server
 
 

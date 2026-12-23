@@ -67,12 +67,12 @@ Env vars:
   MISO_STT_URL          — echo's speech-to-text engine (whisper, `POST /transcribe`).
                           When set, /clone-voice with an empty `reference_text`
                           transcribes each clip there; a failure is a 502/503/504,
-                          never a silent empty transcript. Resolved as an argus-cortex
-                          peer: MISO_STT_URL, then MISO_WHISPER_URL (the old name), then
-                          the suite-wide ARGUS_WHISPER_URL. None set (default) leaves
-                          such clones without a transcript; `off` does the same
-                          whatever the suite sets. A value that is not an http(s) URL
-                          stops the server at startup.
+                          never a silent empty transcript. An empty value means no
+                          transcription: it does not fall through to the suite-wide
+                          ARGUS_WHISPER_URL (that would upload reference clips without
+                          an explicit opt-in). MISO_WHISPER_URL is the old name and
+                          still counts. `off` keeps transcription off. A value that is
+                          not an http(s) URL stops the server at startup.
   MISO_STT_TIMEOUT_S    — per-clip timeout for that call (default 60)
   Idle lifecycle (unloaded → cpu → gpu, like the XTTS and ModernBERT sidecars):
   MISO_KEEP_ALIVE_GPU   — idle s on GPU before leaving it (default 300).
@@ -226,7 +226,7 @@ from argus_cortex.auth import admin_bearer, check_bearer
 from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
-from argus_cortex.peers import peer_url
+from stt_opt_in import stt_opt_in, stt_url, suite_whisper_ignored
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
@@ -329,14 +329,18 @@ FRAME_MS = 80  # one Miso/Mimi frame
 # Head-room on the prompt-length estimate (Mimi frame rounding, tokenizer drift).
 CONTEXT_TOKEN_MARGIN = 8
 # Fills an empty /clone-voice reference_text. Env only: a request can't point Miso at a URL.
-# argus-cortex's peer order: MISO_STT_URL, the old MISO_WHISPER_URL, then the suite-wide ARGUS_WHISPER_URL. A blank
-# one falls through to the next, `off` stops there, and a value that is not an http(s) URL stops the server at
-# startup (PeerRefused names the variable, never the value).
+# An empty MISO_STT_URL does not fall through to ARGUS_WHISPER_URL. MISO_WHISPER_URL (the old name) still
+# counts as opt-in. `off` stops there. A value that is not an http(s) URL stops the server at startup
+# (PeerRefused names the variable, never the value).
 def _stt_url() -> str:
-    return peer_url("whisper", "MISO_STT_URL", "MISO_WHISPER_URL") or ""
+    return stt_url()
 
 
 STT_URL = _stt_url()
+# Which Miso variable opted in, or None when clips are not sent. /health and clone-voice logs name it.
+STT_SOURCE = stt_opt_in() if STT_URL else None
+# ARGUS_WHISPER_URL is set, but reference clips are not uploaded there.
+STT_SUITE_WHISPER_IGNORED = suite_whisper_ignored() and not STT_URL
 STT_TIMEOUT_S = float(os.getenv("MISO_STT_TIMEOUT_S", "60"))
 # Tests swap in an httpx.MockTransport; None is a real network transport.
 _STT_TRANSPORT = None
@@ -2878,6 +2882,8 @@ async def clone_voice(
     ref_text_source = "request" if ref_text else None
     stt_info = None
     if not ref_text and STT_URL:
+        # Named in the log so each upload of reference audio says which setting opted in. The URL is not logged.
+        logger.info("clone_reference_to_stt", companion_id=companion_id, source=STT_SOURCE)
         # Transcribe what is stored (the clips that survived preprocessing, trimmed
         # and capped), not an upload: Miso conditions on the (audio, text) pair.
         pieces = _stored_clip_pieces(ref_audio, lengths, SAMPLE_RATE // 2)
@@ -2887,6 +2893,12 @@ async def clone_voice(
             logger.warning("clone_transcribe_failed", companion_id=companion_id, status=exc.status, error=str(exc))
             return exc.response()
         ref_text_source = "stt"
+    elif not ref_text and STT_SUITE_WHISPER_IGNORED:
+        logger.warning(
+            "clone_stt_suite_fallback_ignored",
+            companion_id=companion_id,
+            reason="MISO_STT_URL is unset; ARGUS_WHISPER_URL is not an opt-in for reference clips",
+        )
 
     speaker = DEFAULT_SPEAKER
     prompt = {
@@ -3497,6 +3509,10 @@ def _health_fields(busy: Optional[dict]) -> dict:
         "error": _mgr.error,
         "rss_mb": _rss_mb(),
         "gpu": _gpu_memory_info(),
+        # Where an empty reference_text would send clip audio. suite_whisper_ignored is the declined fallback.
+        "stt_enabled": bool(STT_URL),
+        "stt_source": STT_SOURCE,
+        "stt_suite_whisper_ignored": STT_SUITE_WHISPER_IGNORED,
     }
 
 
