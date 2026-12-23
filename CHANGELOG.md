@@ -48,6 +48,7 @@
 
 ### Changed
 
+- **Qwen is held to the root ruff rules** (check and format), like whisper, wyoming and grok (#8).
 - **Breaking: a Miso server started by hand listens on `127.0.0.1`.** `python miso_server.py` and `run_server.sh`
   bound every interface while `UVICORN_HOST` was unset, and synthesis is unauthenticated. The image now sets
   `UVICORN_HOST=0.0.0.0` itself, so containers are unchanged. **Migration:** a hand-started server that other

@@ -22,13 +22,12 @@ from unittest import mock
 
 import numpy as np
 import pytest
+import test_clones
+import tts_server
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from safetensors.numpy import save
-
-import test_clones
-import tts_server
 from test_clones import FakeItem, FakeS3, FakeTensor, packed
 
 # A fixture set up once for every example of a test: each test below resets what an example changes.
