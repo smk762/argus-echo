@@ -16,7 +16,8 @@
   before synthesis and reloaded on the next request. A request is `503` if that count cannot be recorded, so xAI
   is not called without it. The limit stays one total for the engine, shared by every consumer and by every
   process that shares that directory, not a per-consumer allowance. A record that cannot be read is treated as
-  already spent, so a corrupt file cannot reset the cap. **Migration:** none. Deleting that file, or pointing
+  already spent, so a corrupt file cannot reset the cap. The check and the charge run under a lock file in that
+  directory; a request that cannot take the lock is `503` too, never run without it. **Migration:** none. Deleting that file, or pointing
   `GROK_DATA_DIR` at an empty directory, starts the day again.
 - **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the

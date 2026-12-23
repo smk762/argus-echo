@@ -137,8 +137,11 @@ so three things bound who can spend it and how much:
   total for the engine, shared by every consumer and by every process that shares `GROK_DATA_DIR`: it is not a
   per-consumer budget, so one consumer can use all of it. It is stored under `GROK_DATA_DIR` as
   `daily-chars/<YYYY-MM-DD>.json`, keyed by the UTC date, and reloaded after a restart, crash or redeploy, so
-  restarting the process does not reset the day's spend. If that count cannot be recorded, synthesis is `503` and
-  xAI is not called. A record that cannot be read counts as already spent, so a corrupt file cannot clear the day.
+  restarting the process does not reset the day's spend. A request's characters are checked and added in one step,
+  before xAI is called, under a lock (`daily-chars/.lock`) that every process sharing the directory takes, so
+  requests arriving together can't each pass the check on the same count; what xAI then refuses is given back.
+  If the count cannot be recorded, or that lock cannot be taken, synthesis is `503` and xAI is not called. A
+  record that cannot be read counts as already spent, so a corrupt file cannot clear the day.
   Deleting the day's file, or an empty `GROK_DATA_DIR`, starts the day again. `GROK_DAILY_CHARS=0` removes the
   limit.
 
