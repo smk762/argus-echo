@@ -79,9 +79,10 @@ services:
       MISO_KEEP_ALIVE_GPU: ${MISO_KEEP_ALIVE_GPU:-300}
       MISO_KEEP_ALIVE_CPU: ${MISO_KEEP_ALIVE_CPU:-0}
       # Speech-to-text engine that transcribes /clone-voice clips sent without reference_text
-      # (e.g. http://whisper:8031 with the whisper profile). Empty: the suite-wide ARGUS_WHISPER_URL (here or in the
-      # suite file); neither: such clones have no transcript. `off` keeps it off whatever the suite sets.
-      MISO_STT_URL: ${MISO_STT_URL:-${ARGUS_WHISPER_URL:-}}
+      # (e.g. http://whisper:8031). Unset: no transcription. Do not copy ARGUS_WHISPER_URL here: that would
+      # upload reference clips without an explicit MISO_STT_URL. Pass through only when the host sets it, so a
+      # suite-file MISO_STT_URL can still fill an unset container variable. `off` keeps transcription off.
+      MISO_STT_URL:
       MISO_STT_TIMEOUT_S: ${MISO_STT_TIMEOUT_S:-60}
       ARGUS_PEER: miso  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank

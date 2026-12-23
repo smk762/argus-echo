@@ -4,6 +4,19 @@
 
 ### Security
 
+- **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty
+  `MISO_STT_URL` again means no transcription. It no longer falls through to `ARGUS_WHISPER_URL` (environment or
+  suite file), and compose no longer copies that name into `MISO_STT_URL`. Set `MISO_STT_URL`, or the old name
+  `MISO_WHISPER_URL`, to an absolute `http(s)` URL before clip audio is sent; `off` keeps transcription off.
+  `/health` reports `stt_enabled`, `stt_source` and `stt_suite_whisper_ignored` (true when a suite Whisper URL is
+  set and not used). A `/clone-voice` that would have used that fallback logs `clone_stt_suite_fallback_ignored`;
+  one that sends clips logs `clone_reference_to_stt` with the variable that opted in. **Migration:** a deployment
+  that relied on the 0.4.0 fallthrough must set `MISO_STT_URL` explicitly (for example `http://whisper:8031`).
+- **Miso's synthesis owner check has no way past it, and `GET /clones` gives no transcript.** Inside the server,
+  a caller that left out the consumer skipped the owner check on an owned clone (the routes always passed it, so
+  no request did). Left out, it is now the caller with no bearer, who gets no owned clone. `GET /clones`, which
+  takes no token, leaves a `ref_text` or `reference_text` field out of each `meta.json` it lists: this server
+  never wrote one there, but a `meta.json` from an older writer could carry the clone's reference transcript.
 - **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ECHO_CLONE_INSECURE=1`, named
   for cloning, also opened Grok's billed `POST /synthesise` and `POST /synthesise/stream` while no
   `ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
@@ -16,7 +29,8 @@
   before synthesis and reloaded on the next request. A request is `503` if that count cannot be recorded, so xAI
   is not called without it. The limit stays one total for the engine, shared by every consumer and by every
   process that shares that directory, not a per-consumer allowance. A record that cannot be read is treated as
-  already spent, so a corrupt file cannot reset the cap. **Migration:** none. Deleting that file, or pointing
+  already spent, so a corrupt file cannot reset the cap. The check and the charge run under a lock file in that
+  directory; a request that cannot take the lock is `503` too, never run without it. **Migration:** none. Deleting that file, or pointing
   `GROK_DATA_DIR` at an empty directory, starts the day again.
 - **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
@@ -26,8 +40,11 @@
 - **A Grok voice is its owner's.** Grok's `DELETE /clones/{voice_id}` took any consumer's token, so one consumer
   could delete a voice another made. Grok now records the consumer that made each voice through `/clone-voice` in
   `GROK_DATA_DIR/owners.json` and answers `404` to every other caller on `DELETE`, under a lock, as Miso, XTTS and
-  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release) stays open. If
-  the owner can't be recorded, `/clone-voice` answers `500` and deletes the voice it made at xAI (best effort).
+  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release, or after
+  `owners.json` was lost) is nobody's: every consumer's token gets `404` and xAI is not called, so a missing
+  record never opens the team's voices to every consumer. If the owner can't be recorded, `/clone-voice` answers
+  `500` and deletes the voice it made at xAI (best effort). **Migration:** delete a voice with no record in the
+  xAI console, or add `"<voice_id>": "<consumer>"` to `GROK_DATA_DIR/owners.json` to give it to a consumer.
 
 ### Changed
 
@@ -177,11 +194,11 @@
   keeps transcription off. **Migration:** this changes where voice audio goes. On a host that sets
   `ARGUS_WHISPER_URL` (environment or suite file) and left `MISO_STT_URL` empty, upgrading starts sending the
   reference clips of every `/clone-voice` with an empty `reference_text` to that engine; set `MISO_STT_URL=off` to
-  keep them on the Miso host. A value that is not an absolute `http(s)` URL now stops Miso at startup, naming the
+  keep them on the Miso host. **Withdrawn:** an empty `MISO_STT_URL` no longer falls through (see Unreleased). A value that is not an absolute `http(s)` URL now stops Miso at startup, naming the
   variable, instead of failing on the first clone.
 - compose: a Wyoming bridge whose `WYOMING_*_ENGINE_URL` is unset uses the engine's suite-wide URL when the shell
   or `.env` sets it (`ARGUS_XTTS_URL`, `ARGUS_MISO_URL`, `ARGUS_TTS_URL` for Qwen, `ARGUS_WHISPER_URL`), then the
-  engine in the compose project as before; `MISO_STT_URL` falls back to `ARGUS_WHISPER_URL` the same way.
+  engine in the compose project as before. `MISO_STT_URL` no longer falls back to `ARGUS_WHISPER_URL` (see Unreleased).
 - `GET /health` is no longer listed in an engine's `/openapi.json` (`install_health` registers it outside the
   document).
 - `gpu-tenant.yaml` gives Qwen `vram_mb: 5800`, measured for compose's default (0.6b with `both`, which can clone)

@@ -61,10 +61,21 @@ def env(monkeypatch):
     monkeypatch.setattr(xs, "_from_array", lambda a: a)
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
     # A stored prompt.pt is this server's own: the download path loads it with _load_prompt (torch.load, real
-    # torch only). Here a stored clone is the pickled dict the fake torch.save wrote.
-    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(data.removeprefix(b"STORED")))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
+    # torch only). Here a stored clone is the pickled dict the fake torch.save wrote, and nothing else is loaded:
+    # bytes without the fake torch.save's marker are an upload's, and reaching here with them is the bug this file
+    # guards against. Every call is recorded, so a test can assert an import deserialized nothing.
+    loaded: list[bytes] = []
+
+    def load_stored_prompt(data):
+        data = data.read() if hasattr(data, "read") else bytes(data)
+        loaded.append(data)
+        if not data.startswith(b"STORED"):
+            raise AssertionError("_load_prompt was given bytes the server did not write (an uploaded archive?)")
+        return pickle.loads(data[len(b"STORED") :])  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
+
+    monkeypatch.setattr(xs, "_load_prompt", load_stored_prompt)
     client = TestClient(xs.app, raise_server_exceptions=False)
-    return types.SimpleNamespace(s3=s3, client=client)
+    return types.SimpleNamespace(s3=s3, client=client, loaded=loaded)
 
 
 def _store(env, companion_id, meta=None):
@@ -103,6 +114,34 @@ def test_download_carries_prompt_safetensors_and_meta(env):
     assert xs._safetensors_metadata(data) == {"format": "xtts-clone", "format_version": "1", "engine": "xtts"}
 
 
+def test_download_propagates_non_404_s3_errors_on_meta(env):
+    from botocore.exceptions import ClientError
+
+    _store(env, "alice", {"companion_id": "alice", "name": "Alice"})
+    real_download = env.s3.download_fileobj
+    meta_reads = 0
+
+    def flaky_meta(Bucket, Key, buf):
+        nonlocal meta_reads
+        if Key.endswith("/meta.json"):
+            meta_reads += 1
+            if meta_reads >= 2:  # owner check succeeds, then zip build hits an S3 error
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+        return real_download(Bucket, Key, buf)
+
+    env.s3.download_fileobj = flaky_meta
+    r = env.client.get("/clones/alice/download")
+    assert r.status_code == 500, r.text
+    assert meta_reads == 2
+
+    # A genuine 404/NoSuchKey on meta.json still exports prompt.safetensors alone.
+    env.s3.download_fileobj = real_download
+    del env.s3.objects["voice_clones/alice/meta.json"]
+    ok = env.client.get("/clones/alice/download")
+    assert ok.status_code == 200, ok.text
+    assert zipfile.ZipFile(io.BytesIO(ok.content)).namelist() == ["prompt.safetensors"]
+
+
 def test_round_trip_through_download(env):
     _store(env, "alice", {"companion_id": "alice", "name": "Alice", "total_seconds": 7.5})
     archive = env.client.get("/clones/alice/download").content
@@ -127,7 +166,7 @@ def test_the_importing_consumer_is_the_owner_whatever_the_archive_says(env, monk
     assert json.loads(env.s3.objects["voice_clones/eve/meta.json"])["owner"] == "agent-composer"
 
 
-def test_a_legacy_prompt_pt_is_refused_unread(env):
+def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch):
     """GHSA-63cw-57p8-fm3p: torch.load(weights_only=True) on an upload can run code on torch < 2.10."""
     marker = "/tmp/xtts_archive_pwned_marker"
     if os.path.exists(marker):
@@ -137,11 +176,44 @@ def test_a_legacy_prompt_pt_is_refused_unread(env):
         def __reduce__(self):
             return (os.system, (f"touch {marker}",))
 
-    r = _import(env, _zip({"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
+    archive = _zip({"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
+
+    # weights_only=True refuses this os.system gadget on its own, so a missing marker would not tell "never
+    # deserialized" from "deserialized by the loader the advisory bypasses". Every way to an unpickler fails the
+    # test instead, and the member's bytes are never taken out of the archive.
+    def unpickled(*args, **kwargs):
+        raise AssertionError("the import reached an unpickler")
+
+    for name in ("loads", "load", "Unpickler"):
+        monkeypatch.setattr(pickle, name, unpickled)
+    members_read: list[str] = []
+    real_open = zipfile.ZipFile.open
+
+    def recording_open(self, name, *args, **kwargs):
+        members_read.append(getattr(name, "filename", name))
+        return real_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", recording_open)
+    r = _import(env, archive)
     assert r.status_code == 422
     assert "legacy prompt.pt" in r.json()["error"]
     assert not os.path.exists(marker)
     assert env.s3.objects == {}
+    assert env.loaded == []  # _load_prompt (torch.load) never saw it
+    assert "prompt.pt" not in members_read  # refused unread
+
+
+def test_the_stored_prompt_stub_loads_only_what_the_server_wrote(env):
+    # The guard the tests above rely on: upload-shaped bytes at _load_prompt fail, and are on record.
+    with pytest.raises(AssertionError, match="did not write"):
+        xs._load_prompt(pickle.dumps({"gpt_cond_latent": GPT, "speaker_embedding": SPK}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- bytes the stub must refuse
+    assert len(env.loaded) == 1
+
+
+def test_an_import_deserializes_nothing_through_the_stored_prompt_loader(env):
+    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"name": "Eve"})}))
+    assert r.status_code == 200, r.text
+    assert env.loaded == []
 
 
 @pytest.mark.parametrize(

@@ -933,7 +933,7 @@ CLONE_GUARDED = {
     },
     "grok/grok_server.py": {"/clone-voice", "/clones/{voice_id}"},
 }
-_CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones/")
+_CLONE_ROUTE = re.compile(r"^/clone-voice$|^/clones(?:/|$)")
 # FastAPI's decorators that register a route. The others the engines use (exception_handler, middleware) take no path.
 _ROUTE_METHODS = frozenset(
     {
@@ -971,6 +971,8 @@ def _clone_routes(source: str) -> dict[str, bool]:
                 raise AssertionError(f"line {deco.lineno}: the route on {node.name}() has no literal path to check")
             if not _CLONE_ROUTE.match(path.value):
                 continue
+            if deco.func.attr == "get" and path.value == "/clones":
+                continue
             guarded = any(
                 isinstance(n, ast.Name) and n.id == "_clone_consumer"
                 for kw in deco.keywords
@@ -1006,7 +1008,17 @@ def test_the_clone_route_scan_bites() -> None:
     assert _clone_routes('@app.delete("/clones/{x}")\nasync def d(x):\n    pass\n') == {"/clones/{x}": False}
     admin = '@app.post("/clone-voice", dependencies=[Depends(_require_admin)])\nasync def c():\n    pass\n'
     assert _clone_routes(admin) == {"/clone-voice": False}
+    # GET /clones is the unauthenticated listing endpoint (no audio/prompts); other methods on /clones and
+    # GET routes under /clones/... (such as /clones/{x}/download) must be scanned.
     assert _clone_routes('@app.get("/clones")\nasync def l():\n    pass\n') == {}
+    assert _clone_routes('@app.delete("/clones")\nasync def d():\n    pass\n') == {"/clones": False}
+    assert _clone_routes('@app.get("/clones/{x}/download")\nasync def dl(x):\n    pass\n') == {
+        "/clones/{x}/download": False
+    }
+    guarded_dl = (
+        '@app.get("/clones/{x}/download", dependencies=[Depends(_clone_consumer)])\nasync def dl(x):\n    pass\n'
+    )
+    assert _clone_routes(guarded_dl) == {"/clones/{x}/download": True}
     # The path given by keyword is the same route.
     keyword = '@app.delete(path="/clones/{x}")\nasync def d(x):\n    pass\n'
     assert _clone_routes(keyword) == {"/clones/{x}": False}
@@ -1327,3 +1339,17 @@ def test_env_example_does_not_enable_plain_http_grok_token_by_default() -> None:
         assert not key.strip().startswith("WYOMING_") or not key.strip().endswith("_ENGINE_URL"), (
             f".env.example hard-sets {key}, masking the ARGUS_*_URL fallback"
         )
+
+
+def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
+    # github-release explicitly supports re-runs, so publish-pypi and publish-testpypi must skip
+    # already-uploaded files when github.run_attempt > 1 rather than blocking github-release.
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    publishes = re.findall(
+        r"(?m)^      - uses:\s*pypa/gh-action-pypi-publish@\S+.*?(?=\n  \S|\n      - |\Z)",
+        workflow,
+        re.S,
+    )
+    assert len(publishes) == 2
+    for step in publishes:
+        assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step

@@ -258,7 +258,7 @@ class CloneOwnerTest(_LocalStorageCase):
         resolved = []
         real = srv._resolve_context
 
-        def resolve(req, consumer=srv._ANY_CALLER):
+        def resolve(req, consumer=None):
             resolved.append(real(req, consumer))
             raise ValueError("reached generation")
 
@@ -277,6 +277,42 @@ class CloneOwnerTest(_LocalStorageCase):
                     self.assertEqual(r.status_code, 422, r.text)
                     self.assertEqual(r.json()["error"], error)
                     self.assertEqual(len(resolved), 1 if token == MASK else 0)
+
+    def test_a_caller_that_names_no_consumer_gets_no_owned_clone(self):
+        # consumer used to default to a sentinel that skipped the owner check, so any caller of _resolve_context or
+        # _prepare_generation that left it out (as _generate_audio and _generate_stream_chunks do when they are not
+        # handed a prepared generation) spoke in anyone's clone. Left out, it is the caller with no bearer.
+        self.own("alice")
+        self.own("bob", "-")
+        owned = srv.SynthesiseRequest(text="hello", voice_clone_id="alice")
+        for resolve in (srv._resolve_context, srv._prepare_generation):
+            for clone_id in ("alice", "voice_clones/alice/prompt.pt"):
+                with self.subTest(resolve=resolve.__name__, clone_id=clone_id):
+                    srv._clone_cache.clear()
+                    req = srv.SynthesiseRequest(text="hello", voice_clone_id=clone_id)
+                    with self.assertRaisesRegex(ValueError, "Voice clone not found"):
+                        resolve(req)
+        for generate in (srv._generate_audio, lambda req: list(srv._generate_stream_chunks(req, mock.Mock()))):
+            with self.assertRaisesRegex(ValueError, "Voice clone not found: alice"):
+                generate(owned)
+        # Its owner still gets it, and a clone with no recorded owner stays open to a caller that names nobody.
+        speaker, context, meta = srv._resolve_context(owned, "argus-mask")
+        self.assertEqual((context[0].text, meta["owner"]), ("hi", "argus-mask"))
+        _, context, meta = srv._resolve_context(srv.SynthesiseRequest(text="hello", voice_clone_id="bob"))
+        self.assertEqual((context[0].text, meta.get("owner")), ("hi", None))
+
+    def test_the_listing_never_carries_a_clones_transcript(self):
+        # GET /clones takes no token. A meta.json from an older writer may hold the reference transcript, which is
+        # otherwise only in prompt.pt, behind the owner's token.
+        self.own("alice")
+        meta = {**self.meta(), "ref_text": "what alice said", "reference_text": "what alice said"}
+        self.storage.put("voice_clones/alice/meta.json", json.dumps(meta).encode(), "application/json")
+        r = self.client.get("/clones")
+        self.assertEqual(r.status_code, 200, r.text)
+        (listed,) = r.json()["clones"]
+        self.assertNotIn("what alice said", r.text)
+        self.assertEqual({k: v for k, v in meta.items() if "text" not in k}, listed)
+        self.assertEqual(self.meta()["ref_text"], "what alice said")  # the stored file is untouched
 
     def test_the_owner_check_and_the_load_hold_the_clones_write_lock(self):
         self.own("alice")
