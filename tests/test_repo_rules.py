@@ -99,9 +99,14 @@ def _is_environ(node: ast.AST) -> bool:
 
 
 def _request_stt_url_reads(source: str) -> list[str]:
-    """Request JSON, form or query fields that would let a caller name the STT engine."""
+    """Request JSON, form or query fields that would let a caller name the STT engine.
+
+    A function argument counts only on a route handler (``@app.post`` and the other ``_ROUTE_METHODS``) or when that
+    parameter's default or annotation is itself a request marker. ``def _build_client(stt_url: str)`` is not one.
+    """
     found: list[str] = []
     tree = ast.parse(source)
+    request_inputs = {"Form", "Query", "Field", "Body", "Header"}
 
     def _alias(call: ast.Call) -> str | None:
         for kw in call.keywords:
@@ -112,9 +117,33 @@ def _request_stt_url_reads(source: str) -> list[str]:
     def _from_call(call: ast.Call) -> str | None:
         func = call.func
         name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-        if name in {"Form", "Query", "Field", "Body", "Header"}:
+        if name in request_inputs:
             return _alias(call)
         return None
+
+    def _is_route_decorator(deco: ast.AST) -> bool:
+        func = deco.func if isinstance(deco, ast.Call) else deco
+        return isinstance(func, ast.Attribute) and func.attr in _ROUTE_METHODS
+
+    def _marks_request_input(node: ast.AST | None) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in request_inputs
+        if isinstance(node, ast.Attribute):
+            return node.attr in request_inputs
+        if isinstance(node, ast.Call):
+            return _marks_request_input(node.func)
+        if isinstance(node, ast.Subscript):
+            return _marks_request_input(node.value) or _marks_request_input(node.slice)
+        if isinstance(node, ast.Tuple):
+            return any(_marks_request_input(elt) for elt in node.elts)
+        return False
+
+    def _named_args(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.arg, ast.AST | None]]:
+        positional = [*fn.args.posonlyargs, *fn.args.args]
+        missing = [None] * (len(positional) - len(fn.args.defaults))
+        paired = list(zip(positional, [*missing, *fn.args.defaults], strict=True))
+        paired.extend(zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True))
+        return paired
 
     class_fields: set[int] = set()
     for node in ast.walk(tree):
@@ -124,8 +153,11 @@ def _request_stt_url_reads(source: str) -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                if _is_stt_url_name(arg.arg):
+            route = any(_is_route_decorator(deco) for deco in node.decorator_list)
+            for arg, default in _named_args(node):
+                if _is_stt_url_name(arg.arg) and (
+                    route or _marks_request_input(arg.annotation) or _marks_request_input(default)
+                ):
                     found.append(arg.arg)
             defaults = [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
             for default in defaults:
@@ -191,6 +223,32 @@ def test_the_stt_url_scan_catches_json_form_and_query_fields() -> None:
     assert _request_stt_url_reads('url = os.environ.get("MISO_STT_URL")') == []
     assert _request_stt_url_reads('url = os.environ["MISO_STT_URL"]') == []
     assert _request_stt_url_reads("audio_url: str | None = None") == []
+
+
+def test_the_stt_url_scan_ignores_helper_arguments() -> None:
+    # A parameter named like an STT URL is a request field only on a route, or when Form/Query/Field/Body/Header
+    # marks that parameter. Renaming ``_build_client(stt_url)`` must not be required to satisfy the rule.
+    assert _request_stt_url_reads("def _build_client(stt_url: str):\n    return stt_url\n") == []
+    assert _request_stt_url_reads("async def fetch(*, whisper_url: str = ''):\n    ...\n") == []
+    assert _request_stt_url_reads("def fetch(stt_url: str, /):\n    ...\n") == []
+    assert _request_stt_url_reads("@cache\ndef _build_client(stt_url: str):\n    return stt_url\n") == []
+    handler = "@app.exception_handler(ApiError)\nasync def h(request, stt_url: str):\n    pass\n"
+    assert _request_stt_url_reads(handler) == []
+    route = '@app.post("/transcribe")\nasync def transcribe(stt_url: str):\n    ...\n'
+    assert _request_stt_url_reads(route) == ["stt_url"]
+    router = '@router.get("/x")\nasync def transcribe(whisper_url: str):\n    ...\n'
+    assert _request_stt_url_reads(router) == ["whisper_url"]
+    assert _request_stt_url_reads("def transcribe(*, stt_url: str = Query(None)):\n    ...\n") == ["stt_url"]
+    assert _request_stt_url_reads("def transcribe(whisper_url: Annotated[str, Query()]):\n    ...\n") == ["whisper_url"]
+    assert _request_stt_url_reads("def transcribe(stt_url: Annotated[str, fastapi.Form()]):\n    ...\n") == ["stt_url"]
+    both = (
+        "def _build_client(stt_url: str):\n"
+        "    return stt_url\n"
+        '@app.post("/transcribe", dependencies=[Depends(_clone_consumer)])\n'
+        "async def transcribe(whisper_url: str):\n"
+        "    return _build_client(whisper_url)\n"
+    )
+    assert _request_stt_url_reads(both) == ["whisper_url"]
 
 
 _BUCKET = re.compile(r"^\s*S3_BUCKET_NAME:\s*\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]+)\}\s*$")
