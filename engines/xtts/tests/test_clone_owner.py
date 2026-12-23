@@ -217,3 +217,15 @@ def test_the_owner_check_runs_under_the_clones_write_lock(env, monkeypatch):
     for call in (_download, _import, _clone, _delete):
         assert call(env, COMPOSER).status_code == 404
     assert held == [True] * 4
+
+
+@pytest.mark.parametrize("bad_meta", [b"{truncated", b"\xff\xfe", b"[]", b'"str"', b"null"])
+def test_corrupt_or_non_object_meta_fails_closed(env, bad_meta):
+    _store(env, "alice", "argus-mask")
+    env.s3.objects["voice_clones/alice/meta.json"] = bad_meta
+    before = dict(env.s3.objects)
+    assert _download(env, COMPOSER).status_code == 500
+    assert _import(env, COMPOSER, replace=True).status_code == 500
+    assert _clone(env, COMPOSER).status_code == 500
+    assert _delete(env, COMPOSER).status_code == 500
+    assert env.s3.objects == before

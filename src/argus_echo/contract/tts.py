@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping
 from typing import Literal
 from urllib.parse import unquote
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SAMPLE_RATE_HEADER = "X-Sample-Rate"
 AUDIO_FORMAT_HEADER = "X-Audio-Format"
@@ -220,9 +220,17 @@ class StreamFormat(BaseModel):
     audio_format: str
     channels: int = Field(gt=0)
 
+    @field_validator("audio_format")
+    @classmethod
+    def _known_audio_format(cls, value: str) -> str:
+        if value not in SAMPLE_WIDTH:
+            known = ", ".join(sorted(SAMPLE_WIDTH))
+            raise ValueError(f"unsupported audio format {value!r}; expected one of: {known}")
+        return value
+
     @property
     def sample_width(self) -> int:
-        """Bytes per sample. Raises ``KeyError`` for a format this package does not know."""
+        """Bytes per sample."""
         return SAMPLE_WIDTH[self.audio_format]
 
     def seconds(self, n_bytes: int) -> float:
