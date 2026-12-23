@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
+  `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
+  still uses a private temporary file that is deleted afterwards.
+
 ### Security
 
 - **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty

@@ -22,7 +22,8 @@ bytes), so the byte cap, the channel count, the sample rate and the duration are
 decoded. /transcriptions puts its fetched or base64-decoded bytes through the same caps. On both routes, audio that
 is not WAV or FLAC (a browser's webm/opus recording, mp3, ...) is decoded by the ffmpeg CLI, reading only from a
 pipe (MP4/M4A: a private temp file; see ffmpeg_decode) and only through a demuxer in STT_INPUT_FORMATS, and stopped
-at STT_MAX_SECONDS.
+at STT_MAX_SECONDS. Nothing is stored: the clip and the transcript stay in memory for the request, and the temp
+file is deleted afterwards.
 
 audio_url (/transcriptions) is fetched with argus_cortex.net.afetch: http(s) only, no credentials in the URL, every
 address the host resolves to must be global (no loopback, private, link-local/metadata, CGNAT, reserved, multicast
