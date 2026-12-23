@@ -32,8 +32,11 @@
 - **A Grok voice is its owner's.** Grok's `DELETE /clones/{voice_id}` took any consumer's token, so one consumer
   could delete a voice another made. Grok now records the consumer that made each voice through `/clone-voice` in
   `GROK_DATA_DIR/owners.json` and answers `404` to every other caller on `DELETE`, under a lock, as Miso, XTTS and
-  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release) stays open. If
-  the owner can't be recorded, `/clone-voice` answers `500` and deletes the voice it made at xAI (best effort).
+  Qwen do (#141). A voice with no recorded owner (made in the xAI console, or before this release, or after
+  `owners.json` was lost) is nobody's: every consumer's token gets `404` and xAI is not called, so a missing
+  record never opens the team's voices to every consumer. If the owner can't be recorded, `/clone-voice` answers
+  `500` and deletes the voice it made at xAI (best effort). **Migration:** delete a voice with no record in the
+  xAI console, or add `"<voice_id>": "<consumer>"` to `GROK_DATA_DIR/owners.json` to give it to a consumer.
 
 ### Changed
 

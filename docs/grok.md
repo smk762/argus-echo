@@ -55,7 +55,7 @@ would let that network spend.
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
 | `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
-| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. A voice made through `/clone-voice` is deleted only by the consumer that made it (`404` to anyone else; the owner is recorded in `GROK_DATA_DIR/owners.json`). A voice with no recorded owner, such as one made in the xAI console, is deleted by any consumer's token ([api.md](api.md#clone-owners)) |
+| `DELETE /clones/{voice_id}` | `DELETE /v1/custom-voices/{voice_id}`. A voice made through `/clone-voice` is deleted only by the consumer that made it (`404` to anyone else; the owner is recorded in `GROK_DATA_DIR/owners.json`). A voice with no recorded owner, such as one made in the xAI console, is deleted by no consumer's token (`404`): delete it in the console, or record its owner in `owners.json` ([api.md](api.md#clone-owners)) |
 | `GET /health` | `ResidentHealth` and `ServiceHealth`, `capabilities: ["tts"]`, `engine: grok`, `device: remote`, `hosted: true` |
 
 Not served: `/analyze-clips`, `/clones/{id}/download`, `/clones/import` (xAI keeps the voices) and `/admin/*`
