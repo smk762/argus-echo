@@ -208,12 +208,9 @@ def test_the_stt_url_scan_catches_annotated_aliases() -> None:
     ]
     assert _request_stt_url_reads('def f(x: Annotated[str, Body(alias="stt_url")]): ...') == ["stt_url"]
     assert _request_stt_url_reads('def f(x: Annotated[str, Header(alias="x_stt_url")]): ...') == ["x_stt_url"]
-    assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == [
-        "stt_url"
-    ]
+    assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
     assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
     assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
-
 
 
 _BUCKET = re.compile(r"^\s*S3_BUCKET_NAME:\s*\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]+)\}\s*$")
