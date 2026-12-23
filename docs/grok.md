@@ -106,10 +106,12 @@ voice's **name**, and the answer's `companion_id` (also `voice_clone_id`) is xAI
 This is where Grok differs from the other engines, whose answer repeats the `companion_id` you sent: the answer
 also carries the id you sent as `requested_companion_id`, so a client that keys its voices by its own id can
 store the pair. Your own id is not a `voice_clone_id`, and `DELETE /clones/{voice_id}` does not take it.
-Form fields: `audio` (exactly one), `companion_id`, and optionally `voice_name`, `language` and `description`.
-`reference_text` is accepted and ignored. Uploads over `GROK_MAX_CLIP_MB` (25) are `413`.
+Form fields: `audio` (exactly one), `companion_id`, and optionally `voice_name`, `language`, `description` and
+`consent_id`. `reference_text` is accepted and ignored. Uploads over `GROK_MAX_CLIP_MB` (25) are `413`.
 
 Cloning a real person's voice needs their consent, as on every engine ([api.md#security](api.md#security)).
+The clip is sent to xAI, which keeps the voice, so that consent must cover sending the voice to a third party.
+Grok keeps no `meta.json`: a named `consent_id` is stored in `GROK_DATA_DIR/consent.json` against xAI's voice id.
 
 ## The key and login
 

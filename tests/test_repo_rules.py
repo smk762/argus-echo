@@ -1120,6 +1120,20 @@ def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
     assert "_clone_consumer" in next(iter(blocks.values()))
 
 
+def test_every_tts_engine_carries_the_same_clone_consent() -> None:
+    # Engines don't share code, so the consent form check is copied: a fix to one copy must reach them all.
+    blocks = {
+        path: _block(
+            (ENGINES / path).read_text(),
+            "# ── Clone consent: optional record id",
+            "# ── end of the clone consent",
+        )
+        for path in CLONE_GUARDED
+    }
+    assert len(set(blocks.values())) == 1, sorted(blocks)
+    assert "_consent_from_form" in next(iter(blocks.values()))
+
+
 def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
     # argus-cortex's broker client drops a token bound for a plain-http host nobody allowed (0.20). The engines
     # carried their own copy of that rule until then; a second copy would drift from cortex's.

@@ -89,5 +89,7 @@ def test_a_cancelled_clone_keeps_the_lease_and_files_until_its_thread_ends(monke
         monkeypatch,
         "/clone-voice",
         "_conditioning_latents",
-        lambda: xs.clone_voice(audio=_clips(2), reference_text="", companion_id="abc", voice_name="", consumer=None),
+        lambda: xs.clone_voice(
+            audio=_clips(2), reference_text="", companion_id="abc", voice_name="", consent_id="", consumer=None
+        ),
     )

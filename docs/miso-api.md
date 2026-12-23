@@ -203,6 +203,7 @@ Request: `multipart/form-data`:
 | `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
+| `consent_id` | no | Consent record id mask recorded. Stored in `meta.json`. Required when `ECHO_REQUIRE_CONSENT=1` ([api.md](api.md#security)) |
 
 Response `200`: the clone's metadata, plus `duration` and a per-clip
 preprocessing report:

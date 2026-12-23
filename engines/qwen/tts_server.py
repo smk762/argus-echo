@@ -2038,6 +2038,36 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
 
 # ── end of the clone routes' guard ───────────────────────────────────────────
 
+# ── Clone consent: optional record id, required when ECHO_REQUIRE_CONSENT is set
+# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
+# record's id as the form field `consent_id` and stores it with the clone. Echo does not
+# look the record up. Default off, so existing clients keep working. ECHO_REQUIRE_CONSENT=1
+# (1, true or yes) refuses a clone that names none.
+
+_CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ECHO_REQUIRE_CONSENT is set"
+_CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
+
+
+def _require_consent() -> bool:
+    return os.environ.get("ECHO_REQUIRE_CONSENT", "").strip().lower() in ("1", "true", "yes")
+
+
+def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
+    """``(consent_id, error)``. ``error`` is set when the form is refused."""
+    value = (raw or "").strip()
+    if not value:
+        if _require_consent():
+            return None, _CONSENT_REQUIRED_ERROR
+        return None, None
+    if not _CONSENT_ID_RE.fullmatch(value):
+        return None, _CONSENT_ID_ERROR
+    return value, None
+
+
+# ── end of the clone consent
+
+
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
@@ -2046,6 +2076,7 @@ async def clone_voice(
     companion_id: str = Form(...),
     replace: bool = Form(False),
     voice_name: str = Form(""),
+    consent_id: str = Form(""),
     consumer: str | None = Depends(_clone_consumer),
 ):
     """Extract voice clone prompt from reference audio and store in S3.
@@ -2058,6 +2089,9 @@ async def clone_voice(
     (``_decode_clip``): not WAV or FLAC, or unreadable, is a 400; longer than
     ``TTS_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.pt`` and a ``meta.json``.
     """
+    consent_id, consent_error = _consent_from_form(consent_id)
+    if consent_error:
+        return JSONResponse(status_code=422, content={"error": consent_error})
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     s3_key = _clone_key(companion_id)
@@ -2092,7 +2126,13 @@ async def clone_voice(
 
         async with _mgr.use():
             return await _clone_voice_leased(
-                clip, reference_text, companion_id, s3_key, voice_name=voice_name, owner=consumer
+                clip,
+                reference_text,
+                companion_id,
+                s3_key,
+                voice_name=voice_name,
+                owner=consumer,
+                consent_id=consent_id,
             )
 
 
@@ -2102,7 +2142,13 @@ def _upload_refused(exc: ValueError) -> JSONResponse:
 
 
 async def _clone_voice_leased(
-    clip, reference_text: str, companion_id: str, s3_key: str, voice_name: str = "", owner: str | None = None
+    clip,
+    reference_text: str,
+    companion_id: str,
+    s3_key: str,
+    voice_name: str = "",
+    owner: str | None = None,
+    consent_id: str | None = None,
 ):
     """Body of ``clone_voice``; the caller holds a ``_mgr.use()`` lease. ``clip`` is ``_decode_clip``'s
     ``(mono float32 samples, sample_rate)``."""
@@ -2147,6 +2193,7 @@ async def _clone_voice_leased(
         "has_transcript": bool(reference_text),
         "engine": _ENGINE,
         "owner": owner,
+        "consent_id": consent_id,
         "created_at": time.time(),
     }
     def _store_checked() -> bool:

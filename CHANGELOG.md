@@ -4,6 +4,11 @@
 
 ### Security
 
+- **`/clone-voice` stores an optional consent record id.** The form field `consent_id` is written to the
+  clone's `meta.json` on Miso, XTTS and Qwen. Grok keeps no `meta.json`: the id is stored in
+  `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
+  voice to xAI. Default off, so existing clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone
+  that names none.
 - **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty
   `MISO_STT_URL` again means no transcription. It no longer falls through to `ARGUS_WHISPER_URL` (environment or
   suite file), and compose no longer copies that name into `MISO_STT_URL`. Set `MISO_STT_URL`, or the old name

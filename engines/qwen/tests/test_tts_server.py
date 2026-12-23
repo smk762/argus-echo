@@ -386,7 +386,7 @@ class CloneVoiceTests(unittest.TestCase):
         leased.assert_not_called()
 
     def test_new_or_replace_proceeds(self):
-        async def fake_leased(audio, reference_text, companion_id, s3_key, voice_name="", owner=None):
+        async def fake_leased(audio, reference_text, companion_id, s3_key, voice_name="", owner=None, consent_id=None):
             return {"voice_clone_id": s3_key}
 
         tts_server._mgr._state = ModelState.GPU
@@ -411,7 +411,7 @@ class CloneVoiceTests(unittest.TestCase):
         def exists(key):
             return key in stored
 
-        async def fake_leased(audio, reference_text, companion_id, s3_key, voice_name="", owner=None):
+        async def fake_leased(audio, reference_text, companion_id, s3_key, voice_name="", owner=None, consent_id=None):
             await asyncio.sleep(0.05)  # "compute latents"
             stored.add(s3_key)
             return {"voice_clone_id": s3_key}
