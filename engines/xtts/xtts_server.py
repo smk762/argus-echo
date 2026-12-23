@@ -2641,8 +2641,11 @@ def _build_clone_zip(companion_id: str) -> bytes:
     have_meta = True
     try:
         client.download_fileobj(S3_BUCKET_NAME, meta_key, meta_buf)
-    except ClientError:
-        have_meta = False
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            have_meta = False
+        else:
+            raise
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
