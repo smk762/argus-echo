@@ -432,6 +432,15 @@ compare checkpoints fairly clone the reference under each.
   token, so the broker can't unload its models. A warning names the variable, never a token.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
+- **Watermarking stays as each engine already does it, and echo offers no detection route.** Miso keeps its
+  existing SilentCipher mark on `/synthesise` and does not watermark `/synthesise/stream` (the mark needs the
+  whole clip; [miso-api.md](miso-api.md)). Miso's watermark key is unchanged. XTTS and Qwen add no mark, and
+  echo does not add one. Grok adds none of its own:
+  [xAI's watermarking docs](https://docs.x.ai/developers/advanced-api-usage/watermarking) state that voice API
+  audio is watermarked by default, and that a team can opt a voice model out except when the end user is in the
+  EU, the EEA or California, or the request sends `x-watermark: true`. The Grok relay
+  does not read or forward `x-watermark`. This team's Console setting was not measured: the default is what
+  the vendor docs state, not a live check of this deployment ([grok.md](grok.md#watermarking)).
 
 ### Clone owners
 

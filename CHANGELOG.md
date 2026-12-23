@@ -4,6 +4,10 @@
 
 ### Security
 
+- **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
+  `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
+  as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's
+  Console setting was not measured. Echo adds no detection route.
 - **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty
   `MISO_STT_URL` again means no transcription. It no longer falls through to `ARGUS_WHISPER_URL` (environment or
   suite file), and compose no longer copies that name into `MISO_STT_URL`. Set `MISO_STT_URL`, or the old name
