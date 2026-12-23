@@ -321,8 +321,9 @@ target id already has a clone and `replace` is not `true`; `404` if another
 consumer owns it, whatever `replace` says. `422`
 for a bad zip, a missing or malformed `prompt.safetensors` (including a
 non-integer `speaker`, a non-positive or non-integer `sample_rate`, non-string
-metadata, or a missing or empty `ref_audio`), an archive with only a legacy
-`prompt.pt`, or a `prompt.safetensors` or `meta.json` that is too large.
+metadata, a missing or empty `ref_audio`, or metadata or `meta.json` that names
+another engine), an archive with only a legacy `prompt.pt`, or a
+`prompt.safetensors` or `meta.json` that is too large.
 
 ## GET /speakers
 

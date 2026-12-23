@@ -3197,6 +3197,9 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
     from safetensors.torch import load
 
     metadata = _safetensors_metadata(data)
+    engine = metadata.get("engine")
+    if engine is not None and engine.strip().lower() != "miso":
+        raise ValueError(f"prompt.safetensors is a {engine[:32]!r} clone, not a Miso one")
     try:
         tensors = load(data)
     except Exception as exc:
@@ -3353,6 +3356,9 @@ def _import_clone(
             src_meta = {}
         if not isinstance(src_meta, dict):
             src_meta = {}  # valid JSON, but not an object: as good as no sidecar
+    engine = src_meta.get("engine")
+    if isinstance(engine, str) and engine.strip().lower() not in ("", "miso"):
+        raise ValueError(f"Archive is a {engine!r} clone; this engine only imports Miso clones")
 
     prompt = _prompt_from_safetensors(_read(prompt_name, _MAX_PROMPT_BYTES), src_meta.get("ref_text", ""))
     sample_rate = prompt["sample_rate"]
