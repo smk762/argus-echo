@@ -1347,8 +1347,10 @@ def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
     doc = (ROOT / "docs" / "miso-config.md").read_text()
     row = next(line for line in doc.splitlines() if line.startswith("| `ARGUS_ADMIN_INSECURE`"))
     assert "ECHO_BIND" in row and "ARGUS_PUBLISHED_BIND" in row, row
+    assert "ARGUS_PUBLISHED_BIND is" in row or "ARGUS_PUBLISHED_BIND is not compose's" in row or "not compose's `ECHO_BIND`" in row
     compose = re.search(r"^Under Docker Compose(?P<body>.*?)\n\n", doc, re.M | re.S)
     assert compose and "ARGUS_PUBLISHED_BIND" in compose["body"] and "ARGUS_ADMIN_INSECURE" in compose["body"]
+    assert "never sets" in compose["body"] or "not compose's" in compose["body"] or "compares" in compose["body"] or "reads" in compose["body"]
 
 
 def _voice_policy_resources(doc: str) -> set[str]:
