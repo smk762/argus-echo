@@ -2222,9 +2222,10 @@ def _store_clone(companion_id: str, prompt: dict, meta: dict) -> None:
 def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
-    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
-    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
-    when the caller acts on it."""
+    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) or a genuinely absent meta.json
+    is open to every consumer. Corrupt or non-object meta.json fails closed by raising ``RuntimeError`` (matching S3
+    errors, so every route answers 500). Hold ``_clone_write_lock(companion_id)``, so the answer still holds when the
+    caller acts on it."""
     from botocore.exceptions import ClientError
 
     buf = io.BytesIO()
@@ -2236,9 +2237,11 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
         raise  # S3 failing is not "no owner": the route answers 500
     try:
         meta = json.loads(buf.getvalue().decode("utf-8"))
-    except ValueError:
-        return False
-    owner = meta.get("owner") if isinstance(meta, dict) else None
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"clone metadata for {companion_id} must be a JSON object")
+    owner = meta.get("owner")
     return owner is not None and owner != consumer
 
 
