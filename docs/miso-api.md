@@ -278,12 +278,17 @@ longer be imported; see below.
 
 `companion_id` can be the stored id, a `voice_clones/<id>` or
 `voice_clones/<id>/prompt.pt` key, or the clone's display name (matched
-case-insensitively, and also as a slug). Whatever matches must resolve to one
-stored id that matches `^[A-Za-z0-9_-]{1,64}$`; a key with any other path, an
-empty segment or `..` matches nothing (`404`), and only that clone's
-`voice_clones/<id>/` objects are deleted.
+case-insensitively, and also as a slug). Pass the exact stored id when you want
+unambiguous deletion: if more than one clone matches (for example, two clones
+with the same display name, or a display name colliding with another clone's
+stored id), the request is treated as ambiguous and deletes nothing (`404`).
+Whatever matches must resolve to one stored id matching `^[A-Za-z0-9_-]{1,64}$`;
+a key with any other path, an empty segment or `..` matches nothing (`404`).
+Ownership is checked on that resolved stored id under its per-clone write lock
+(`404` when another consumer owns it, [owners](api.md#clone-owners)), and only
+that clone's `voice_clones/<id>/` objects are deleted.
 
-Response `200`: `{"status": "deleted", "companion_id": "<as given>"}`. `404` if nothing matched.
+Response `200`: `{"status": "deleted", "companion_id": "<as given>"}`. `404` if nothing matched, the match was ambiguous, or another consumer owns the resolved clone.
 
 ## POST /clones/import
 
