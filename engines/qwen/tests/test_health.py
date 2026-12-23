@@ -54,8 +54,10 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "speed", "seed"})
         # A loaded model's own size wins over TTS_MODEL_SIZE, as for the 422 it drives.
         custom = types.SimpleNamespace(model=types.SimpleNamespace(tts_model_size="1b7"))
-        with mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"), \
-                mock.patch.object(tts_server._mgr, "_custom_model", custom):
+        with (
+            mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"),
+            mock.patch.object(tts_server._mgr, "_custom_model", custom),
+        ):
             fields = TestClient(tts_server.app).get("/health").json()["honoured_fields"]
         self.assertIn("voice_description", fields)
 

@@ -109,6 +109,15 @@ class TranscribeTest(EngineTest):
         self.assertEqual(set(body["segments"][0]), {"start", "end", "text"})
         self.assertIsNone(self.backend.calls[0]["language"])
 
+    def test_transcribe_writes_no_audio_or_transcript(self):
+        """The engine stores nothing: the only disk write in the server is MP4 decode's temp file."""
+        source = Path(__file__).resolve().parents[1] / "stt_server.py"
+        text = source.read_text()
+        self.assertEqual(text.count("fh.write("), 1)
+        self.assertIn("TemporaryDirectory", text)
+        r = self.post()
+        self.assertEqual(r.status_code, 200, r.text)
+
     def test_language_is_normalised_and_passed_through(self):
         r = self.post(language="en-US")
         self.assertEqual(r.status_code, 200, r.text)

@@ -615,6 +615,25 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         for name, spy in spies.items():
             self.assertFalse(spy.called, name)
 
+    def test_another_engines_archive_is_422_and_stores_nothing(self):
+        # Field checks already refuse an XTTS or Qwen prompt (no ref_audio). A Miso-shaped prompt whose
+        # metadata or sidecar names another engine used to import; it must be refused the same way.
+        prompt = {"ref_audio": torch.zeros(SR), "engine": "xtts"}
+        r = self._import(_archive(prompt), companion_id="bob")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("'xtts' clone", r.json()["error"])
+        r = self._import(_archive({"ref_audio": torch.zeros(SR)}, {"companion_id": "bob", "engine": "qwen-tts"}))
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("qwen-tts", r.json()["error"])
+        r = self._import(
+            _archive({"ref_audio": torch.zeros(SR), "engine": "miso"}, {"engine": "miso"}), companion_id="bob"
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            sorted(self.storage.list_keys("voice_clones/")),
+            ["voice_clones/bob/meta.json", "voice_clones/bob/prompt.pt"],
+        )
+
     def test_malformed_safetensors_are_422(self):
         good_header = {"ref_audio": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}
         cases = {

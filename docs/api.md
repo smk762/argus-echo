@@ -215,8 +215,8 @@ tensors inside, and its import refuses an archive with only a pickled `prompt.pt
 version; re-export it from a current engine), because unpickling an upload can run code. `POST /clones/import`
 answers `409` when the target id already has a clone, unless the form field `replace=true` is sent, `404` when
 another consumer owns it ([owners](#clone-owners)), and `422` for an archive that is not this engine's format or
-has a member compressed with anything but store or deflate (every engine's download is deflated). Qwen checks both the archive's `meta.json` `engine` and the prompt
-itself; see [qwen.md](qwen.md#clones). See
+has a member compressed with anything but store or deflate (every engine's download is deflated). Miso and Qwen check both the archive's `meta.json` `engine` and the prompt
+itself; XTTS checks the prompt metadata. See [qwen.md](qwen.md#clones). See
 [voice-cloning.md](voice-cloning.md) for what makes a good reference.
 
 ## Health and lifecycle
@@ -475,6 +475,13 @@ client (Home Assistant) reaches it through the `wyoming-whisper` bridge, which p
 | GET | `/health` | `ResidentHealth` and `ServiceHealth`, plus `engine`, `model`, `revision` (the model's), `device`, `streams` |
 | POST | `/admin/{evict,unload,wake}` | As above; evict moves the weights to host RAM |
 
+**Retention.** The whisper engine stores no transcribed audio and no transcript. `/transcribe`, `/transcriptions`
+and `/transcribe/stream` keep the clip in memory for the request (the stream, for the open utterance) and drop it
+when the answer is sent. Logs name the failure, never the audio or the text. The one write to disk is MP4/M4A/MOV
+decode: those bytes go to a private temporary file (0600, in a 0700 directory) that is deleted afterwards, including
+when ffmpeg fails. There is no setting that turns storage on. The Wyoming ASR bridge likewise buffers one utterance
+in memory and posts it to `/transcribe`.
+
 ### `POST /transcribe`
 
 `multipart/form-data`:
@@ -553,7 +560,7 @@ which a pipe can't do: those bytes are written to a private temporary file (0600
 afterwards) that ffmpeg opens with `-protocol_whitelist file` and `-enable_drefs 0`, so an MP4's external data
 references are never followed. `-format_whitelist` allows only the demuxers in `STT_INPUT_FORMATS` (plain audio
 containers by default: WAV, MP3, Ogg/Opus, FLAC, WebM/Matroska, MP4/M4A, AAC, AIFF, CAF, AMR, AU; no playlists),
-and output stops just past `STT_MAX_SECONDS`. `STT_INPUT_FORMATS=none` accepts WAV and FLAC only.
+and output stops just past `STT_MAX_SECONDS`. `STT_INPUT_FORMATS=none` accepts WAV and FLAC only. Nothing is stored.
 
 Unlike `/transcribe`, it runs faster-whisper's Silero VAD filter, which drops silence before Whisper runs
 (`STT_VAD_FILTER`, default `1`), as composer's sidecar did: Whisper is prone to inventing text for silence, and
@@ -607,7 +614,7 @@ model faster-whisper ships, on the CPU) and transcribes each one.
 A bad control message, a bad `language` or an oversized frame gets `{"type": "error", "error"}` and a close.
 At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next gets an error and close code
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
-the GPU. Silence alone loads nothing.
+the GPU. Silence alone loads nothing. Nothing is stored.
 
 `/transcribe`, `/transcriptions` and `/transcribe/stream` take the optional caller bearer `ECHO_API_TOKEN` on the
 same rule as TTS synthesis ([Security](#security)): open on a loopback bind while the token is unset, required

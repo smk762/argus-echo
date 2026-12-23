@@ -47,6 +47,152 @@ def test_the_import_check_catches_both_forms() -> None:
     assert not _imports_argus_echo("from .argus_echo import x\nimport argus_echoes")
 
 
+def _assigned_languages(source: str) -> set[str]:
+    """The language codes in a module-level ``LANGUAGES = ...`` assignment, without importing the engine."""
+    tree = ast.parse(source)
+    for node in tree.body:
+        value = None
+        assign_languages = isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "LANGUAGES" for t in node.targets
+        )
+        annotated_languages = (
+            isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "LANGUAGES"
+        )
+        if assign_languages or annotated_languages:
+            value = node.value
+        if value is None:
+            continue
+        codes: set[str] = set()
+        for child in ast.walk(value):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                codes.update(child.value.split())
+        return codes
+    raise AssertionError("no module-level LANGUAGES assignment")
+
+
+def test_the_wyoming_asr_bridge_languages_match_the_whisper_engine() -> None:
+    # Engines must not import each other's code, so the lists are copied; this scan keeps them in step.
+    whisper = _assigned_languages((ENGINES / "whisper" / "stt_server.py").read_text())
+    bridge = _assigned_languages((ENGINES / "wyoming" / "asr_bridge.py").read_text())
+    assert whisper, "whisper's LANGUAGES is empty"
+    assert bridge == whisper, sorted(bridge.symmetric_difference(whisper))
+
+
+def test_the_language_list_scan_reads_both_assignment_shapes() -> None:
+    whisper = 'LANGUAGES = frozenset("en fr zh".split())\n'
+    bridge = 'LANGUAGES = ("en fr zh").split()\n'
+    assert _assigned_languages(whisper) == {"en", "fr", "zh"}
+    assert _assigned_languages(bridge) == {"en", "fr", "zh"}
+    drifted = 'LANGUAGES = ("en fr").split()\n'
+    assert _assigned_languages(drifted) != _assigned_languages(whisper)
+
+
+def _is_stt_url_name(name: str) -> bool:
+    compact = re.sub(r"[^a-z0-9]", "", name.lower())
+    return "url" in compact and ("stt" in compact or "whisper" in compact)
+
+
+def _is_environ(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name) and node.id == "environ":
+        return True
+    return isinstance(node, ast.Attribute) and node.attr == "environ"
+
+
+def _request_stt_url_reads(source: str) -> list[str]:
+    """Request JSON, form or query fields that would let a caller name the STT engine."""
+    found: list[str] = []
+    tree = ast.parse(source)
+
+    def _alias(call: ast.Call) -> str | None:
+        for kw in call.keywords:
+            if kw.arg == "alias" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                return kw.value.value
+        return None
+
+    def _from_call(call: ast.Call) -> str | None:
+        func = call.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name in {"Form", "Query", "Field", "Body", "Header"}:
+            return _alias(call)
+        return None
+
+    class_fields: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                class_fields.add(id(child))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if _is_stt_url_name(arg.arg):
+                    found.append(arg.arg)
+            defaults = [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
+            for default in defaults:
+                if isinstance(default, ast.Call):
+                    alias = _from_call(default)
+                    if alias and _is_stt_url_name(alias):
+                        found.append(alias)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and _is_stt_url_name(node.target.id):
+            value_is_request = isinstance(node.value, ast.Call) and (
+                (isinstance(node.value.func, ast.Name) and node.value.func.id in {"Form", "Query", "Field", "Body"})
+                or (
+                    isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr in {"Form", "Query", "Field", "Body"}
+                )
+            )
+            if id(node) in class_fields or value_is_request:
+                found.append(node.target.id)
+        elif (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "getlist"}
+        ):
+            if (
+                not _is_environ(node.func.value)
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and _is_stt_url_name(node.args[0].value)
+            ):
+                found.append(node.args[0].value)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and not _is_environ(node.value)
+            and _is_stt_url_name(node.slice.value)
+        ):
+            found.append(node.slice.value)
+    return found
+
+
+def _engine_server_sources() -> list[Path]:
+    return [
+        p for p in _engine_sources() if "tests" not in p.relative_to(ENGINES).parts and not p.name.startswith("test_")
+    ]
+
+
+def test_no_engine_takes_the_stt_url_from_a_request_field() -> None:
+    # Miso's MISO_STT_URL is env only: a caller must not redirect clone clips (or any other STT hop) by naming a URL.
+    offenders = []
+    for path in _engine_server_sources():
+        hits = _request_stt_url_reads(path.read_text())
+        if hits:
+            offenders.append(f"{path.relative_to(ROOT)}: {hits}")
+    assert offenders == []
+
+
+def test_the_stt_url_scan_catches_json_form_and_query_fields() -> None:
+    assert _request_stt_url_reads("stt_url: str = Form(...)") == ["stt_url"]
+    assert _request_stt_url_reads("def transcribe(whisper_url: str = Query(None)): ...") == ["whisper_url"]
+    assert _request_stt_url_reads('url = body.get("stt_url")') == ["stt_url"]
+    assert _request_stt_url_reads('url = form["MISO_STT_URL"]') == ["MISO_STT_URL"]
+    assert _request_stt_url_reads("class Body(BaseModel):\n    whisper_url: str | None = None\n") == ["whisper_url"]
+    assert _request_stt_url_reads('url = os.getenv("MISO_STT_URL")') == []
+    assert _request_stt_url_reads('url = os.environ.get("MISO_STT_URL")') == []
+    assert _request_stt_url_reads('url = os.environ["MISO_STT_URL"]') == []
+    assert _request_stt_url_reads("audio_url: str | None = None") == []
+
+
 _BUCKET = re.compile(r"^\s*S3_BUCKET_NAME:\s*\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]+)\}\s*$")
 
 
