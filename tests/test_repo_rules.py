@@ -1312,3 +1312,18 @@ def test_the_docs_say_grok_records_who_made_a_voice() -> None:
         assert "owners.json" in text, doc
         for stale in ("records no owner", "no owner is recorded", "does not check ownership", "it records no owner"):
             assert stale not in text, (doc, stale)
+
+
+def test_env_example_does_not_enable_plain_http_grok_token_by_default() -> None:
+    # Plain-HTTP bearer transmission must be an explicit opt-in, never pre-populated in .env.example.
+    lines = (ROOT / ".env.example").read_text().splitlines()
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip() == "WYOMING_GROK_PLAIN_HTTP_HOSTS":
+            assert value.strip() == "", f".env.example pre-populates {key}={value!r}"
+        assert not key.strip().startswith("WYOMING_") or not key.strip().endswith("_ENGINE_URL"), (
+            f".env.example hard-sets {key}, masking the ARGUS_*_URL fallback"
+        )
