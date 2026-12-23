@@ -418,13 +418,19 @@ compare checkpoints fairly clone the reference under each.
 - **Miso speaks in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
   with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
   included, gets the `422 Voice clone not found` a missing clone gets ([Clone owners](#clone-owners)).
-- **No other route is authenticated**: synthesis on XTTS and Qwen, Miso synthesis without a clone or with an unowned
-  one, `GET /clones` (a clone's id, name, owner and metadata, which the
-  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach XTTS or Qwen can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
-  defaults to `127.0.0.1`, so by default only the host itself reaches them. Widen it only to a trusted network, or
-  put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
-  another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
-  network in cleartext.
+- **An optional caller bearer covers the routes that had no token.** `ECHO_API_TOKEN` (environment or suite file)
+  is checked with argus-cortex's `check_bearer`. `GET`, `HEAD` and `OPTIONS` pass, so `/health` and `GET /clones`
+  stay reachable (the Wyoming bridge reads `/clones`). Writes that already take `ARGUS_ADMIN_TOKEN` or
+  `ECHO_CLONE_TOKENS` keep that check. Every other write — synthesis on Miso, XTTS and Qwen, `/analyze-clips`,
+  Whisper's `/transcribe`, `/transcriptions` and `/transcribe/stream` — takes `Authorization: Bearer
+  $ECHO_API_TOKEN` once the token is set, on loopback too. With the token unset those routes stay open on a
+  loopback bind (compose's default `ECHO_BIND=127.0.0.1`) and answer `503` when the published bind is not
+  loopback. Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because the image listens
+  on `0.0.0.0`. The Wyoming bridges send `ECHO_API_TOKEN` as `TTS_TOKEN` / `STT_TOKEN` when it is set.
+  `compose.yaml` publishes every port on `ECHO_BIND`, which defaults to `127.0.0.1`, so by default only the
+  host itself reaches them. Widen it only with `ECHO_API_TOKEN` set, or put a gateway in front that
+  authenticates callers and owns the `companion_id` namespace. Reach an engine from another machine over https
+  (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the network in cleartext.
 - **A GPU engine never hands a token to a plain-http broker** (argus-cortex's broker client). With
   `ARGUS_GPU_BROKER_URL` plain `http://` to a host that is not loopback or listed in `ARGUS_PLAIN_HTTP_KEY_HOSTS`:
   a broker token is never sent, the broker counts as unreachable and leases come from
@@ -603,6 +609,7 @@ At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
 the GPU. Silence alone loads nothing.
 
-`/transcribe`, `/transcriptions` and `/transcribe/stream` are unauthenticated, like the TTS routes: keep the port on
-a trusted network. `/transcriptions` makes the engine fetch URLs: its SSRF policy keeps it off private addresses,
-but anyone who can reach the port can make it download from the internet.
+`/transcribe`, `/transcriptions` and `/transcribe/stream` take the optional caller bearer `ECHO_API_TOKEN` on the
+same rule as TTS synthesis ([Security](#security)): open on a loopback bind while the token is unset, required
+when the bind is not loopback. `/transcriptions` makes the engine fetch URLs: its SSRF policy keeps it off private
+addresses, but anyone who can reach an open port can make it download from the internet.

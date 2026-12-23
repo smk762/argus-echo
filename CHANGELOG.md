@@ -4,6 +4,13 @@
 
 ### Security
 
+- **Optional caller bearer `ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
+  `/analyze-clips`, and Whisper's STT writes stay open on a loopback bind while the token is unset, and answer
+  `503` when the published bind is not loopback until the token is set. Once set, the token is required on
+  loopback too. Reads, `/admin/*` and the clone routes (and Grok's synthesis) keep their existing rules. Compose
+  passes `ECHO_BIND` as `ARGUS_PUBLISHED_BIND`. The Wyoming bridges send the token when it is set.
+
+
 - **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty
   `MISO_STT_URL` again means no transcription. It no longer falls through to `ARGUS_WHISPER_URL` (environment or
   suite file), and compose no longer copies that name into `MISO_STT_URL`. Set `MISO_STT_URL`, or the old name
