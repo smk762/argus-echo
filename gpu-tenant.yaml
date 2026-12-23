@@ -44,9 +44,12 @@ residents:
   # utterances (a longer generation grows the working set); 178 MiB after /admin/evict, 144 MiB after /admin/unload
   # (#6). vram_mb is that peak plus headroom, as for Miso and Whisper.
   # Other configurations need their own figure in the deployment's copy: 1.7b CustomVoice only measured 4.8 GB
-  # (#27); 1.7b with `both` is unmeasured, roughly twice that (about 9000), and doesn't fit beside other tenants
-  # on an 8 GB card. A checkpoint loaded with /admin/load into a slot QWEN_LOAD_MODELS leaves out loads that model
-  # too.
+  # (#27). 1.7b with `both` was tried on dragon's RTX 4060 (8188 MiB) on 2026-12-23, from unloaded, per process
+  # (NVML), CUDA context included: 1.7B Base loaded (5852 MiB), then CustomVoice OOMed. Peak 7176 MiB on the Qwen
+  # process and 7794 MiB on the card (32 MiB free); CUDA reported 7.01 GiB in the process and 31.88 MiB free when
+  # it tried to allocate 594 MiB more. Both 1.7b models do not fit this card, so no vram_mb is given for that
+  # pair; the 5800 below stays the 0.6b `both` figure. A checkpoint loaded with /admin/load into a slot
+  # QWEN_LOAD_MODELS leaves out loads that model too.
   - name: qwen
     adapter: argus-http
     container: argus-echo-qwen

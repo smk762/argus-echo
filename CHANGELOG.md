@@ -73,6 +73,8 @@
   every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
   copies.
+- `gpu-tenant.yaml` records that Qwen 1.7b with `both` was tried on dragon's RTX 4060 and did not fit: Base
+  loaded, CustomVoice OOMed, peak 7176 MiB on the process (#6). Qwen `vram_mb` stays 5800, the 0.6b `both` figure.
 
 ### Fixed
 
