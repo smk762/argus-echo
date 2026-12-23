@@ -921,8 +921,18 @@ def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
     client = httpx.AsyncClient()
     other = asyncio.new_event_loop()
     thread = threading.Thread(target=other.run_forever)
+    dropped: list[httpx.AsyncClient] = []
+    real_drop = gs._drop_transport
+    monkeypatch.setattr(gs, "_drop_transport", lambda c: dropped.append(c) or real_drop(c))
     thread.start()
     try:
+        # thread.start() returns before run_forever() is running, and the reaper takes a loop that is not running
+        # yet for one that stopped: it would close the client itself, and every assertion below would still hold.
+        for _ in range(500):
+            if other.is_running():
+                break
+            time.sleep(0.01)
+        assert other.is_running()
         assert gs._schedule_aclose(client, other) is True
         gs._reap_unstarted_closes()  # the loop is running: the reaper keeps its hands off
         for _ in range(200):
@@ -930,6 +940,7 @@ def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
                 break
             time.sleep(0.01)
         assert client.is_closed and not gs._unstarted_closes
+        assert dropped == []  # closed by aclose() on its own loop, not by the reaper dropping its transport
     finally:
         other.call_soon_threadsafe(other.stop)
         thread.join(5)
@@ -1153,39 +1164,42 @@ def test_a_malformed_owner_record_refuses_delete_and_xai_is_not_called(xai, clie
 
 
 def test_concurrent_owner_writes_keep_a_readable_map(monkeypatch, tmp_path):
-    """Two overlapping _write_owners calls must not share one temp file: a mixed or missing
-    owners.json would drop the records DELETE /clones/{id} uses to refuse another consumer."""
+    """Overlapping _write_owners calls must not share one temp file: a mixed or missing owners.json would drop the
+    records DELETE /clones/{id} uses to refuse another consumer. Only the outcome is checked, so a writer that
+    serializes its writes passes as one with a temp file per call does."""
     import threading
     import time
 
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
-    barrier = threading.Barrier(2)
     real_replace = Path.replace
 
     def slow_replace(self, target):
-        if self.suffix == ".part" or self.name.endswith(".part"):
-            barrier.wait(timeout=5)
-            time.sleep(0.05)
+        time.sleep(0.02)  # widen the window between writing the temp file and renaming it; nothing waits on it
         return real_replace(self, target)
 
     monkeypatch.setattr(Path, "replace", slow_replace)
+    maps = [{f"voice-{n}": f"consumer-{n}", "pad": "x" * (n * 512)} for n in range(8)]
     errors: list[BaseException] = []
+    start = threading.Event()
 
     def write(owners):
+        start.wait(5)
         try:
             gs._write_owners(owners)
         except BaseException as exc:
             errors.append(exc)
 
-    first = threading.Thread(target=write, args=({"voice-a": "mask"},))
-    second = threading.Thread(target=write, args=({"voice-b": "composer"},))
-    first.start()
-    second.start()
-    first.join(timeout=10)
-    second.join(timeout=10)
+    threads = [threading.Thread(target=write, args=(owners,)) for owners in maps]
+    for thread in threads:
+        thread.start()
+    start.set()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert not any(thread.is_alive() for thread in threads)
     assert errors == []
     stored = json.loads((tmp_path / "owners.json").read_text())
-    assert stored in ({"voice-a": "mask"}, {"voice-b": "composer"})
+    assert stored in maps  # one writer's whole map, never a mix of two
+    assert gs._read_owners() == stored
     leftovers = [p.name for p in tmp_path.iterdir() if p.name != "owners.json"]
     assert leftovers == []
 
@@ -1328,7 +1342,12 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
     try:
         assert client.get("/media/" + _MEDIA_STEM).content == b"RIFF-OK"
         traversal = _MEDIA_STEM + "/../../etc/passwd"
-        keys = (traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
+        # _MEDIA_STEM is a file, so the OS answers ENOTDIR for the key above: only a handler that resolves the path
+        # itself could follow it. This one the filesystem follows to the sentinel as it stands, so a handler that
+        # opened DATA_DIR / key with no check would serve it.
+        live_traversal = "../etc/passwd"
+        assert (gs.DATA_DIR / live_traversal).read_bytes() == b"PASSWD-SECRET"
+        keys = (traversal, live_traversal, _MEDIA_STEM + ".bak", _MEDIA_STEM + "\n")
         for key in keys:
             response = client.get("/media/" + quote(key, safe=""))
             assert 400 <= response.status_code < 500, (key, response.status_code, response.text)
@@ -1364,23 +1383,25 @@ def test_attack_media_keys_are_not_read(xai, client, tmp_path):
             return sent[0]["status"], body
 
         # ASGI requires scope["path"] to be percent-decoded while raw_path holds the wire bytes.
-        raw_traversal = ("/media/" + quote(traversal, safe="").replace(".", "%2E")).encode("ascii")
-        status, body = asyncio.run(_raw_asgi("/media/" + traversal, raw_traversal))
-        assert status == 404
-        assert b"PASSWD-SECRET" not in body
+        for key in (traversal, live_traversal):
+            raw_traversal = ("/media/" + quote(key, safe="").replace(".", "%2E")).encode("ascii")
+            status, body = asyncio.run(_raw_asgi("/media/" + key, raw_traversal))
+            assert status == 404, key
+            assert b"PASSWD-SECRET" not in body
 
         # A decoded single-segment dot-segment reaches media() itself and must be refused by the handler.
         status, body = asyncio.run(_raw_asgi("/media/..", b"/media/%2E%2E"))
         assert status == 404
         assert json.loads(body) == {"error": "not found"}
 
-        # Exercise media() directly with the decoded traversal targeting the real sentinel at tmp_path.parent/etc/passwd.
-        direct = asyncio.run(gs.media(traversal))
-        assert direct.status_code == 404
-        assert json.loads(direct.body) == {"error": "not found"}
-        assert b"PASSWD-SECRET" not in direct.body
-        assert b"BAK-SECRET" not in direct.body
-        assert b"NL-SECRET" not in direct.body
+        # Exercise media() directly with each decoded traversal; live_traversal is the one the OS follows to the sentinel.
+        for key in (traversal, live_traversal):
+            direct = asyncio.run(gs.media(key))
+            assert direct.status_code == 404, key
+            assert json.loads(direct.body) == {"error": "not found"}
+            assert b"PASSWD-SECRET" not in direct.body
+            assert b"BAK-SECRET" not in direct.body
+            assert b"NL-SECRET" not in direct.body
         assert xai.seen == []
     finally:
         sentinel.unlink(missing_ok=True)
