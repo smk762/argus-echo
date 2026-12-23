@@ -1681,6 +1681,9 @@ async def synthesise(req: SynthesiseRequest):
         "model": identity.get("model"),
         "checkpoint": identity.get("checkpoint"),
         "weights_fingerprint": identity.get("weights_fingerprint"),
+        "engine": _ENGINE,
+        "clone": req.voice_clone_id,
+        "renderer": "local",
     }
 
 
@@ -1882,6 +1885,9 @@ async def synthesise_stream(req: SynthesiseRequest):
                 "X-Echo-Model": identity["model"] or "",
                 "X-Echo-Checkpoint": quote(identity["checkpoint"] or ""),  # percent-encoded; empty for stock
                 "X-Echo-Weights": identity["weights_fingerprint"] or "",
+                "X-Echo-Engine": _ENGINE,
+                "X-Echo-Clone": quote(req.voice_clone_id or ""),
+                "X-Echo-Renderer": "local",
             },
         )
         handed_off = True

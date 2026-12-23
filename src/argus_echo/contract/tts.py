@@ -4,9 +4,11 @@ Each engine (Miso, XTTS-v2, Qwen3-TTS) is its own server with its own Python env
 contract rather than code. A client written against it can switch engines by changing a URL. The full reference,
 with every route and status code, is ``docs/api.md``.
 
-- ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage).
+- ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage),
+  plus ``engine``, ``model``, ``clone`` and ``renderer`` so a client can label the utterance (:class:`SynthesiseResponse`).
 - ``POST /synthesise/stream`` takes the same body and streams raw PCM. The format is in the response headers
-  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. Both synthesis routes are open
+  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. The same provenance is in
+  ``X-Echo-Engine``, ``X-Echo-Model``, ``X-Echo-Clone`` and ``X-Echo-Renderer``. Both synthesis routes are open
   on Miso, XTTS and Qwen; on Grok, where each utterance is billed, they take the clone routes' consumer token.
 - ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. ``POST /clone-voice``,
   ``POST /clones/import``, ``GET /clones/{id}/download`` and ``DELETE /clones/{id}`` take ``Authorization: Bearer``
@@ -37,8 +39,14 @@ CHANNELS_HEADER = "X-Channels"
 CHECKPOINT_HEADER = "X-Echo-Checkpoint"
 #: On a stream (XTTS, Qwen): the fingerprint of the weights generating it (see :func:`weights_fingerprint`).
 WEIGHTS_HEADER = "X-Echo-Weights"
-#: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``.
+#: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``. Other engines send the model name.
 MODEL_HEADER = "X-Echo-Model"
+#: On every TTS stream: the engine that served it (``miso``, ``xtts-v2``, ``qwen-tts``, ``grok``).
+ENGINE_HEADER = "X-Echo-Engine"
+#: On every TTS stream: the ``voice_clone_id`` that spoke it, percent-encoded; empty when no clone was used.
+CLONE_HEADER = "X-Echo-Clone"
+#: On every TTS stream: who rendered the audio. ``local`` on Miso, XTTS and Qwen; ``xai`` on Grok.
+RENDERER_HEADER = "X-Echo-Renderer"
 
 #: Bytes per sample for each ``X-Audio-Format`` an engine may send.
 SAMPLE_WIDTH = {"pcm_f32le": 4, "pcm_s16le": 2}
@@ -157,7 +165,9 @@ class Weights(BaseModel):
 class SynthesiseResponse(BaseModel):
     """The body of a ``POST /synthesise`` answer. ``checkpoint`` and ``weights_fingerprint`` name the weights that
     generated the utterance, read under its model lease (XTTS, Qwen; Miso reports none); Qwen adds ``model``, the
-    slot that spoke it. Pin these, not a ``/health`` read, since another client can load other weights between."""
+    slot that spoke it. ``engine``, ``clone`` and ``renderer`` name who made the utterance so a client can label
+    generated speech; Grok's ``renderer`` is ``xai``. Pin these, not a ``/health`` read, since another client can
+    load other weights between."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -170,17 +180,24 @@ class SynthesiseResponse(BaseModel):
     model: str | None = None
     checkpoint: str | None = None
     weights_fingerprint: str | None = None
+    engine: str | None = None
+    clone: str | None = None
+    renderer: str | None = None
 
 
 def stream_identity(headers: Mapping[str, str]) -> dict[str, str | None]:
-    """``{"model", "checkpoint", "weights_fingerprint"}`` from a ``/synthesise/stream`` response's headers (``None``
-    where absent or empty; the checkpoint is percent-decoded)."""
+    """Provenance from a ``/synthesise/stream`` response's headers (``None`` where absent or empty; the checkpoint
+    and clone are percent-decoded)."""
     lower = {k.lower(): v for k, v in headers.items()}
     checkpoint = lower.get(CHECKPOINT_HEADER.lower()) or None
+    clone = lower.get(CLONE_HEADER.lower()) or None
     return {
+        "engine": lower.get(ENGINE_HEADER.lower()) or None,
         "model": lower.get(MODEL_HEADER.lower()) or None,
         "checkpoint": unquote(checkpoint) if checkpoint else None,
         "weights_fingerprint": lower.get(WEIGHTS_HEADER.lower()) or None,
+        "clone": unquote(clone) if clone else None,
+        "renderer": lower.get(RENDERER_HEADER.lower()) or None,
     }
 
 

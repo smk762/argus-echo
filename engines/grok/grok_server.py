@@ -986,7 +986,15 @@ async def synthesise_stream(req: SynthesiseRequest):
                 _refund(*charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
-    headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
+    headers = {
+        "X-Sample-Rate": str(SAMPLE_RATE),
+        "X-Audio-Format": "pcm_f32le",
+        "X-Channels": "1",
+        "X-Echo-Engine": "grok",
+        "X-Echo-Model": body["voice_id"],
+        "X-Echo-Clone": quote(req.voice_clone_id or ""),
+        "X-Echo-Renderer": "xai",
+    }
     return _RelayResponse(relay(), on_close=release, media_type="application/octet-stream", headers=headers)
 
 
@@ -1023,6 +1031,10 @@ async def synthesise(req: SynthesiseRequest):
         "format": "wav",
         # xAI offers no seed parameter, so never echo req.seed as if the audio were reproducible.
         "seed": None,
+        "engine": "grok",
+        "model": body["voice_id"],
+        "clone": req.voice_clone_id,
+        "renderer": "xai",
     }
 
 

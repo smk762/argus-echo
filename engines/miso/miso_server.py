@@ -2340,6 +2340,10 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
         "duration_seconds": round(duration, 3),
         "format": "wav",
         "seed": req.seed,
+        "engine": "miso",
+        "model": MODEL_SOURCE,
+        "clone": req.voice_clone_id,
+        "renderer": "local",
     }
 
 
@@ -2529,6 +2533,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             "X-Audio-Format": "pcm_f32le",
             "X-Channels": "1",
             "Cache-Control": "no-store",
+            "X-Echo-Engine": "miso",
+            "X-Echo-Model": MODEL_SOURCE,
+            "X-Echo-Clone": quote(req.voice_clone_id or ""),
+            "X-Echo-Renderer": "local",
         },
     )
 

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
+  `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
+  Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
+
 ### Security
 
 - **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty

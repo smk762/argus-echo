@@ -335,9 +335,12 @@ def test_speak_reports_the_streams_weights() -> None:
     stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
     assert stream.detail.endswith(f"custom_voice forge/run 7 weights {CV_FP}")
     assert stream_identity({"x-echo-weights": CV_FP, "X-Echo-Checkpoint": ""}) == {
+        "engine": None,
         "model": None,
         "checkpoint": None,
         "weights_fingerprint": CV_FP,
+        "clone": None,
+        "renderer": None,
     }
 
 
