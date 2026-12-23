@@ -256,7 +256,8 @@ To pin sampling for a voice, add `"temperature"` and/or `"topk"` to its
 
 ## GET /clones
 
-Response `200`: `{"clones": [<meta.json>, ...]}`, newest first. `500` if storage can't be listed.
+Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref_text` or `reference_text` field
+(the route takes no token; see [Admin](#admin)). `500` if storage can't be listed.
 
 ## GET /clones/{companion_id}/download
 
@@ -392,8 +393,9 @@ opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The
 ([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
 That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the
 port sees every stored clone's `companion_id`, `voice_clone_id`, name, `owner` and the rest of its `meta.json`,
-other consumers' clones included. It gives no audio, and an owned clone's id is no use for synthesis, download,
-replace or delete without its owner's token.
+other consumers' clones included. It gives no audio and no transcript: the reference transcript is kept in
+`prompt.pt`, and a `ref_text` or `reference_text` field found in a `meta.json` is left out of the listing. An
+owned clone's id is no use for synthesis, download, replace or delete without its owner's token.
 
 | Route | Effect | Response |
 | --- | --- | --- |

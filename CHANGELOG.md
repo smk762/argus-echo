@@ -4,6 +4,11 @@
 
 ### Security
 
+- **Miso's synthesis owner check has no way past it, and `GET /clones` gives no transcript.** Inside the server,
+  a caller that left out the consumer skipped the owner check on an owned clone (the routes always passed it, so
+  no request did). Left out, it is now the caller with no bearer, who gets no owned clone. `GET /clones`, which
+  takes no token, leaves a `ref_text` or `reference_text` field out of each `meta.json` it lists: this server
+  never wrote one there, but a `meta.json` from an older writer could carry the clone's reference transcript.
 - **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ECHO_CLONE_INSECURE=1`, named
   for cloning, also opened Grok's billed `POST /synthesise` and `POST /synthesise/stream` while no
   `ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
