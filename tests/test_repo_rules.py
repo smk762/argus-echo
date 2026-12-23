@@ -127,6 +127,14 @@ def _request_stt_url_reads(source: str) -> list[str]:
             for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
                 if _is_stt_url_name(arg.arg):
                     found.append(arg.arg)
+                if arg.annotation is not None:
+                    for sub in ast.walk(arg.annotation):
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Tuple):
+                            for elt in sub.slice.elts:
+                                if isinstance(elt, ast.Call):
+                                    alias = _from_call(elt)
+                                    if alias and _is_stt_url_name(alias):
+                                        found.append(alias)
             defaults = [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
             for default in defaults:
                 if isinstance(default, ast.Call):
@@ -191,6 +199,21 @@ def test_the_stt_url_scan_catches_json_form_and_query_fields() -> None:
     assert _request_stt_url_reads('url = os.environ.get("MISO_STT_URL")') == []
     assert _request_stt_url_reads('url = os.environ["MISO_STT_URL"]') == []
     assert _request_stt_url_reads("audio_url: str | None = None") == []
+
+
+def test_the_stt_url_scan_catches_annotated_aliases() -> None:
+    assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('async def f(x: Annotated[str | None, Query(alias="whisper_url")] = None): ...') == [
+        "whisper_url"
+    ]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Body(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Header(alias="x_stt_url")]): ...') == ["x_stt_url"]
+    assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == [
+        "stt_url"
+    ]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
+    assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
+
 
 
 _BUCKET = re.compile(r"^\s*S3_BUCKET_NAME:\s*\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]+)\}\s*$")
