@@ -15,6 +15,10 @@
   `503` when the published bind is not loopback until the token is set. Once set, the token is required on
   loopback too. Reads, `/admin/*` and the clone routes (and Grok's synthesis) keep their existing rules. Compose
   passes `ECHO_BIND` as `ARGUS_PUBLISHED_BIND`. The Wyoming bridges send the token when it is set.
+- **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
+  `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
+  as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's
+  Console setting was not measured. Echo adds no detection route.
 - **Miso's `/clones/import` refuses an archive whose `engine` names another engine.** An XTTS or Qwen prompt already failed Miso's field checks (no `ref_audio`), but a Miso-shaped `prompt.safetensors` or `meta.json` labelled `xtts` or `qwen-tts` used to import. The prompt metadata and sidecar are now read the same way XTTS and Qwen read theirs, and a foreign name is `422`.
 - **Miso does not upload `/clone-voice` reference clips to the suite Whisper URL unless opted in.** An empty
   `MISO_STT_URL` again means no transcription. It no longer falls through to `ARGUS_WHISPER_URL` (environment or

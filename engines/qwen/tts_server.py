@@ -1360,15 +1360,17 @@ async def lifespan(app: FastAPI):
 
 
 # Routes that already take ARGUS_ADMIN_TOKEN or ECHO_CLONE_TOKENS keep that check.
-_CALLER_EXEMPT = frozenset({
-    "/admin/evict",
-    "/admin/unload",
-    "/admin/wake",
-    "/admin/load",
-    "/clone-voice",
-    "/clones/import",
-    "/clones/{companion_id}",
-})
+_CALLER_EXEMPT = frozenset(
+    {
+        "/admin/evict",
+        "/admin/unload",
+        "/admin/wake",
+        "/admin/load",
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}",
+    }
+)
 
 # ── Caller bearer: optional on loopback, required off it ─────────────────────
 # Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ECHO_CLONE_TOKENS take
@@ -1428,7 +1430,9 @@ async def _require_caller(conn: HTTPConnection) -> None:
 
 # ── end of the caller bearer ─────────────────────────────────────────────────
 
-app = FastAPI(title="Voice Stack — Qwen3-TTS", version="1.1.0", lifespan=lifespan, dependencies=[Depends(_require_caller)])
+app = FastAPI(
+    title="Voice Stack — Qwen3-TTS", version="1.1.0", lifespan=lifespan, dependencies=[Depends(_require_caller)]
+)
 
 # Request body caps per upload route: FastAPI parses a body (multipart spooled to
 # disk) before any dependency runs, so without this a caller with no token can
