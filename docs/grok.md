@@ -36,8 +36,8 @@ the Voices page's make-a-voice target, and a hosted engine is refused there.
 Home Assistant: `docker compose --profile wyoming-grok up -d` starts a Wyoming bridge on `10244` that lists every
 built-in voice and custom voice. Give it a consumer's token as `WYOMING_GROK_TOKEN` (add a `wyoming:<token>` pair to
 `ECHO_CLONE_TOKENS`); without one every utterance is an empty clip, since the engine answers `401`. The bridge
-sends the token over https, to loopback, or over plain http only to a host in `WYOMING_GROK_PLAIN_HTTP_HOSTS`
-(default `grok:8031`, the engine on the compose network).
+sends the token over https, to loopback, or over plain http only to a host explicitly listed in
+`WYOMING_GROK_PLAIN_HTTP_HOSTS` (empty by default; set `grok:8031` to opt in on an isolated compose network).
 
 **The bridge's port is a way to spend that token without holding it.** Wyoming has no authentication, so anything
 that can reach `10244` can synthesise through the bridge, billed to your xAI team, up to `GROK_DAILY_CHARS` a day.
