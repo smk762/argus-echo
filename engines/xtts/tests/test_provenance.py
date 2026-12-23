@@ -2,10 +2,10 @@
 
 from urllib.parse import quote
 
-from test_cpu_fallback import _CpuMgr, _StreamModel  # noqa: F401
+import pytest
 import xtts_server as xs
 from fastapi.testclient import TestClient
-import pytest
+from test_cpu_fallback import _CpuMgr, _StreamModel
 
 
 @pytest.fixture
@@ -34,3 +34,17 @@ def test_stream_headers_name_engine_model_clone_and_local_renderer(client):
     assert r.headers["x-echo-clone"] == quote(clone)
     assert r.headers["x-echo-renderer"] == "local"
     assert r.headers["x-echo-model"]
+
+
+def test_empty_clone_id_reports_null_and_non_ascii_checkpoint_model_header_is_quoted(client, monkeypatch):
+    r = client.post("/synthesise", json={"text": "hi", "language": "en", "device": "cpu", "voice_clone_id": ""})
+    assert r.status_code == 200, r.text
+    assert r.json()["clone"] is None
+
+    checkpoint = "forge/café 7"
+    monkeypatch.setattr(xs._mgr, "identity", lambda: {"checkpoint": checkpoint, "weights_fingerprint": "fp"})
+    stream = client.post("/synthesise/stream", json={"text": "hi", "device": "cpu"})
+    assert stream.status_code == 200, stream.text
+    assert stream.headers["x-echo-model"] == quote(checkpoint)
+    assert stream.headers["x-echo-checkpoint"] == quote(checkpoint)
+    assert stream.headers["x-echo-clone"] == ""

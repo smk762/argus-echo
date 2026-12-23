@@ -7,9 +7,8 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from test_checkpoints import CheckpointTestCase  # noqa: E402
-
 import tts_server  # noqa: E402
+from test_checkpoints import CheckpointTestCase  # noqa: E402
 
 
 class ProvenanceTests(CheckpointTestCase):
@@ -34,3 +33,8 @@ class ProvenanceTests(CheckpointTestCase):
         self.assertEqual(r.headers["x-echo-clone"], quote(clone))
         self.assertEqual(r.headers["x-echo-renderer"], "local")
         self.assertEqual(r.headers["x-echo-model"], "base")
+
+    def test_empty_clone_id_reports_null(self):
+        r = self.client.post("/synthesise", json={"text": "hello there", "speaker": "ryan", "voice_clone_id": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["clone"])

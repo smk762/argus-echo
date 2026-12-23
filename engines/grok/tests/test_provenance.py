@@ -59,3 +59,12 @@ def test_stream_clone_header_names_the_clone(xai, client):
     assert r.status_code == 200, r.text
     assert r.headers["x-echo-clone"] == "nlbqfwie"
     assert r.headers["x-echo-renderer"] == "xai"
+
+
+def test_synthesise_empty_clone_id_reports_null(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    r = client.post("/synthesise", json={"text": "hello", "speaker": "ara", "voice_clone_id": ""})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["clone"] is None
+    assert body["model"] == "ara"

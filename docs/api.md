@@ -73,9 +73,10 @@ is the seed applied, or `null` when unseeded or unsupported — Grok always retu
 the weights that generated this utterance: `checkpoint` (the name loaded with `/admin/load`, or `null` for stock)
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
-`checkpoint` and `weights_fingerprint` are that slot's. Every engine also returns `engine`, `clone` (the
+`checkpoint` and `weights_fingerprint` are that slot's. Every TTS engine also returns `engine`, `model`
+(Qwen's slot, XTTS's checkpoint or `xtts-v2`, Miso's `MISO_MODEL`, Grok's voice id), `clone` (the
 `voice_clone_id`, or `null`) and `renderer` (`local` on Miso, XTTS and Qwen; `xai` on Grok, where a third party
-rendered the audio). Miso and Grok also return `model` (Miso's `MISO_MODEL`, Grok's voice id).
+rendered the audio).
 
 `/synthesise/stream` answers `200` with `Content-Type: application/octet-stream` and the PCM layout in headers:
 
@@ -92,7 +93,7 @@ weights generating the stream, with the other headers, before the first byte:
 | --- | --- | --- |
 | `X-Echo-Checkpoint` | XTTS, Qwen | The checkpoint name, percent-encoded (`forge/run%207`); empty for stock weights |
 | `X-Echo-Weights` | XTTS, Qwen | The [weights fingerprint](#weights-fingerprint) |
-| `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id |
+| `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id. Percent-encoded |
 | `X-Echo-Engine` | every TTS engine | `miso`, `xtts-v2`, `qwen-tts` or `grok` |
 | `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
 | `X-Echo-Renderer` | every TTS engine | `local` on Miso, XTTS and Qwen; `xai` on Grok (a third party rendered the audio) |

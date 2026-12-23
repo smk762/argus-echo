@@ -348,7 +348,7 @@ def _check_stream(
     audio_s = fmt.seconds(n_bytes)
     weights = ""
     if identity["weights_fingerprint"]:
-        model = f"{identity['model']} " if identity["model"] else ""
+        model = f"{identity['model']} " if identity["model"] and identity["model"] != identity["checkpoint"] else ""
         weights = f"; {model}{identity['checkpoint'] or 'stock'} weights {identity['weights_fingerprint']}"
     report.add(
         name,

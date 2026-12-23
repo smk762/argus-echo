@@ -991,7 +991,7 @@ async def synthesise_stream(req: SynthesiseRequest):
         "X-Audio-Format": "pcm_f32le",
         "X-Channels": "1",
         "X-Echo-Engine": "grok",
-        "X-Echo-Model": body["voice_id"],
+        "X-Echo-Model": quote(body["voice_id"]),
         "X-Echo-Clone": quote(req.voice_clone_id or ""),
         "X-Echo-Renderer": "xai",
     }
@@ -1033,7 +1033,7 @@ async def synthesise(req: SynthesiseRequest):
         "seed": None,
         "engine": "grok",
         "model": body["voice_id"],
-        "clone": req.voice_clone_id,
+        "clone": req.voice_clone_id or None,
         "renderer": "xai",
     }
 

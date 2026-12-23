@@ -39,7 +39,8 @@ CHANNELS_HEADER = "X-Channels"
 CHECKPOINT_HEADER = "X-Echo-Checkpoint"
 #: On a stream (XTTS, Qwen): the fingerprint of the weights generating it (see :func:`weights_fingerprint`).
 WEIGHTS_HEADER = "X-Echo-Weights"
-#: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``. Other engines send the model name.
+#: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``. Other engines send the model name,
+#: percent-encoded.
 MODEL_HEADER = "X-Echo-Model"
 #: On every TTS stream: the engine that served it (``miso``, ``xtts-v2``, ``qwen-tts``, ``grok``).
 ENGINE_HEADER = "X-Echo-Engine"
@@ -164,10 +165,10 @@ class Weights(BaseModel):
 
 class SynthesiseResponse(BaseModel):
     """The body of a ``POST /synthesise`` answer. ``checkpoint`` and ``weights_fingerprint`` name the weights that
-    generated the utterance, read under its model lease (XTTS, Qwen; Miso reports none); Qwen adds ``model``, the
-    slot that spoke it. ``engine``, ``clone`` and ``renderer`` name who made the utterance so a client can label
-    generated speech; Grok's ``renderer`` is ``xai``. Pin these, not a ``/health`` read, since another client can
-    load other weights between."""
+    generated the utterance, read under its model lease (XTTS, Qwen; Miso reports none). Every TTS engine returns
+    ``engine``, ``model`` (Qwen's slot, XTTS's checkpoint or ``xtts-v2``, Miso's ``MISO_MODEL``, Grok's voice id),
+    ``clone`` (the ``voice_clone_id``, or ``None``) and ``renderer`` (``local`` or ``xai``) so a client can label
+    generated speech. Pin these, not a ``/health`` read, since another client can load other weights between."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -186,14 +187,15 @@ class SynthesiseResponse(BaseModel):
 
 
 def stream_identity(headers: Mapping[str, str]) -> dict[str, str | None]:
-    """Provenance from a ``/synthesise/stream`` response's headers (``None`` where absent or empty; the checkpoint
-    and clone are percent-decoded)."""
+    """Provenance from a ``/synthesise/stream`` response's headers (``None`` where absent or empty; the model,
+    checkpoint and clone are percent-decoded)."""
     lower = {k.lower(): v for k, v in headers.items()}
+    model = lower.get(MODEL_HEADER.lower()) or None
     checkpoint = lower.get(CHECKPOINT_HEADER.lower()) or None
     clone = lower.get(CLONE_HEADER.lower()) or None
     return {
         "engine": lower.get(ENGINE_HEADER.lower()) or None,
-        "model": lower.get(MODEL_HEADER.lower()) or None,
+        "model": unquote(model) if model else None,
         "checkpoint": unquote(checkpoint) if checkpoint else None,
         "weights_fingerprint": lower.get(WEIGHTS_HEADER.lower()) or None,
         "clone": unquote(clone) if clone else None,
