@@ -7,10 +7,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from test_clones import _Base, icl_item, wav_bytes  # noqa: E402
-
 import tts_server  # noqa: E402
 from argus_cortex import ModelState  # noqa: E402
+from test_clones import _Base, icl_item, wav_bytes  # noqa: E402
 from tts_server import TTSModelManager  # noqa: E402
 
 CONSENT = "consent:" + ("ab" * 32)
