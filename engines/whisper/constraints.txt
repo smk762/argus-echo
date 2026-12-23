@@ -1,0 +1,2 @@
+# argus-echo's Whisper engine.
+# faster-whisper CTranslate2 large-v3-turbo STT server.

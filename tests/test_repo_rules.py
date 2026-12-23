@@ -3,14 +3,7 @@
 from __future__ import annotations
 
 import ast
-import os
-import re
-import shlex
-import subprocess
-import sys
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "engines"
