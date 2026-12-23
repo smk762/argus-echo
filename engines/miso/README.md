@@ -41,7 +41,7 @@ Then clone the repository and create the environment:
 ```bash
 git clone https://github.com/MisoLabsAI/MisoTTS.git
 cd MisoTTS
-uv sync --python 3.11
+uv sync --python 3.12
 source .venv/bin/activate
 ```
 
@@ -59,7 +59,7 @@ The script writes `full_conversation.wav` in the repository root.
 With `pip` instead of `uv`:
 
 ```bash
-python3.11 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 python run_misotts.py

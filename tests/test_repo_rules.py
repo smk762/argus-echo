@@ -1326,6 +1326,39 @@ def test_the_docs_say_grok_records_who_made_a_voice() -> None:
             assert stale not in text, (doc, stale)
 
 
+def _python_path_mismatches(dockerfile: str) -> list[str]:
+    """Each ``pythonX.Y`` an image names in a path that isn't the ``python:X.Y`` its final stage is built from."""
+    bases = re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE)
+    if not bases:
+        return []
+    body = "\n".join(_instructions(dockerfile))
+    return [v for v in re.findall(r"/python(\d+\.\d+)/", body) if v != bases[-1]]
+
+
+def test_a_site_packages_path_names_the_images_own_python() -> None:
+    # Whisper's LD_LIBRARY_PATH points CTranslate2 at cuBLAS and cuDNN inside site-packages. A base image bump that
+    # leaves the path behind still builds, and then fails on the first GPU load.
+    for engine in ENGINE_IMAGES:
+        dockerfile = (ENGINES / engine / "Dockerfile").read_text()
+        assert _python_path_mismatches(dockerfile) == [], f"{engine}: a path names another Python than the base image"
+    assert "/site-packages/nvidia/cublas/lib" in (ENGINES / "whisper" / "Dockerfile").read_text()
+
+
+def test_the_python_path_scan_bites() -> None:
+    stale = "FROM python:3.13-slim\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
+    assert _python_path_mismatches(stale) == ["3.12"]
+    assert _python_path_mismatches(stale.replace("python3.12", "python3.13")) == []
+
+
+def test_miso_names_one_python_everywhere() -> None:
+    # Miso's environment is locked for one minor version: the image, uv's pin file and the sync must all name it.
+    miso = ENGINES / "miso"
+    pinned = (miso / ".python-version").read_text().strip()
+    dockerfile = (miso / "Dockerfile").read_text()
+    assert re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE) == [pinned]
+    assert re.findall(r"uv sync --python (\d+\.\d+)", dockerfile) == [pinned]
+
+
 def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
     # github-release explicitly supports re-runs, so publish-pypi and publish-testpypi must skip
     # already-uploaded files when github.run_attempt > 1 rather than blocking github-release.

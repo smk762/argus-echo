@@ -52,6 +52,15 @@
   bound every interface while `UVICORN_HOST` was unset, and synthesis is unauthenticated. The image now sets
   `UVICORN_HOST=0.0.0.0` itself, so containers are unchanged. **Migration:** a hand-started server that other
   machines call sets `UVICORN_HOST=0.0.0.0` (in `run.env` for `run_server.sh`).
+- **Python 3.11 is dropped; the engine images run on Python 3.13** (#198). The package needs 3.12 or newer and is
+  tested on 3.12 and 3.13. The Grok, Whisper, XTTS, Qwen and Wyoming images are built on `python:3.13-slim`. XTTS
+  and Qwen keep every pinned version; XTTS adds the backports of the stdlib modules 3.13 removed
+  (`audioop-lts`, `standard-aifc`, `standard-chunk`, `standard-sunau`), and both now pin `setuptools`, which torch
+  needs and the base image stopped bringing in 3.12. The Wyoming bridge installs `audioop-lts`, so resampling
+  keeps the C `audioop`. Miso stays on 3.12: its environment is locked for `>=3.12,<3.13`. `engines.yml` tests each
+  engine on the Python its image runs.
+  Seeded XTTS and Qwen audio is byte-identical between the 3.12 and 3.13 images (#232, measured on an RTX 4060;
+  docs/api.md#reproducibility).
 - **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
   every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
   checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local

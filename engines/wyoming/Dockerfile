@@ -5,8 +5,9 @@
 # One image, two commands. CPU only, no torch. Build from the repo root:
 #   docker build -f engines/wyoming/Dockerfile engines/wyoming
 #
-# Python 3.12 (argus-cortex 0.23 needs 3.12+): wyoming's resampling uses the stdlib `audioop`, removed in 3.13.
-FROM python:3.12-slim
+# Python 3.13 removed the stdlib `audioop` that wyoming resamples with; requirements.txt installs the audioop-lts
+# backport (the same C code), so wyoming doesn't fall back to its slower pure-Python copy.
+FROM python:3.13-slim
 
 WORKDIR /app
 
