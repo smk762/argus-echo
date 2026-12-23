@@ -390,6 +390,51 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
 
 
+@pytest.mark.parametrize("broken", ["unopenable", "symlink", "flock"])
+def test_a_budget_lock_that_cannot_be_taken_refuses_synthesis(xai, client, monkeypatch, tmp_path, broken):
+    # Only the lock makes read-check-write one step among the processes sharing GROK_DATA_DIR. The lock file can
+    # fail on its own while the day's count stays writable, and each process running unlocked would then pass the
+    # check on the same count: no lock, no synthesis.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "abc"}).status_code == 200
+    sent = len(xai.seen)
+    lock = tmp_path / "daily-chars" / ".lock"
+    if broken == "unopenable":
+        lock.unlink()
+        lock.mkdir()  # os.open(O_RDWR) fails; daily-chars/ itself stays writable
+    elif broken == "symlink":
+        lock.unlink()
+        lock.symlink_to(tmp_path / "elsewhere.lock")
+    else:
+
+        def no_lock(fd, op):
+            raise OSError("no locks available")
+
+        monkeypatch.setattr(gs.fcntl, "flock", no_lock)
+    for path in ("/synthesise", "/synthesise/stream"):
+        r = client.post(path, json={"text": "abc"})
+        assert r.status_code == 503, (path, r.status_code, r.text)
+        assert "GROK_DATA_DIR" in r.json()["error"]
+    assert len(xai.seen) == sent, "a request that held no budget lock reached xAI"
+    assert not (tmp_path / "elsewhere.lock").exists()
+    assert gs._spent_today() == 3
+    assert gs._active == 0 and gs._slots._value == gs.CONCURRENCY
+
+
+def test_a_refund_that_cannot_take_the_budget_lock_keeps_the_charge(xai, monkeypatch, tmp_path):
+    monkeypatch.setattr(gs, "DAILY_CHARS", 10)
+    gs._charge(4)
+    writes = []
+    monkeypatch.setattr(gs, "_write_spent", lambda day, chars: writes.append(chars))
+    lock = tmp_path / "daily-chars" / ".lock"
+    lock.unlink()
+    lock.mkdir()
+    gs._refund(4, int(time.time() // 86400))  # no raise: the caller is already answering xAI's error
+    assert writes == [], "a refund was written without the budget lock"
+    assert gs._spent_today() == 4
+
+
 def test_budget_persist_failure_on_charge_returns_503_without_logging_crash(xai, client, monkeypatch):
     # When _write_spent raises OSError during _charge, logger.warning must not raise TypeError
     # from a duplicate event argument; the route must refuse cleanly with 503 before calling xAI.

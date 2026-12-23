@@ -634,16 +634,14 @@ def _spent_today() -> int:
 def _budget_locked():
     """Hold the budget's lock: exclusive among every process that shares GROK_DATA_DIR, until the block ends.
 
-    Reading the count, checking it and writing it back is one step only under this. If the lock file cannot be
-    opened the block still runs: the data directory is then not writable, so _write_spent fails and synthesis is
-    refused as before."""
-    try:
-        directory = DATA_DIR / "daily-chars"
-        directory.mkdir(parents=True, exist_ok=True)
-        fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
-        yield
-        return
+    Reading the count, checking it and writing it back is one step only under this, so the block never runs
+    without it. Raises OSError when the lock cannot be taken (its file cannot be made or opened, or flock fails):
+    the count's own file may still be writable then, and two processes that both ran unlocked would each pass the
+    check on the same count."""
+    directory = DATA_DIR / "daily-chars"
+    directory.mkdir(parents=True, exist_ok=True)
+    # O_NOFOLLOW: a symlink left at .lock would have every process lock whatever file it points at.
+    fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -651,58 +649,53 @@ def _budget_locked():
         os.close(fd)  # closing the descriptor releases the lock
 
 
+def _budget_unrecorded(reason: str, chars: int, exc: OSError) -> None:
+    logger.warning("grok_daily_budget_persist_failed", reason=reason, chars=chars, error=type(exc).__name__)
+
+
 def _charge(chars: int) -> None:
     """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends.
 
     The new total is stored before it is kept in memory, so a crash cannot drop a charge that was allowed through.
+    A charge that cannot take the budget's lock, or cannot be stored, is refused with a 503.
     """
     global _spent_chars
-    with _budget_locked():
-        spent = _spent_today()
-        if DAILY_CHARS and spent + chars > DAILY_CHARS:
-            logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
-            raise ApiError(
-                429,
-                f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
-                f"({spent} used, {chars} asked); it resets at midnight UTC",
-                retry_after=int(86400 - time.time() % 86400) + 1,
-            )
-        updated = spent + chars
-        try:
+    try:
+        with _budget_locked():
+            spent = _spent_today()
+            if DAILY_CHARS and spent + chars > DAILY_CHARS:
+                logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
+                raise ApiError(
+                    429,
+                    f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
+                    f"({spent} used, {chars} asked); it resets at midnight UTC",
+                    retry_after=int(86400 - time.time() % 86400) + 1,
+                )
+            updated = spent + chars
             _write_spent(_spent_day, updated)
-        except OSError as exc:
-            logger.warning(
-                "grok_daily_budget_persist_failed",
-                reason="grok_daily_budget_unrecorded",
-                chars=chars,
-                error=type(exc).__name__,
-            )
-            raise ApiError(
-                503, "the daily character budget could not be recorded under GROK_DATA_DIR; synthesis is refused"
-            ) from None
-        _spent_chars = updated
+            _spent_chars = updated
+    except OSError as exc:
+        _budget_unrecorded("grok_daily_budget_unrecorded", chars, exc)
+        raise ApiError(
+            503, "the daily character budget could not be recorded under GROK_DATA_DIR; synthesis is refused"
+        ) from None
 
 
 def _refund(chars: int, day: int) -> None:
     """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
     global _spent_chars
-    with _budget_locked():
-        if day != int(time.time() // 86400):
-            return  # the day it was charged to is over
-        updated = max(0, _spent_today() - chars)
-        try:
+    try:
+        with _budget_locked():
+            if day != int(time.time() // 86400):
+                return  # the day it was charged to is over
+            updated = max(0, _spent_today() - chars)
             _write_spent(day, updated)
-        except OSError as exc:
-            # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again. A
-            # failed write leaves the previous record, so a restart still holds the cap.
-            logger.warning(
-                "grok_daily_budget_persist_failed",
-                reason="grok_daily_budget_unrefunded",
-                chars=chars,
-                error=type(exc).__name__,
-            )
-            return
-        _spent_chars = updated
+            _spent_chars = updated
+    except OSError as exc:
+        # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again, and a
+        # write made without the lock could undo another process's charge. A failed write leaves the previous
+        # record, so a restart still holds the cap.
+        _budget_unrecorded("grok_daily_budget_unrefunded", chars, exc)
 
 
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
