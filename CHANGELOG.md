@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
+  `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
+  still uses a private temporary file that is deleted afterwards.
+
 ### Security
 
 - **Miso's `/clones/import` refuses an archive whose `engine` names another engine.** An XTTS or Qwen prompt already failed Miso's field checks (no `ref_audio`), but a Miso-shaped `prompt.safetensors` or `meta.json` labelled `xtts` or `qwen-tts` used to import. The prompt metadata and sidecar are now read the same way XTTS and Qwen read theirs, and a foreign name is `422`.
