@@ -1178,8 +1178,10 @@ CLONE_FORBIDDEN = (
 # ── Owners: a voice made through /clone-voice is its creator's ────────────────
 # xAI keeps the voice but knows nothing of echo's consumers, so the engine records the consumer that created each
 # voice in GROK_DATA_DIR/owners.json. DELETE /clones/{voice_id} answers 404 to every other consumer, as Miso, XTTS
-# and Qwen do (#141). A voice with no recorded owner (made in the console, before owners were recorded, or under
-# ECHO_CLONE_INSECURE) stays open to every caller. Reads and writes run under _owners_lock.
+# and Qwen do (#141). A voice with no recorded owner (made in the console, before owners were recorded, under
+# ECHO_CLONE_INSECURE, or left behind when its owner could not be written) is nobody's: no consumer's token deletes
+# it, since a lost or never-written record must not hand the team's voices to every consumer. Only the anonymous
+# ECHO_CLONE_INSECURE caller (development, loopback) deletes one. Reads and writes run under _owners_lock.
 
 _owners_lock = asyncio.Lock()
 
@@ -1296,7 +1298,11 @@ async def clone_voice(
                     raise ApiError(
                         500,
                         "the voice's owner could not be recorded under GROK_DATA_DIR, so the voice was "
-                        + ("deleted" if removed else f"left at xAI with no owner: delete {voice_id!r}"),
+                        + (
+                            "deleted"
+                            if removed
+                            else f"left at xAI with no owner: delete {voice_id!r} in the xAI console"
+                        ),
                     ) from None
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
@@ -1316,7 +1322,7 @@ def _custom_voice_path(voice_id: str) -> str:
 
 async def _discard_voice(voice_id: str) -> bool:
     """Best effort: delete a voice this request just made at xAI and couldn't record an owner for. An unowned voice
-    counts against the team's limit and any consumer's token could delete it. Whether it is gone."""
+    counts against the team's limit and no consumer's token can delete it. Whether it is gone."""
     try:
         r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
         removed = 200 <= r.status_code < 300 or r.status_code == 404
@@ -1335,8 +1341,13 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
     async with _owners_lock:
         owners = _read_owners()
         owner = owners.get(voice_id)
-        if owner is not None and owner != consumer:
-            logger.warning("grok_voice_delete_refused", voice_id=voice_id, consumer=consumer)
+        # A named consumer deletes only a voice recorded as its own. No record is not "anyone's": owners.json may
+        # be lost, or the voice made in the console, by another engine on the same key, or by a /clone-voice whose
+        # owner write and clean-up both failed. The delete at xAI cannot be undone.
+        if owner != consumer:
+            logger.warning(
+                "grok_voice_delete_refused", voice_id=voice_id, consumer=consumer, recorded_owner=owner is not None
+            )
             raise ApiError(404, f"voice {voice_id!r} not found")
         try:
             r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())

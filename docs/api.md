@@ -41,7 +41,7 @@ voice (the engine's `companion_id` for that clone, and the `voice_clone_id` to s
 delete to xAI's `DELETE /v1/custom-voices/{voice_id}`; that is xAI's API, not a route the engine serves, so a client
 calls only `DELETE /clones/{id}`. Grok's delete needs a consumer token like the other engines', and a voice made
 through `/clone-voice` is deleted only by the consumer that made it; a voice with no recorded owner (one made in
-the xAI console) is deleted by any consumer's token (see [Clone owners](#clone-owners)).
+the xAI console) is deleted by no consumer's token (see [Clone owners](#clone-owners)).
 
 Every engine listens on `8031` inside its container. [compose.yaml](../compose.yaml) publishes Miso on `8140`,
 XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `8145`.
@@ -403,8 +403,9 @@ compare checkpoints fairly clone the reference under each.
   consumers, so the engine records the consumer behind each `/clone-voice` in `GROK_DATA_DIR/owners.json`, and
   `DELETE /clones/{voice_id}` answers `404` to anyone else ([Clone owners](#clone-owners)). A voice with no record
   there (made in the xAI console, or before owners were recorded, or after `owners.json` was lost with
-  `GROK_DATA_DIR`) is open: any named consumer's token deletes it. Give `ECHO_CLONE_TOKENS` on a Grok engine only
-  to consumers trusted with the team's console-made voices, and keep `GROK_DATA_DIR` on a volume.
+  `GROK_DATA_DIR`) is nobody's: every consumer's token gets the same `404`, and xAI is not called. Delete such a
+  voice in the xAI console, or add `"<voice_id>": "<consumer>"` to `owners.json` to give it to a consumer. Keep
+  `GROK_DATA_DIR` on a volume, or the records go with the container.
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
 - **Miso speaks in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
   with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
@@ -436,7 +437,9 @@ importing it records the caller as its owner. The check runs under the clone's w
 write it guards. On Miso, synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs the owner's bearer too;
 anyone else gets `422 Voice clone not found`, as for a missing clone. Grok keeps no clone archive, so it records the
 consumer that made each voice through `/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}`
-answers `404` to every other caller under the same rule (a voice made in the xAI console has no owner and stays open).
+answers `404` to every other caller under the same rule. Unlike the other engines' clones, a Grok voice with no
+recorded owner (one made in the xAI console) is not open: no consumer's token deletes it, because xAI's delete
+can't be undone and a lost `owners.json` would otherwise open every voice the team has.
 xAI assigns every new voice its own id, so Grok's `/clone-voice` never overwrites one. Unchanged for now: `GET /clones`
 lists every clone, and XTTS, Qwen and Grok synthesis take any `voice_clone_id`. A per-user login (argus-cortex#327)
 revisits these.

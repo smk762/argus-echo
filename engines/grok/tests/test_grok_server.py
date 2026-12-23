@@ -1060,11 +1060,73 @@ def test_an_owned_voice_answers_404_to_another_consumer_on_delete(xai, client, m
     other = client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"})
     assert other.status_code == 404
     assert not any(req.method == "DELETE" for req in xai.seen)
-    # A voice with no recorded owner (made in the console) stays open to every consumer.
-    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {composer}"}).status_code == 200
     assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {mask}"}).status_code == 200
     # Deleted: the owner record goes with it.
     assert "nlbqfwie" not in gs._read_owners()
+
+
+def test_a_voice_with_no_recorded_owner_is_deleted_by_no_consumers_token(xai, client, monkeypatch):
+    # No record is not "anyone's". The voice may be console-made, another engine's on the same key, or one whose
+    # owner write failed; and owners.json may simply be lost. xAI's delete cannot be undone, so every named
+    # consumer gets the 404 another consumer's voice gets, and xAI is not called.
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("DELETE", "/v1/custom-voices/console1")] = httpx.Response(204)
+    for token in (mask, composer):
+        r = client.delete("/clones/console1", headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 404, r.text
+        assert r.json()["error"] == "voice 'console1' not found"
+    assert xai.seen == []
+    # An operator who wants a consumer to manage it records the owner; then only that consumer deletes it.
+    gs._write_owners({"console1": "argus-mask"})
+    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+    assert client.delete("/clones/console1", headers={"Authorization": f"Bearer {mask}"}).status_code == 200
+    assert gs._read_owners() == {}
+
+
+def test_lost_owner_records_do_not_open_every_voice_to_every_consumer(xai, client, monkeypatch):
+    mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{mask}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    r = client.post(
+        "/clone-voice",
+        data={"companion_id": "narrator"},
+        files={"audio": ("a.wav", b"RIFF....", "audio/wav")},
+        headers={"Authorization": f"Bearer {mask}"},
+    )
+    assert r.status_code == 201
+    (gs.DATA_DIR / "owners.json").unlink()  # GROK_DATA_DIR was not on a volume, or the file was removed
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+    assert not any(req.method == "DELETE" for req in xai.seen)
+
+
+def test_a_voice_left_at_xai_by_a_failed_owner_write_is_not_open_to_other_consumers(xai, client, monkeypatch):
+    # /clone-voice could not record the owner, and its own clean-up delete failed too: the voice stays at xAI with
+    # no record. That failure path must not make a voice any consumer can delete.
+    composer = "composer-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}, agent-composer:{composer}")
+    xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(500)
+    real_write = gs._write_owners
+
+    def broken_write(owners):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gs, "_write_owners", broken_write)
+    r = _clone_as_mask(client)
+    assert r.status_code == 500 and "in the xAI console" in r.json()["error"], r.text
+    monkeypatch.setattr(gs, "_write_owners", real_write)
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(204)
+    sent = len(xai.seen)
+    assert client.delete("/clones/nlbqfwie", headers={"Authorization": f"Bearer {composer}"}).status_code == 404
+    assert len(xai.seen) == sent
+
+
+def test_the_anonymous_development_caller_still_deletes_a_voice_with_no_owner(xai, client):
+    # ECHO_CLONE_INSECURE on loopback (conftest) names no consumer, so nothing separates one caller from another.
+    xai.routes[("DELETE", "/v1/custom-voices/console1")] = httpx.Response(204)
+    assert client.delete("/clones/console1").status_code == 200
 
 
 def test_a_failed_owners_write_after_the_upstream_delete_is_cleared_on_retry(xai, client, monkeypatch):
@@ -1105,8 +1167,8 @@ def _clone_as_mask(client):
 
 @pytest.mark.parametrize(("status", "says"), [(204, "was deleted"), (404, "was deleted"), (500, "'nlbqfwie'")])
 def test_a_voice_whose_owner_cannot_be_recorded_is_deleted_at_xai(xai, client, monkeypatch, status, says):
-    # xAI has made the voice when the owners write fails. Left there it is billable, unowned and open to every
-    # consumer's DELETE; a delete that fails too names the voice so the operator can remove it.
+    # xAI has made the voice when the owners write fails. Left there it is billable and no consumer's token can
+    # delete it; a delete that fails too names the voice so the operator can remove it in the console.
     monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{MASK_TOKEN}")
     xai.routes[("POST", "/v1/custom-voices")] = httpx.Response(201, json={"voice_id": "nlbqfwie", "name": "N"})
     xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(status)
