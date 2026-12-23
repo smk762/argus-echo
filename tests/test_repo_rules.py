@@ -1608,10 +1608,8 @@ def test_the_python_path_scan_bites() -> None:
         "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
     )
     assert _python_path_mismatches(multistage) == ["3.12"]
-    assert (
-        _python_path_mismatches(multistage.replace("python3.12/site-packages/nvidia", "python3.13/site-packages/nvidia"))
-        == []
-    )
+    fixed_multistage = multistage.replace("python3.12/site-packages/nvidia", "python3.13/site-packages/nvidia")
+    assert _python_path_mismatches(fixed_multistage) == []
 
     inherited = (
         "FROM python:3.12-slim AS base\n"
