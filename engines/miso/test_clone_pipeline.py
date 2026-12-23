@@ -562,6 +562,18 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual((again["speaker"], again["sample_rate"], again["ref_text"]), (1, 16000, "héllo there"))
         self.assertEqual(json.loads(self.storage.get("voice_clones/alice2/meta.json"))["temperature"], 0.7)
 
+    def test_prompt_to_safetensors_handles_shared_storage_tensors(self):
+        base = torch.arange(16, dtype=torch.float32)
+        prompt = {
+            "ref_audio": base[:8],
+            "extra_view": base[4:12],
+            "speaker": 0,
+            "sample_rate": SR,
+            "ref_text": "hi",
+        }
+        blob = srv._prompt_to_safetensors(prompt)
+        self.assertGreater(len(blob), 8)
+
     def test_legacy_prompt_pt_archive_is_refused_unread(self):
         pt = io.BytesIO()
         torch.save({"ref_audio": torch.zeros(SR), "ref_text": "hi", "speaker": 0}, pt)

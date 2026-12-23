@@ -618,7 +618,13 @@ class S3Storage(Storage):
         except ClientError as exc:
             # Only "not there" is False. Access denied, a missing bucket, throttling or a 5xx is raised: answered as
             # "not found", delete() would report a clone gone that is still stored (XTTS and Qwen do the same).
-            if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if code == "NoSuchKey":
+                return False
+            if code in ("404", "NotFound"):
+                # HEAD returns no body, so S3 reports a missing bucket with the same 404/NotFound code as a missing
+                # key; confirm the bucket exists before answering False.
+                self.client.head_bucket(Bucket=self.bucket)
                 return False
             raise
 
@@ -2312,12 +2318,20 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
     import soundfile as sf
 
     duration = len(audio_data) / SAMPLE_RATE
-    buf = io.BytesIO()
-    await asyncio.to_thread(sf.write, buf, audio_data, SAMPLE_RATE, format="WAV")
-    wav_bytes = buf.getvalue()
+    try:
+        buf = io.BytesIO()
+        await asyncio.to_thread(sf.write, buf, audio_data, SAMPLE_RATE, format="WAV")
+        wav_bytes = buf.getvalue()
+    except Exception as exc:
+        logger.error("miso_wav_encode_failed", job_id=job_id, error=str(exc), exc_info=True)
+        return JSONResponse(status_code=500, content={"error": f"Failed to encode WAV audio: {exc}"})
 
     s3_key = f"{_MEDIA_PREFIX}/voice/{job_id}.wav"
-    audio_url = await asyncio.to_thread(_storage.put, s3_key, wav_bytes, "audio/wav")
+    try:
+        audio_url = await asyncio.to_thread(_storage.put, s3_key, wav_bytes, "audio/wav")
+    except Exception as exc:
+        logger.error("miso_storage_put_failed", job_id=job_id, key=s3_key, error=str(exc), exc_info=True)
+        return JSONResponse(status_code=503, content={"error": f"Failed to store audio: {exc}"})
 
     logger.info(
         "miso_synthesised", job_id=job_id, duration=round(duration, 2),
@@ -3125,7 +3139,7 @@ def _prompt_to_safetensors(prompt: dict) -> bytes:
     import torch
     from safetensors.torch import save
 
-    tensors = {k: v.detach().cpu().contiguous() for k, v in prompt.items() if torch.is_tensor(v)}
+    tensors = {k: v.detach().cpu().contiguous().clone() for k, v in prompt.items() if torch.is_tensor(v)}
     metadata = {
         "format": _ARCHIVE_FORMAT,
         "format_version": _ARCHIVE_FORMAT_VERSION,
