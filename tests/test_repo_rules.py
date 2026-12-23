@@ -1544,7 +1544,9 @@ def _python_path_mismatches(dockerfile: str) -> list[str]:
     if not bases:
         return []
     body = "\n".join(_instructions(dockerfile))
-    return [v for v in re.findall(r"/python(\d+\.\d+)/", body) if v != bases[-1]]
+    # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
+    # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != bases[-1]]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1560,6 +1562,17 @@ def test_the_python_path_scan_bites() -> None:
     stale = "FROM python:3.13-slim\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
     assert _python_path_mismatches(stale) == ["3.12"]
     assert _python_path_mismatches(stale.replace("python3.12", "python3.13")) == []
+    # The version only has to end a path segment. A required trailing slash misses the interpreter
+    # itself: /usr/local/bin/python3.11, ENV PYTHON=/usr/bin/python3.11, and a quoted JSON exec form.
+    for bare in (
+        "FROM python:3.13-slim\nCOPY /usr/local/bin/python3.11 /usr/local/bin/\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11\n",
+        'FROM python:3.13-slim\nCMD ["/usr/bin/python3.11"]\n',
+        "FROM python:3.13-slim\nENV PYTHON='/usr/bin/python3.11'\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11",
+    ):
+        assert _python_path_mismatches(bare) == ["3.11"], bare
+        assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
 
 
 def test_miso_names_one_python_everywhere() -> None:
