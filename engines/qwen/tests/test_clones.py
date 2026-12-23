@@ -1,7 +1,7 @@
 """Clone management (/clones, download, delete, import), /clone-voice's meta.json and upload cap,
 the prompt.pt validation, and /analyze-clips.
 
-torch is stubbed: its load/save become pickle, and tensors are FakeTensor, so _load_prompt and
+torch is stubbed: its load/save become JSON, and tensors are FakeTensor, so _load_prompt and
 _validate_prompt run for real against a stand-in VoiceClonePromptItem. S3 is an in-memory fake.
 """
 
@@ -11,7 +11,6 @@ import datetime
 import io
 import json
 import os
-import pickle
 import sys
 import types
 import unittest
@@ -91,20 +90,56 @@ def xvec_item():
     return FakeItem(None, FakeTensor((1024,)), True, False, None)
 
 
+def _encode_fake(obj):
+    if isinstance(obj, FakeTensor):
+        return {
+            "__fake__": "tensor",
+            "shape": list(obj.shape),
+            "floating": bool(obj.floating),
+            "dtype": obj.dtype,
+            "values": obj.values,
+        }
+    if isinstance(obj, FakeItem):
+        return {
+            "__fake__": "item",
+            "ref_code": obj.ref_code,
+            "ref_spk_embedding": obj.ref_spk_embedding,
+            "x_vector_only_mode": obj.x_vector_only_mode,
+            "icl_mode": obj.icl_mode,
+            "ref_text": obj.ref_text,
+        }
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    raise TypeError(f"cannot serialize {type(obj).__name__}")
+
+
+def _decode_fake(d: dict):
+    tag = d.get("__fake__")
+    if tag == "tensor":
+        return FakeTensor(d["shape"], floating=d["floating"], dtype=d["dtype"], values=d["values"])
+    if tag == "item":
+        return FakeItem(
+            ref_code=d["ref_code"],
+            ref_spk_embedding=d["ref_spk_embedding"],
+            x_vector_only_mode=d["x_vector_only_mode"],
+            icl_mode=d["icl_mode"],
+            ref_text=d["ref_text"],
+        )
+    return d
+
+
 def _fake_load(buf, map_location=None, weights_only=False):
     assert weights_only, "prompt.pt must be loaded with weights_only=True"
     data = buf.read()
     if not data.startswith(b"PT"):
         raise RuntimeError("not a torch archive")
-    return pickle.loads(
-        data[2:]
-    )  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
+    return json.loads(data[2:].decode("utf-8"), object_hook=_decode_fake)
 
 
 def _fake_save(obj, buf):
-    buf.write(
-        b"PT" + pickle.dumps(obj)
-    )  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
+    buf.write(b"PT" + json.dumps(obj, default=_encode_fake).encode("utf-8"))
 
 
 def saved(obj) -> bytes:
@@ -237,6 +272,23 @@ class LoadPromptTests(_Base):
             self.assertIsInstance(out[0], FakeItem)
             self.assertEqual(out[0].icl_mode, items[0].icl_mode)
             self.assertEqual(out[0].ref_text, items[0].ref_text)
+
+    def test_fake_torch_stub_uses_json_not_pickle(self):
+        """The torch.load/save test stub serializes as JSON and never calls pickle."""
+        item = icl_item("hello")
+        item.ref_code = FakeTensor((2, 16), floating=False, values=[0] * 16 + [2047] * 16)
+        with (
+            mock.patch("pickle.dumps", side_effect=AssertionError("pickle.dumps must not be called")),
+            mock.patch("pickle.loads", side_effect=AssertionError("pickle.loads must not be called")),
+        ):
+            blob = saved([item])
+            self.assertTrue(blob.startswith(b"PT"))
+            self.assertIsInstance(json.loads(blob[2:].decode("utf-8")), list)
+            loaded = tts_server._load_prompt(blob)
+        self.assertEqual(loaded, [item])
+        for pickle_payload in (b"PT\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00\x8c\x01x\x94.", b"PTVhello\n."):
+            with self.assertRaises(ValueError):
+                _fake_load(io.BytesIO(pickle_payload), weights_only=True)
 
     def test_accepts_codes_at_both_ends_of_the_codebook(self):
         item = icl_item()
