@@ -7,7 +7,7 @@ superseded-by: []
 tags: [security, cloning, storage]
 ---
 
-# 0012. Stored clones are `prompt.safetensors`, and no engine server unpickles a clone
+# 0013. Stored clones are `prompt.safetensors`, and no engine server unpickles a clone
 
 ## Context and problem
 
@@ -27,8 +27,8 @@ an engine's bucket or data directory could therefore run code in the engine.
 1. **Store safetensors, and convert old clones with a separate command an operator runs once.** Chosen.
 2. **Convert each pickle when it is first read, or all of them at startup.** Rejected: the server would keep the
    unpickler, reachable from a storage file, for as long as it kept the conversion.
-3. **Refuse a pickle the server can't show it wrote (a signature).** Rejected: existing clones carry none, and it adds a
-   key to manage.
+3. **Refuse a pickle the server can't show it wrote (a signature).** Rejected: existing clones carry none, and it adds
+   a key to manage.
 4. **Leave it and rely on storage being private.** Rejected by the owner, 2026-12-24.
 
 ## Decision
@@ -45,7 +45,7 @@ an engine's bucket or data directory could therefore run code in the engine.
 
 ## Consequences
 
-- Good: write access to clone storage no longer runs code in an engine. What is left of GHSA-63cw-57p8-fm3p is model
+- Good: write access to clone storage no longer runs code in an engine. What is left of GHSA-63cw-57p8 is model
   checkpoints (ADR 0005).
 - Good: a clone is validated the same way whether it was uploaded or stored.
 - Bad: an upgrade needs one manual step per engine, and until it runs old clones answer `422`.
