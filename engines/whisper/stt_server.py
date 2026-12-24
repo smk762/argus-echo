@@ -422,7 +422,8 @@ class ModelManager:
         return True
 
     async def unload(self, force: bool = False) -> bool:
-        """Free the model. False while a lease is held; force waits (up to FORCE_UNLOAD_WAIT_S) for leases to drop.
+        """Free the model. False while a lease is held or when free() fails; force waits (up to
+        FORCE_UNLOAD_WAIT_S) for leases to drop.
 
         A lease holder still runs on its backend, so even a forced unload never frees it under them. The lock stays
         held while it waits, so no new lease or load starts in the meantime.
@@ -447,7 +448,7 @@ class ModelManager:
             except Exception as exc:
                 self.state, self.error = ModelState.ERROR, str(exc) or type(exc).__name__
                 logger.warning("stt_free_failed", error=self.error)
-                return True
+                return False
             self.state = ModelState.UNLOADED
             logger.info("stt_unloaded")
             return True
@@ -1323,9 +1324,15 @@ async def admin_evict():
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
     was_loaded = mgr.state in (ModelState.CPU, ModelState.GPU)
-    if not await mgr.unload():
+    unloaded = await mgr.unload()
+    if not unloaded and mgr.active:
         return _busy()
-    return {"status": "unloaded", "unloaded": was_loaded, "model_state": mgr.state.value, "gpu": _gpu_block()}
+    return {
+        "status": "unloaded" if unloaded else "error",
+        "unloaded": was_loaded and unloaded,
+        "model_state": mgr.state.value,
+        "gpu": _gpu_block(),
+    }
 
 
 @app.post("/admin/wake", dependencies=[Depends(_require_admin)])
