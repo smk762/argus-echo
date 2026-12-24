@@ -193,7 +193,9 @@ def test_a_prompt_is_refused_with_value_error_or_is_one_valid_prompt_item(env, d
     _assert_is_a_qwen_prompt(items)
 
 
-SMALL_FLOATS = st.floats(-100, 100, width=16)  # exact in float16, float32 and bfloat16
+# Halves of -100..100 hold at most 8 significant bits, the narrowest of the three: exact in float16 (11 bits),
+# bfloat16 (8 bits) and float32. A width=16 float such as 75.25 is not exact in bfloat16.
+SMALL_FLOATS = st.integers(-100, 100).map(lambda n: n / 2)
 REF_TEXT = st.text(st.characters(exclude_categories=["Cs"]), max_size=40)
 
 
@@ -212,6 +214,24 @@ def prompt_items(draw):
     codes = draw(st.lists(st.integers(0, 2047), min_size=frames * 16, max_size=frames * 16))
     code = FakeTensor((frames, 16), floating=False, values=np.array(codes, np.int64).reshape(frames, 16))
     return FakeItem(code, spk, False, True, draw(REF_TEXT.filter(bool)))
+
+
+@shared_fixture
+@given(values=st.lists(SMALL_FLOATS, min_size=1, max_size=6))
+def test_the_small_float_strategy_is_exact_in_every_archive_dtype(env, values):
+    """bfloat16 keeps 8 significant bits: a value drawn for a bfloat16 round trip must survive one without rounding,
+    or test_a_valid_prompt_round_trips asserts equality on a value that changed."""
+    assert tts_server._ARCHIVE_SPK_DTYPES == ("float32", "float16", "bfloat16")
+    for dtype, keep in (("float16", np.float16), ("bfloat16", None)):
+        original = np.array(values, np.float32)
+        if keep is None:  # numpy has no bfloat16: round to 8 significant bits, as a cast would
+            bits = original.view(np.uint32)
+            half = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
+            narrowed = ((bits + half) & np.uint32(0xFFFF0000)).view(np.float32)
+        else:
+            with np.errstate(over="ignore"):
+                narrowed = original.astype(keep).astype(np.float32)
+        assert np.array_equal(narrowed, original), (dtype, values)
 
 
 @shared_fixture
