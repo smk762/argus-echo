@@ -1514,6 +1514,10 @@ async def synthesise(req: SynthesiseRequest):
         "seed": req.seed,
         "checkpoint": identity["checkpoint"],
         "weights_fingerprint": identity["weights_fingerprint"],
+        "engine": "xtts-v2",
+        "model": identity["checkpoint"] or "xtts-v2",
+        "clone": req.voice_clone_id or None,
+        "renderer": "local",
     }
 
 
@@ -1700,6 +1704,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             "X-XTTS-Device": ran_on,
             "X-Echo-Checkpoint": quote(identity["checkpoint"] or ""),  # percent-encoded; empty for stock
             "X-Echo-Weights": identity["weights_fingerprint"] or "",
+            "X-Echo-Engine": "xtts-v2",
+            "X-Echo-Model": quote(identity["checkpoint"] or "xtts-v2"),
+            "X-Echo-Clone": quote(req.voice_clone_id or ""),
+            "X-Echo-Renderer": "local",
         },
     )
 
