@@ -1839,6 +1839,41 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
 
 
+def _imports(source: str) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def _uncopied_modules(engine: Path) -> set[str]:
+    """The engine's own modules that a file its Dockerfile copies imports, and that the Dockerfile leaves out."""
+    dockerfile = (engine / "Dockerfile").read_text().replace("\\\n", " ")
+    copied = {Path(w).name for line in dockerfile.splitlines() if line.startswith("COPY ") for w in line.split()[1:-1]}
+    local = {p.stem for p in engine.glob("*.py")}
+    shipped = {name for name in local if f"{name}.py" in copied}
+    needed = {name for module in shipped for name in _imports((engine / f"{module}.py").read_text())}
+    return (needed & local) - shipped
+
+
+@pytest.mark.parametrize("engine", sorted(p.parent.name for p in ENGINES.glob("*/Dockerfile")))
+def test_every_image_copies_the_modules_its_server_imports(engine: str) -> None:
+    # The engines' tests run in the source tree, where a module the image lacks is importable.
+    assert _uncopied_modules(ENGINES / engine) == set()
+
+
+def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
+    (tmp_path / "server.py").write_text("import os\nfrom helper import x\n")
+    (tmp_path / "helper.py").write_text("x = 1\n")
+    (tmp_path / "Dockerfile").write_text("COPY requirements.txt \\\n  server.py ./\n")
+    assert _uncopied_modules(tmp_path) == {"helper"}
+    (tmp_path / "Dockerfile").write_text("COPY server.py helper.py ./\n")
+    assert _uncopied_modules(tmp_path) == set()
+
+
 def _vram_shortfalls(manifest: str) -> list[str]:
     """Residents whose ``vram_mb`` isn't above a ``measured peak N GB`` in the comment before them. The unit is
     ambiguous there, so N is read as GiB, the larger of the two."""
