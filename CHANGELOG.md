@@ -23,7 +23,9 @@
   `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
 - **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
   `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
-  Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
+  `X-Echo-Model` is the response's `model` value: Qwen's speaking slot (`base` or `custom_voice`), Miso's
+  `MISO_MODEL`, XTTS's checkpoint (or `xtts-v2` for stock), or Grok's voice id. Grok's `renderer` is `xai`.
+  Existing `X-Echo-Checkpoint` / `X-Echo-Weights` stay.
 - **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
   `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
   still uses a private temporary file that is deleted afterwards.
