@@ -221,16 +221,16 @@ def _request_stt_url_reads(source: str) -> list[str]:
                     alias = _from_call(default)
                     if alias and _is_stt_url_name(alias):
                         found.append(alias)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and _is_stt_url_name(node.target.id):
-            value_is_request = isinstance(node.value, ast.Call) and (
-                (isinstance(node.value.func, ast.Name) and node.value.func.id in {"Form", "Query", "Field", "Body"})
-                or (
-                    isinstance(node.value.func, ast.Attribute)
-                    and node.value.func.attr in {"Form", "Query", "Field", "Body"}
-                )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            alias = _from_call(node.value) if isinstance(node.value, ast.Call) else None
+            value_is_request = alias is not None or (
+                isinstance(node.value, ast.Call) and _marks_request_input(node.value.func)
             )
-            if id(node) in class_fields or value_is_request:
+            target_is_request = _is_stt_url_name(node.target.id) and (id(node) in class_fields or value_is_request)
+            if target_is_request and not (alias and _is_stt_url_name(alias)):
                 found.append(node.target.id)
+            if alias and _is_stt_url_name(alias):
+                found.append(alias)
         elif (
             isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "getlist"}
         ):
@@ -291,6 +291,12 @@ def test_the_stt_url_scan_catches_annotated_aliases() -> None:
     assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
     assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
     assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
+
+
+def test_the_stt_url_scan_catches_annotated_assignment_aliases() -> None:
+    for helper in ("Field", "Query", "Form", "Body", "Header"):
+        source = f'endpoint: str = {helper}(alias="stt_url")'
+        assert _request_stt_url_reads(source) == ["stt_url"]
 
 
 def test_the_stt_url_scan_ignores_helper_arguments() -> None:
