@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -1689,6 +1690,27 @@ def test_the_python_path_scan_bites() -> None:
     ):
         assert _python_path_mismatches(bare) == ["3.11"], bare
         assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
+
+
+@pytest.mark.parametrize("broken", ["miso", "wyoming-whisper"])  # the first profile and the last
+def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path, broken: str) -> None:
+    # The step's own script, run as GitHub runs it (`bash -e`), with a docker that rejects one profile.
+    workflow = (ROOT / ".github" / "workflows" / "engines.yml").read_text()
+    step = re.search(r"- name: Every profile resolves\n        run: \|\n((?:          .*\n)+)", workflow)
+    assert step
+    script = tmp_path / "step.sh"
+    script.write_text(textwrap.dedent(step[1]))
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$3" != "$BROKEN_PROFILE" ]\n')  # docker compose --profile <name> config -q
+    docker.chmod(0o755)
+
+    def run(profile: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "BROKEN_PROFILE": profile}
+        return subprocess.run(["bash", "-e", str(script)], env=env, capture_output=True, text=True, check=False)
+
+    ok = run("")
+    assert ok.returncode == 0 and f"{broken} ok" in ok.stdout, ok.stderr
+    assert run(broken).returncode != 0
 
 
 def test_miso_names_one_python_everywhere() -> None:
