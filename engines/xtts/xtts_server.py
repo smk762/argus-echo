@@ -1480,6 +1480,8 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
             gpt, spk = await _thread(_resolve_latents, req, consumer)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
+        except Exception as exc:
+            return _voice_error_response(exc)
 
         job_id = str(uuid.uuid4())
         speed = _effective_speed(req.speed)
@@ -1564,6 +1566,15 @@ class _PCMStreamResponse(StreamingResponse):
             self._stop.set()
 
 
+def _voice_error_response(exc: Exception) -> JSONResponse:
+    """The answer when a request's voice could not be read (S3 down, a corrupt ``meta.json``): the detail is logged."""
+    refused = _gpu_error_response(exc, "xtts_gpu_oom") if isinstance(exc, RuntimeError) else None
+    if refused is not None:
+        return refused
+    logger.error("xtts_voice_failed", error=str(exc), exc_info=True)
+    return JSONResponse(status_code=500, content={"error": "The requested voice could not be loaded"})
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM as it is generated (XTTS
@@ -1597,6 +1608,8 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             gpt, spk = await _thread(_resolve_latents, req, consumer)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
+        except Exception as exc:
+            return _voice_error_response(exc)
         device = next(_mgr.model.parameters()).device
         gpt, spk = _device_tensor(gpt, device), _device_tensor(spk, device)
 
@@ -2723,6 +2736,8 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
 def _delete_clone(companion_id: str) -> int:
     """Delete every S3 object under ``voice_clones/{companion_id}/``.
 
+    ``meta.json`` goes last, and stays if anything else could not be deleted: it records the owner, and a prompt left
+    without it would be an unowned clone, open to every caller. The next delete finishes the job.
     Returns the number of objects removed and evicts the clone's cached latents.
     Raises ``FileNotFoundError`` when nothing exists under the prefix.
     """
@@ -2746,8 +2761,15 @@ def _delete_clone(companion_id: str) -> int:
     deleted = 0
     failed: list[str] = []
     try:
-        for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
-            batch = keys[i : i + 1000]
+        meta = [k for k in keys if k["Key"] == f"{prefix}meta.json"]
+        rest = [k for k in keys if k not in meta]
+        # S3 delete_objects caps at 1000/call
+        for batch in [*(rest[i : i + 1000] for i in range(0, len(rest), 1000)), meta]:
+            if batch is meta and failed:
+                failed += [f"{k['Key']}: kept, it records the owner" for k in meta]
+                break
+            if not batch:
+                continue
             # A per-key failure is not an exception: it comes back in "Errors".
             resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
             deleted += len(resp.get("Deleted") or [])

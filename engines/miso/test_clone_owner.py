@@ -330,6 +330,13 @@ class CloneOwnerTest(_LocalStorageCase):
         with self.assertRaisesRegex(ValueError, "Voice clone not found: alice"):
             srv._load_clone_for("alice", None)
 
+    def test_corrupt_meta_is_not_read_as_no_owner(self):
+        self.own("alice")
+        for bad in (b"{truncated", b"\xff\xfe", b"[]", b"null"):
+            self.storage.put("voice_clones/alice/meta.json", bad)
+            with self.subTest(meta=bad), self.assertRaises(RuntimeError):
+                srv._load_clone_for("alice", None)
+
     def test_a_delete_that_fails_half_way_is_an_error_and_keeps_the_owner(self):
         # A failed object delete used to be skipped and the clone reported deleted. With meta.json gone and the prompt
         # left, the clone had no owner, so any caller could download, replace or speak in it.

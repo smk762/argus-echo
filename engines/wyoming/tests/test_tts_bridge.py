@@ -208,6 +208,28 @@ class SynthesizeStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CloneCacheTests(_CacheCase):
+    async def test_an_owned_clone_is_offered_only_when_a_token_is_sent(self):
+        clones = [
+            {"companion_id": "mine", "voice_clone_id": "voice_clones/mine/prompt.pt", "owner": "argus-mask"},
+            {"companion_id": "open", "voice_clone_id": "voice_clones/open/prompt.pt", "owner": None},
+        ]
+        token = "tok-0123456789abcdef"
+        for url, held, offered in (
+            ("https://xtts.test", token, ["clone:mine", "clone:open"]),
+            ("https://xtts.test", "", ["clone:open"]),
+            ("http://xtts:8031", token, ["clone:open"]),  # withheld from a plain-http host nobody allowed
+        ):
+            with (
+                self.subTest(url=url, token=bool(held)),
+                mock.patch.object(tts_bridge, "XTTS_URL", url),
+                mock.patch.object(tts_bridge, "TTS_TOKEN", held),
+                mock.patch.dict("os.environ", {"ARGUS_ENV_FILE": "off", "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""}),
+                _sidecar({"clones": {"clones": clones}, "health": {"status": "ok"}}, []),
+            ):
+                info = await tts_bridge._build_info()
+            names = [v.name for v in info.tts[0].voices if v.name.startswith("clone:")]
+            self.assertEqual(names, offered)
+
     async def test_deleted_clone_leaves_the_key_cache(self):
         calls = []
         both = {

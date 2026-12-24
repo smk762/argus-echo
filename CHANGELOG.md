@@ -27,6 +27,13 @@
   token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
   `WYOMING_QWEN_TOKEN` and, on a compose network, name the engine in `WYOMING_XTTS_PLAIN_HTTP_HOSTS` (`xtts:8031`),
   `WYOMING_MISO_PLAIN_HTTP_HOSTS` or `WYOMING_QWEN_PLAIN_HTTP_HOSTS`.
+  **Update these first:** argus-mask and argus-scout send no token on synthesis, and agent-composer's rag-chat sends
+  none to XTTS, so their owned clones stop speaking until they do. Synthesis with a clone now reads its `meta.json`
+  from S3 each time, cached or not, so it fails while S3 is down.
+- **A clone's owner can't be lost to a damaged or half-deleted clone.** Miso and Qwen treated a corrupt `meta.json` as
+  "no owner"; they now answer `500`, as XTTS does. XTTS and Qwen delete `meta.json` last, and keep it when S3 refuses
+  another object, as Miso does.
+- **A Wyoming bridge with no token no longer offers owned clones**, which the engine would refuse to speak in.
 - **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
   `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
   as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's
