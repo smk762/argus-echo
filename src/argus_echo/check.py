@@ -105,7 +105,8 @@ def check(
     report = Report(url)
     with httpx.Client(base_url=url, timeout=timeout, transport=transport) as client:
         loaded = False
-        capabilities, fallback = DEFAULT_CAPABILITIES, "/health could not be read"
+        capabilities: tuple[str, ...] = DEFAULT_CAPABILITIES
+        fallback = "/health could not be read"
         body = _get_json(client, report, "/health")
         if body is not None:
             try:
@@ -129,7 +130,9 @@ def check(
 
         if fallback:
             served = ",".join(capabilities)
-            report.add("capabilities", True, f"fallback: {fallback}, so checking it as {served}, which it may not serve")
+            report.add(
+                "capabilities", True, f"fallback: {fallback}, so checking it as {served}, which it may not serve"
+            )
         if "tts" in capabilities:
             _check_tts(
                 client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout, token=token
