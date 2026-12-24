@@ -3445,8 +3445,16 @@ class LoadRequest(BaseModel):
 def _image() -> dict:
     """``/health``'s ``image``: the release and git revision baked in at build time (null for a local build), and the
     runtime libraries (_runtime). A container can't see its own image digest; whoever deployed it (compose, iris)
-    knows that. Blocking the first time: call it in a thread."""
-    return {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()}
+    knows that. Blocking the first time: call it in a thread.
+
+    An unlabelled build arrives as the empty string, not an absent variable: the image's ``ARG ECHO_VERSION=``
+    defaults to empty and ``ENV ECHO_VERSION=${ECHO_VERSION}`` sets it in the container. Whitening it to None here
+    keeps the contract ("null when unset, e.g. a local build") at the point /health reports it."""
+    return {
+        "version": ECHO_VERSION or None,
+        "revision": ECHO_REVISION or None,
+        "runtime": _runtime(),
+    }
 
 
 # What shapes the audio besides the weights and the code: two builds of one revision can install different
