@@ -1864,3 +1864,43 @@ def test_vram_budgets_are_above_their_measured_peak() -> None:
     manifest = (ROOT / "gpu-tenant.yaml").read_text()
     assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
     assert _vram_shortfalls(manifest) == []
+
+
+def test_the_miso_cpu_idle_docs_keep_the_never_unload_sentinel() -> None:
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
+    assert paragraph, "miso-config.md has no CPU-only idle paragraph"
+    text = paragraph.group(0)
+    assert "-1" in text and "never unloads" in text, text
+
+
+def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> None:
+    doc = (ROOT / "docs" / "miso-api.md").read_text()
+    section = re.search(r"^## POST /clone-voice\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
+    assert section, "miso-api.md has no POST /clone-voice section"
+    status = re.search(r"^Status:.*?(?=\n\n|\Z)", section["body"], re.M | re.S)
+    assert status, "clone-voice has no Status paragraph"
+    assert "reference_text" in status.group(0) and "422" in status.group(0), status.group(0)
+
+
+def test_the_040_changelog_does_not_call_grok_synthesis_unchanged() -> None:
+    text = (ROOT / "CHANGELOG.md").read_text()
+    section = re.search(r"^## \[0\.4\.0\].*?(?=^## |\Z)", text, re.M | re.S)
+    assert section, "CHANGELOG.md has no 0.4.0 section"
+    owner = re.search(r"An owned clone is its owner's.*?(?=\n- |\n### )", section.group(0), re.S)
+    assert owner, "0.4.0 has no owned-clone entry"
+    assert "Grok are unchanged" not in owner.group(0)
+
+
+def test_the_env_example_does_not_treat_a_blank_admin_token_as_valid() -> None:
+    text = (ROOT / ".env.example").read_text()
+    assert "A blank ARGUS_ADMIN_TOKEN= is still forwarded and defines the variable" not in text
+    assert "blank ARGUS_ADMIN_TOKEN" in text
+
+
+def test_miso_requirements_test_pins_the_locked_cortex() -> None:
+    lock = (ENGINES / "miso" / "uv.lock").read_text()
+    match = re.search(r'^name = "argus-cortex"\nversion = "(?P<ver>[^"]+)"', lock, re.M)
+    assert match, "miso uv.lock has no argus-cortex version"
+    req = (ENGINES / "miso" / "requirements-test.txt").read_text()
+    assert f"argus-cortex[server,remote,yaml]=={match.group('ver')}" in req

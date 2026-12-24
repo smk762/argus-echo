@@ -113,7 +113,8 @@
   under its id and `/clones/import` onto it (`replace=true` included): another consumer could overwrite a clone and
   take it over. The check runs under the clone's write lock (Miso gains one). A clone with no recorded owner (made
   before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller; an anonymous
-  `ECHO_CLONE_INSECURE` caller is nobody's owner. `GET /clones`, synthesis and Grok are unchanged.
+  `ECHO_CLONE_INSECURE` caller is nobody's owner. `GET /clones` and synthesis on Miso, XTTS and Qwen
+  are unchanged for ownership; Grok's synthesis token rule is the later entry in this section.
   **Migration:** a consumer that downloaded, replaced or deleted another consumer's clones now gets `404`; the
   owner has to do it.
 - The Qwen image no longer installs orjson (code execution and altered JSON, CVE-2026-111182 and others, no fix
