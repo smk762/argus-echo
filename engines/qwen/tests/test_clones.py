@@ -578,6 +578,12 @@ class MetaSizeCapTests(_Base):
             self.assertIsNone(tts_server._read_meta(self.s3, "big"))
         self.assertLessEqual(self.written, tts_server._MAX_META_BYTES + 8192)
 
+    def test_owner_check_does_not_read_an_oversized_meta(self):
+        body = json.dumps({"owner": "other", "pad": "x" * (2 * tts_server._MAX_META_BYTES)}).encode()
+        self.s3.put_object(None, "voice_clones/big/meta.json", body)
+        with self.assertRaises(RuntimeError):
+            tts_server._owned_by_another("big", "me")
+
     def test_a_meta_at_the_cap_is_read(self):
         body = json.dumps({"companion_id": "ok", "pad": ""}).encode()
         body = body[:-2] + b"x" * (tts_server._MAX_META_BYTES - len(body)) + b'"}'
@@ -1305,6 +1311,14 @@ class AnalyzeClipsTests(unittest.TestCase):
             r = self._post([("a.wav", encode(speechy()))])
         self.assertEqual(r.status_code, 503)
         self.assertEqual(self.mgr._in_use, 0)
+
+    def test_a_cuda_error_that_is_not_oom_is_not_reported_as_oom(self):
+        self.base.create_voice_clone_prompt.side_effect = RuntimeError("CUDA error: device-side assert triggered")
+        r = self._post([("a.wav", encode(speechy()))])
+        self.assertEqual(r.status_code, 200, r.text)
+        clip = r.json()["clips"][0]
+        self.assertTrue(any(f.startswith("embed_failed:") for f in clip["flags"]), clip["flags"])
+        self.assertNotIn("GPU OOM", r.text)
 
     def test_other_embedding_failure_is_a_flag(self):
         self.base.create_voice_clone_prompt.side_effect = ValueError("bad audio")

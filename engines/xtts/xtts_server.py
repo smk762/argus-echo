@@ -620,6 +620,18 @@ class XTTSModelManager:
             checkpoint_path = os.path.join(checkpoint_dir, "model.pth")
             config_path = os.path.join(checkpoint_dir, "config.json")
 
+        # Hash the files the load will read first, then check they are unchanged afterwards: the fingerprint must
+        # describe the bytes that were loaded, not a replacement that landed between the read and the hash.
+        # Hashing stays once per load (sha256 is cached by path and stat); a later stamp catches a replacement.
+        read = {
+            "config.json": Path(config_path),
+            "model.pth": Path(checkpoint_path or os.path.join(checkpoint_dir, "model.pth")),
+        }
+        for name in ("vocab.json",) + CHECKPOINT_OPTIONAL:
+            if os.path.isfile(os.path.join(checkpoint_dir, name)):
+                read[name] = Path(checkpoint_dir, name)
+        stamps = {name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()}
+        files = _weight_files(read)
         config = XttsConfig()
         config.load_json(str(config_path))
         model = Xtts.init_from_config(config)
@@ -630,16 +642,9 @@ class XTTSModelManager:
             use_deepspeed=USE_DEEPSPEED,
         )
         model.eval()
-        # The files load_checkpoint read, hashed here (the load's worker thread) once per load, never per request.
-        # A hash that fails fails the load: nothing is assigned, so no model runs unreported.
-        read = {
-            "config.json": Path(config_path),
-            "model.pth": Path(checkpoint_path or os.path.join(checkpoint_dir, "model.pth")),
-        }
-        for name in ("vocab.json",) + CHECKPOINT_OPTIONAL:
-            if os.path.isfile(os.path.join(checkpoint_dir, name)):
-                read[name] = Path(checkpoint_dir, name)
-        files = _weight_files(read)
+        after = {name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()}
+        if after != stamps:
+            raise RuntimeError("checkpoint files changed while they were being loaded")
         self._config = config
         self._model = model
         self._set_weight_files(files)
