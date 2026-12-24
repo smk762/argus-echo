@@ -38,6 +38,43 @@ def _with_later_statement(doc: str, resource: str) -> str:
     )
 
 
+def _with_later_raw_resource(doc: str, rendered: str) -> str:
+    """The live doc with one more statement whose Resource value is *rendered* verbatim."""
+    needle = '"Resource": ["arn:aws:s3:::voice/generated/voice/*"]'
+    assert needle in doc
+    return doc.replace(
+        needle,
+        needle + "\n    },\n    {\n"
+        '      "Effect": "Allow",\n'
+        '      "Principal": {"AWS": ["*"]},\n'
+        '      "Action": ["s3:GetObject"],\n'
+        f'      "Resource": {rendered}',
+        1,
+    )
+
+
+@pytest.mark.parametrize("rendered", ['"*"', '["*"]', '"arn:aws:s3:::*"'])
+def test_a_broad_resource_that_is_not_a_voice_arn_fails_voice_clone_privacy(
+    rendered: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A statement granting every resource must fail. The scan kept only ``arn:aws:s3:::`` strings, so a
+    bare ``*`` (or an ARN with no key in it) added nothing and the set looked correctly scoped."""
+    rules = _load_rules()
+    bad = _with_later_raw_resource((rules.ROOT / "docs" / "miso-config.md").read_text(), rendered)
+    assert bad.count('"Resource"') == 2
+    assert "*" in rendered
+    real_read = Path.read_text
+
+    def read_text(self: Path, *args, **kwargs):
+        if self.name == "miso-config.md":
+            return bad
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(AssertionError):
+        rules.test_the_miso_s3_docs_keep_voice_clones_private()
+
+
 @pytest.mark.parametrize(
     "resource",
     ["voice/voice_clones/*", "voice/*", "voice/voice_clones/alice/prompt.pt"],

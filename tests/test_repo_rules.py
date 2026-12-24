@@ -1613,18 +1613,19 @@ def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
 
 
 def _voice_policy_resources(doc: str) -> set[str]:
-    """Key suffixes of every Resource ARN in the doc's JSON policy blocks and inline statements.
+    """Key suffixes of every Resource value in the doc's JSON policy blocks and inline statements.
 
-    ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. An ARN that is not
-    ``voice/<key>`` is kept as written, so a bucket-wide grant cannot disappear from the set.
+    ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. Every other quoted value is
+    kept as written — a bare ``*``, a wildcard ARN such as ``arn:aws:s3:*:*:*``, or an ARN outside the
+    voice bucket — so a bucket-wide grant cannot disappear from the set.
     Both array (``"Resource": [...]``) and scalar (``"Resource": "arn:..."``) forms are collected
     across the whole doc, so a statement outside a fence still counts.
     """
-    keys: list[str] = []
-    for array, scalar in re.findall(r'"Resource"\s*:\s*(?:\[(.*?)\]|"([^"]*)")', doc, re.S):
-        for arn in re.findall(r"arn:aws:s3:::([^\s\"\\,]+)", array or scalar):
-            keys.append(arn.removeprefix("voice/"))
-    return set(keys)
+    resources: list[str] = []
+    for value in re.findall(r'"Resource"\s*:\s*(\[[^\]]*\]|"[^"]*")', doc, re.S):
+        for resource in re.findall(r'"([^"]*)"', value):
+            resources.append(resource.removeprefix("arn:aws:s3:::voice/"))
+    return set(resources)
 
 
 def _bucket_wildcard(resource: str) -> bool:
@@ -1692,8 +1693,13 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
 
     # Scalar Resource statements (inside or outside a json fence) and compact spacing must be caught too.
     assert _voice_policy_resources('```json\n{"Resource": "arn:aws:s3:::voice/*"}\n```') == {"*"}
-    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::*"}') == {"*"}
+    # An ARN outside the voice/ prefix with no key in it is kept as written, not silently dropped.
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::*"}') == {"arn:aws:s3:::*"}
     assert _voice_policy_resources('{"Resource":["arn:aws:s3:::voice/voice_clones/*"]}') == {"voice_clones/*"}
+    # A bare star grants every resource and must not vanish: the scan used to keep only arn:aws:s3::: strings.
+    assert _voice_policy_resources('{"Resource": "*"}') == {"*"}
+    assert _voice_policy_resources('{"Resource": ["*"]}') == {"*"}
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:*:*:*"}') == {"arn:aws:s3:*:*:*"}
 
     # Bucket-wide patterns like voice/* must be rejected while scoped prefixes like voice/generated/* pass.
     assert _bucket_wildcard("voice/*") is True
