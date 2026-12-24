@@ -209,7 +209,9 @@ Built-in speakers (`GET /speakers` → `{"speakers": [{"id", "name", "language",
 On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 
 `POST /clone-voice` is `multipart/form-data` with one or more `audio` files, `reference_text` (the transcript;
-Miso needs it) and `companion_id` (`^[A-Za-z0-9_-]{1,64}$`). Miso fills an empty `reference_text` from the
+Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
+mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
+voice id). `ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored at
 `voice_clones/<companion_id>/prompt.pt` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns: that full key,
@@ -436,6 +438,13 @@ compare checkpoints fairly clone the reference under each.
   `ARGUS_GPU_BROKER_FALLBACK` (default `lease`); with no broker token, the engine registers without its admin
   token, so the broker can't unload its models. A warning names the variable, never a token.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
+  (`argus_cortex.consent`). `/clone-voice` accepts that record's id as the form field `consent_id` and
+  stores it in the clone's `meta.json` (Miso, XTTS, Qwen). Echo does not look the record up: the id is
+  the caller's statement that consent exists. Default off, so a client that sends no id still clones.
+  `ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
+  clone lives at xAI, which keeps the voice: the engine stores the id locally in
+  `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
+  voice to that third party. Keep `GROK_DATA_DIR` on a volume, or the records go with the container.
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
 - **Watermarking stays as each engine already does it, and echo offers no detection route.** Miso keeps its
   existing SilentCipher mark on `/synthesise` and does not watermark `/synthesise/stream` (the mark needs the
