@@ -68,7 +68,7 @@ class AdminAuthTest(unittest.TestCase):
 
 
 def _fail_open_admin_lines(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    """Lines that assign `_admin_open`, or call ``bearer`` anywhere without it being provably closed."""
     return sorted(
         node.lineno
         for node in ast.walk(ast.parse(source))
@@ -113,10 +113,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    return name == "bearer" and any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+    if name != "bearer":
+        return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
+    return any(
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -145,6 +152,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
