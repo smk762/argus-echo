@@ -53,9 +53,9 @@ _LOGGER = logging.getLogger(f"wyoming_{PROGRAM_NAME}")
 # Upstream sidecar URL. Prefer the engine-neutral TTS_URL; fall back to the
 # legacy XTTS_URL for back-compat with the original wyoming-xtts config.
 XTTS_URL = (os.getenv("TTS_URL") or os.getenv("XTTS_URL") or "http://xtts:8031").rstrip("/")
-# Bearer token for the engine's synthesis route, one of its consumers' ECHO_CLONE_TOKENS tokens: Grok asks for one
-# always, the other engines for a clone that consumer owns. Unset: no header is sent.
-TTS_TOKEN = os.getenv("TTS_TOKEN", "").strip()
+# Bearer token for the engine's synthesis route: one of its consumers' ECHO_CLONE_TOKENS tokens (Grok asks for one
+# always, the other engines for a clone that consumer owns), or ECHO_API_TOKEN when set. Unset: no header is sent.
+TTS_TOKEN = (os.getenv("TTS_TOKEN") or os.getenv("ECHO_API_TOKEN") or "").strip()
 DEFAULT_SPEAKER = os.getenv("XTTS_DEFAULT_SPEAKER", "Claribel Dervla")
 DEFAULT_VOICE = os.getenv("WYOMING_TTS_DEFAULT_VOICE", "").strip()
 DEFAULT_LANGUAGE = os.getenv("WYOMING_TTS_LANGUAGE", "en").strip() or "en"

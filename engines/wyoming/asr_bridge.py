@@ -29,6 +29,7 @@ import wave
 from functools import partial
 
 import httpx
+from argus_cortex.net import plaintext_credential_host
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
 from wyoming.event import Event
@@ -38,6 +39,8 @@ from wyoming.server import AsyncEventHandler, AsyncServer
 _LOGGER = logging.getLogger("wyoming_asr")
 
 STT_URL = (os.getenv("STT_URL") or "http://whisper:8031").rstrip("/")
+# Bearer token for the whisper engine when ECHO_API_TOKEN is set (or STT_TOKEN). Unset: no header is sent.
+STT_TOKEN = (os.getenv("STT_TOKEN") or os.getenv("ECHO_API_TOKEN") or "").strip()
 DEFAULT_LANGUAGE = os.getenv("WYOMING_ASR_LANGUAGE", "").strip() or None
 PROGRAM_NAME = os.getenv("WYOMING_ASR_PROGRAM_NAME", "whisper").strip() or "whisper"
 PROGRAM_DESC = os.getenv("WYOMING_ASR_PROGRAM_DESC", "Whisper large-v3-turbo (faster-whisper) on argus-echo")
@@ -110,6 +113,27 @@ class SttError(RuntimeError):
     pass
 
 
+_token_refusal_logged = False
+
+
+def _auth_headers() -> dict[str, str]:
+    """The /transcribe request's ``Authorization`` header, or nothing. The token never crosses plain http to a host
+    that is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule)."""
+    global _token_refusal_logged
+    if not STT_TOKEN:
+        return {}
+    if host := plaintext_credential_host(STT_URL):
+        if not _token_refusal_logged:
+            _token_refusal_logged = True
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure -- names the variable and the host; the token is never an argument
+            _LOGGER.error(
+                "not sending STT_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
+                host,
+            )
+        return {}
+    return {"Authorization": f"Bearer {STT_TOKEN}"}
+
+
 def normalise_language(raw: str | None) -> str | None:
     """A client's language as Whisper knows it (``en-US`` -> ``en``), or None (detect) for one it doesn't.
 
@@ -137,7 +161,7 @@ async def transcribe(pcm: bytes, language: str | None) -> tuple[str, str | None]
     timeout = httpx.Timeout(REQUEST_TIMEOUT, connect=CONNECT_TIMEOUT)
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(f"{STT_URL}/transcribe", data=data, files=files)
+            resp = await client.post(f"{STT_URL}/transcribe", data=data, files=files, headers=_auth_headers())
     except httpx.TimeoutException as exc:
         raise SttError(f"{STT_URL} timed out ({type(exc).__name__})") from exc
     except httpx.HTTPError as exc:
