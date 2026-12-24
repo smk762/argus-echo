@@ -42,7 +42,7 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
 - An archive holding only `prompt.pt` gets a `422` saying to re-export it, and the member is never read. If an archive
   carries both, only `prompt.safetensors` is used (#20, #42).
 - This record left storage alone: a stored clone stayed a pickled `voice_clones/<id>/prompt.pt`, written only by the
-  server and converted on download (#20, #42). [ADR 0013](0012-stored-clones-are-safetensors-and-no-server-unpickles.md)
+  server and converted on download (#20, #42). [ADR 0013](0013-stored-clones-are-safetensors-and-no-server-unpickles.md)
   replaces that: stored clones are safetensors too, and the servers unpickle nothing.
 - Enforced by `engines/miso/test_clone_pipeline.py::CloneArchiveSafetyTest` (#20), `engines/xtts/tests/test_clone_archive.py`
   and Qwen's `test_clones.py` (#42), which check that no unpickler is reached. Those cover the upload path

@@ -32,7 +32,7 @@
 
 ### Security
 
-- **Breaking: stored clones are `prompt.safetensors`, and Miso, XTTS and Qwen no longer unpickle a clone** (ADR 0012).
+- **Breaking: stored clones are `prompt.safetensors`, and Miso, XTTS and Qwen no longer unpickle a clone** (ADR 0013).
   0.3.0 stopped unpickling uploaded archives but still loaded each stored `prompt.pt` with
   `torch.load(weights_only=True)`, which has known bypasses, so write access to clone storage could run code in the
   engine. **Migration, once per engine:** clones stored by any earlier version answer `422` until you stop the engine
