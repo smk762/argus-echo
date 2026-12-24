@@ -30,6 +30,14 @@
 
 ### Security
 
+- **Optional caller bearer `ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
+  `/analyze-clips`, and Whisper's STT writes stay open on a loopback bind while the token is unset, and answer
+  `503` when the published bind is not loopback until a token is set. Once set, the token is required on
+  loopback too. On Miso, XTTS and Qwen, a named consumer's `ECHO_CLONE_TOKENS` bearer is also accepted on those
+  routes so callers speaking in owned clones can authenticate with a single `Authorization` header. Reads,
+  `/admin/*` and the clone routes (and Grok's synthesis) keep their existing rules. Compose passes `ECHO_BIND` as
+  `ARGUS_PUBLISHED_BIND`. The Wyoming TTS bridges prefer `WYOMING_<ENGINE>_TOKEN` and fall back to
+  `ECHO_API_TOKEN`; `wyoming-whisper` sends `ECHO_API_TOKEN`.
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
   `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
