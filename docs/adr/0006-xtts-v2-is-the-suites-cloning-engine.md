@@ -44,9 +44,13 @@ engine keeps its own clone store in its own format. Supporting all three triples
 
 ## Consequences
 
-- Good: one clone store, one fine-tune path, and the smallest VRAM cost of the three (#51).
+- Good: consumers that clone have one clone store to target for the suite, the `voice-xtts` bucket, one fine-tune path,
+  and the smallest VRAM cost of the three (#51).
+- Good: Miso and Qwen remain supported cloning engines with their own clone stores, so clones made there keep working
+  there; this ADR does not migrate or unify them (#51, #52).
 - Bad: audio cloned with XTTS-v2, and any XTTS fine-tune, can't be used commercially (#51, #52).
-- Bad: moving clones from another engine means re-cloning from the source clips (#51).
+- Bad: a clone held in Miso's or Qwen's store is not moved to XTTS; moving it means re-cloning from the source clips
+  (#51).
 
 ## When to revisit
 
