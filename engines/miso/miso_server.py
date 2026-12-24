@@ -81,8 +81,9 @@ Env vars:
                           0 = skip the CPU stage: drop straight from GPU to
                           unloaded, freeing system RAM (the 8B model holds ~17 GB
                           of RSS on CPU). -1 = keep it on CPU for ever.
-                          With MISO_DEVICE=cpu the model is always on CPU and the
-                          two values add up to its idle time before unloading.
+                          With MISO_DEVICE=cpu the model is always on CPU. If either
+                          keep-alive is -1 it never unloads; otherwise the two values
+                          add up to its idle time before unloading.
   MISO_OOM_RETRY_AFTER_S — Retry-After on a 503 for a CUDA OOM (default 30).
                           A failed load keeps no partial copy in RAM.
 

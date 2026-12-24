@@ -13,6 +13,8 @@
 # (get_logger() signature mismatch, TypeError in every route test).
 -c server-constraints.txt
 setuptools
+# CI and validate_patch install this file, not uv.lock. Pin the cortex the logger contract names.
+argus-cortex[server,remote,yaml]==0.23.0
 # fastapi and opentelemetry-api are pinned to the versions the Miso image ships (server-constraints.txt). Unpinned,
 # a fresh resolve pairs a newer fastapi with an older opentelemetry-api and TestClient fails in fastapi's telemetry
 # (get_logger() takes 1 positional argument), as on CI run 48849529140.
