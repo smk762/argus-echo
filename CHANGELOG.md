@@ -2,8 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Miso's `/clones/import` refuses a clone whose `ref_audio` holds NaN or infinite samples (`422`). It was stored and
+  every synthesis in that voice got the corrupt reference.
+- `gpu-tenant.yaml` declares 18700 MiB for Miso (was 18500). Its measured peak, 18.1 GB, doesn't say GB or GiB; read
+  as GiB it is 18534 MiB, over the old budget. **Migration:** a deployment with its own copy of the manifest should
+  raise Miso's `vram_mb` too.
+
 ### Changed
 
+- **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
+  `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
+  Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
 - **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
   `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
   still uses a private temporary file that is deleted afterwards.
