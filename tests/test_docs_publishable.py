@@ -111,3 +111,8 @@ def test_every_guide_is_linked_from_the_readme():
     readme = (ROOT / "README.md").read_text()
     missing = [p.name for p in DOCS[1:] if f"(docs/{p.name})" not in readme]
     assert not missing, f"link these from the README's Docs table: {missing}"
+
+
+def test_grok_media_unbounded_storage_is_documented():
+    text = (ROOT / "docs/grok.md").read_text()
+    assert "When both this and `GROK_MEDIA_TTL_S` are `0`, WAV files grow without bound" in text
