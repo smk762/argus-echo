@@ -47,6 +47,47 @@ def test_the_import_check_catches_both_forms() -> None:
     assert not _imports_argus_echo("from .argus_echo import x\nimport argus_echoes")
 
 
+def _language_codes(value: ast.AST) -> set[str]:
+    """Codes named by a ``LANGUAGES`` value.
+
+    A dict contributes its keys only: values are display names and are not split into tokens.
+    A string is split only when it is the whitespace-delimited code list (the assignment itself,
+    or the receiver of ``.split()``). An element of a list, tuple or set is one code.
+    """
+    if isinstance(value, ast.Dict):
+        codes: set[str] = set()
+        for key in value.keys:
+            if key is None:
+                continue
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                codes.add(key.value)
+            else:
+                codes |= _language_codes(key)
+        return codes
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return set(value.value.split())
+    if isinstance(value, ast.Call):
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr == "split":
+            return _language_codes(func.value)
+        codes = set()
+        for arg in value.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                codes.add(arg.value)
+            else:
+                codes |= _language_codes(arg)
+        return codes
+    if isinstance(value, ast.List | ast.Tuple | ast.Set):
+        codes = set()
+        for elt in value.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                codes.add(elt.value)
+            else:
+                codes |= _language_codes(elt)
+        return codes
+    return set()
+
+
 def _assigned_languages(source: str) -> set[str]:
     """The language codes in a module-level ``LANGUAGES = ...`` assignment, without importing the engine."""
     tree = ast.parse(source)
@@ -62,11 +103,7 @@ def _assigned_languages(source: str) -> set[str]:
             value = node.value
         if value is None:
             continue
-        codes: set[str] = set()
-        for child in ast.walk(value):
-            if isinstance(child, ast.Constant) and isinstance(child.value, str):
-                codes.update(child.value.split())
-        return codes
+        return _language_codes(value)
     raise AssertionError("no module-level LANGUAGES assignment")
 
 
@@ -85,6 +122,16 @@ def test_the_language_list_scan_reads_both_assignment_shapes() -> None:
     assert _assigned_languages(bridge) == {"en", "fr", "zh"}
     drifted = 'LANGUAGES = ("en fr").split()\n'
     assert _assigned_languages(drifted) != _assigned_languages(whisper)
+
+
+def test_the_language_list_scan_takes_dict_keys_and_splits_only_a_code_string() -> None:
+    # A name is not a code. Dict values are ignored (and not split); only a single whitespace-delimited string is.
+    named = 'LANGUAGES = {"en": "English", "zh": "Mandarin Chinese"}\n'
+    assert _assigned_languages(named) == {"en", "zh"}
+    flat = 'LANGUAGES = "en fr zh"\n'
+    assert _assigned_languages(flat) == {"en", "fr", "zh"}
+    listed = 'LANGUAGES = ["en", "Mandarin Chinese"]\n'
+    assert _assigned_languages(listed) == {"en", "Mandarin Chinese"}
 
 
 def _is_stt_url_name(name: str) -> bool:
