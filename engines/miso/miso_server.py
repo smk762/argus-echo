@@ -2427,8 +2427,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # the producer returns. It used to be released in body_iter's finally, but a
         # client disconnect cancels body_iter inside an anyio cancel scope that
         # re-cancels every await, so that cleanup could be cut short and leak the
-        # lock for good (#9). The producer always returns: it checks `stop`, a
-        # deadline, and gives up on a client that stops reading.
+        # lock for good (#9). Between chunks the producer checks `stop` and a
+        # deadline, and it gives up on a client that stops reading. A step that hangs
+        # inside the model reaches no check and keeps the lock: _stuck_watchdog()
+        # exits the process for that (MISO_STUCK_EXIT).
         request_id = str(uuid.uuid4())
         if not await _mgr.acquire_gen(request_id, "stream", voice_clone_id=req.voice_clone_id):
             return _busy_response()
@@ -2669,6 +2671,7 @@ async def analyze_clips(request: Request):
     too_many = JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
     try:
         # _UploadBodyCap bounds the bytes; these bound how many parts get spooled within them.
+        # nosemgrep: unbounded-read -- _UploadBodyCap (added to the app above) refuses a body over MISO_MAX_CLIPS clips
         form = await request.form(max_files=MAX_CLIPS, max_fields=_MAX_FORM_FIELDS)
     except StarletteHTTPException as exc:
         if "Too many files" in str(exc.detail):
@@ -3221,6 +3224,10 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
     # Refuse them, and complex, instead of casting and guessing the waveform.
     if not ref_audio.is_floating_point():
         raise ValueError(f"ref_audio must be floating-point (got {ref_audio.dtype})")
+    # Checked as stored: a float64 sample past float32's range becomes infinite in the cast.
+    ref_audio = ref_audio.detach().cpu().to(torch.float32)
+    if not torch.isfinite(ref_audio).all():
+        raise ValueError("ref_audio contains NaN or infinite samples")
     speaker = _archive_int(metadata, "speaker", DEFAULT_SPEAKER)
     sample_rate = _archive_int(metadata, "sample_rate", SAMPLE_RATE)
     if sample_rate <= 0:
@@ -3229,7 +3236,7 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
     if ref_text is None:
         ref_text = fallback_ref_text if isinstance(fallback_ref_text, str) else ""
     return {
-        "ref_audio": ref_audio.detach().cpu().to(torch.float32),
+        "ref_audio": ref_audio,
         "ref_text": ref_text,
         "speaker": speaker,
         "sample_rate": sample_rate,
