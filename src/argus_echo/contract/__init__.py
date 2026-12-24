@@ -20,6 +20,8 @@ from argus_echo.contract.tts import (
     SEED_MAX,
     SPEED_MAX,
     SPEED_MIN,
+    WATERMARK_HEADER,
+    WATERMARKS,
     WEIGHTS_HEADER,
     EngineSupport,
     ImageIdentity,
@@ -32,6 +34,7 @@ from argus_echo.contract.tts import (
     Weights,
     effective_speed,
     stream_identity,
+    stream_watermark,
     weights_fingerprint,
 )
 
@@ -54,6 +57,8 @@ __all__ = [
     "SEED_MAX",
     "SPEED_MAX",
     "SPEED_MIN",
+    "WATERMARKS",
+    "WATERMARK_HEADER",
     "WEIGHTS_HEADER",
     "EngineSupport",
     "ImageIdentity",
@@ -66,5 +71,6 @@ __all__ = [
     "Weights",
     "effective_speed",
     "stream_identity",
+    "stream_watermark",
     "weights_fingerprint",
 ]

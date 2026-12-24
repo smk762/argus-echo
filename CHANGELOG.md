@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`X-Echo-Watermark` on every `/synthesise/stream`** says whether the audio carries an AI-generated-audio watermark:
+  `none` on Miso (whose `/synthesise` is marked), XTTS and Qwen; `unknown` on Grok, whose audio xAI documents as marked
+  by default but the relay doesn't check. `argus-echo check --speak` reports it.
+
 ### Changed
 
 - **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.

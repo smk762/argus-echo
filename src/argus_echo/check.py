@@ -27,6 +27,7 @@ from argus_echo.contract import (
     SynthesiseRequest,
     Weights,
     stream_identity,
+    stream_watermark,
     weights_fingerprint,
 )
 from argus_echo.contract.stt import TRANSCRIBE_PATH, Transcription
@@ -327,6 +328,7 @@ def _check_stream(
             try:
                 fmt = StreamFormat.from_headers(r.headers)
                 identity = stream_identity(r.headers)
+                watermark = stream_watermark(r.headers)
                 width = fmt.sample_width
             except (ValueError, KeyError) as exc:
                 report.add(name, False, f"bad stream headers: {exc}")
@@ -354,5 +356,5 @@ def _check_stream(
         name,
         True,
         f"{audio_s:.2f} s of {fmt.audio_format} {fmt.sample_rate} Hz x{fmt.channels}; "
-        f"first byte {first:.2f} s, total {total:.2f} s (RTF {total / audio_s:.2f}){weights}",
+        f"first byte {first:.2f} s, total {total:.2f} s (RTF {total / audio_s:.2f}); watermark {watermark}{weights}",
     )

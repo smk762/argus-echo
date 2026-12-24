@@ -176,6 +176,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             (out.headers["x-sample-rate"], out.headers["x-audio-format"], out.headers["x-channels"]),
             ("24000", "pcm_f32le", "1"),
         )
+        self.assertEqual(out.headers["x-echo-watermark"], "none")
         self.assertEqual(custom.texts, [S1, S2, S3])
         self.assertEqual([list(set(s.tolist())) for s in out.samples()], [[1.0], [2.0], [3.0]])
         self.assertTrue(out.ended)

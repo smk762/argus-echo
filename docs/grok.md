@@ -71,7 +71,7 @@ the Console, except when the end user's location (from the request IP) is the EU
 request sends `x-watermark: true`. xAI reports the result on its response as `x-watermark`.
 
 This engine's relay does not read a caller's `x-watermark` header, does not send one to xAI, and does not copy
-xAI's `x-watermark` onto `/synthesise` or `/synthesise/stream`. A live check of this team's Console setting was
+xAI's `x-watermark` onto `/synthesise` or `/synthesise/stream`. The stream says `X-Echo-Watermark: unknown`. A live check of this team's Console setting was
 not run: the default above is what the vendor docs state, not a measurement of this deployment.
 
 Echo offers no detection HTTP route for Grok or any other engine. Per-engine marks: [api.md](api.md#security).

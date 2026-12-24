@@ -986,7 +986,12 @@ async def synthesise_stream(req: SynthesiseRequest):
                 _refund(*charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
-    headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
+    headers = {
+        "X-Sample-Rate": str(SAMPLE_RATE),
+        "X-Audio-Format": "pcm_f32le",
+        "X-Channels": "1",
+        "X-Echo-Watermark": "unknown",  # xAI documents a mark by default; this relay doesn't check for it
+    }
     return _RelayResponse(relay(), on_close=release, media_type="application/octet-stream", headers=headers)
 
 
