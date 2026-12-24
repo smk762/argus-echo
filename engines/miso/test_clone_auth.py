@@ -118,10 +118,11 @@ def test_malformed_and_duplicate_entries_are_skipped_without_echoing_them(monkey
 
 def test_media_serves_generated_audio_but_never_a_clone(storage, client):
     storage.put("generated/voice/a.wav", b"RIFF")
-    for name in ("prompt.pt", "meta.json", "ref.wav"):
+    for name in ("prompt.safetensors", "prompt.pt", "meta.json", "ref.wav"):
         storage.put(f"voice_clones/alice/{name}", b"voice")
     assert client.get("/media/generated/voice/a.wav").content == b"RIFF"
     for key in (
+        "voice_clones/alice/prompt.safetensors",
         "voice_clones/alice/prompt.pt",
         "voice_clones/alice/meta.json",
         "voice_clones/alice/ref.wav",

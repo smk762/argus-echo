@@ -1701,3 +1701,44 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
     assert len(publishes) == 2
     for step in publishes:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
+
+
+# Every way a stored clone could reach an unpickler: torch.load (weights_only or not), torch.save (which would write the
+# next one), or the pickle module itself.
+def _unpickling(source: str) -> list[str]:
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "torch" and node.attr in ("load", "save"):
+                found.append(f"{node.lineno}: torch.{node.attr}")
+        elif isinstance(node, ast.Import):
+            found += [
+                f"{node.lineno}: import {a.name}" for a in node.names if a.name in ("pickle", "dill", "cloudpickle")
+            ]
+        elif isinstance(node, ast.ImportFrom):
+            names = {a.name for a in node.names}
+            if node.module == "pickle" or (node.module == "torch" and names & {"load", "save"}):
+                found.append(f"{node.lineno}: from {node.module} import")
+    return found
+
+
+@pytest.mark.parametrize("server", ["miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py"])
+def test_no_engine_server_can_unpickle_a_stored_clone(server: str) -> None:
+    assert _unpickling((ENGINES / server).read_text()) == []
+    # Unpickling is a separate one-time command, shipped in the image beside the server.
+    engine = server.split("/")[0]
+    assert "torch.load" in (ENGINES / engine / "migrate_clones.py").read_text()
+    copies = [line for line in (ENGINES / engine / "Dockerfile").read_text().splitlines() if line.startswith("COPY")]
+    assert any("migrate_clones.py" in line for line in copies)
+
+
+def test_the_unpickling_check_catches_each_form() -> None:
+    for source in (
+        "import torch\ntorch.load(b, weights_only=True)",
+        "torch.save(p, b)",
+        "import pickle",
+        "from pickle import loads",
+        "from torch import load",
+    ):
+        assert _unpickling(source), source
+    assert _unpickling("from safetensors.torch import load\nload(b)\n# torch.load") == []

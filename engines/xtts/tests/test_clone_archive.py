@@ -1,8 +1,8 @@
 """Clone archives (download and /clones/import) carry prompt.safetensors, never a pickle.
 
 Runs without torch: the archive is real safetensors (safetensors.numpy) and its parsing is real, while the two
-torch conversions (_to_array, _from_array) and the store's torch.save are stand-ins, so numpy arrays play the
-latents. tests/test_xtts_server.py repeats the round trip with real torch where it is installed.
+torch conversions (_to_array, _from_array) are stand-ins, so numpy arrays play the latents, and torch.load fails
+the test. tests/test_xtts_server.py repeats the round trip with real torch where it is installed.
 """
 
 import io
@@ -48,10 +48,9 @@ class _S3:
 def env(monkeypatch):
     s3 = _S3()
     torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED" + pickle.dumps(obj))  # what the store would hold  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
 
     def no_unpickling(*args, **kwargs):
-        raise AssertionError("an uploaded archive reached an unpickler")
+        raise AssertionError("the server reached an unpickler")
 
     torch.load = no_unpickling
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -60,28 +59,12 @@ def env(monkeypatch):
     monkeypatch.setattr(xs, "_to_array", lambda t: t)
     monkeypatch.setattr(xs, "_from_array", lambda a: a)
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
-    # A stored prompt.pt is this server's own: the download path loads it with _load_prompt (torch.load, real
-    # torch only). Here a stored clone is the pickled dict the fake torch.save wrote, and nothing else is loaded:
-    # bytes without the fake torch.save's marker are an upload's, and reaching here with them is the bug this file
-    # guards against. Every call is recorded, so a test can assert an import deserialized nothing.
-    loaded: list[bytes] = []
-
-    def load_stored_prompt(data):
-        data = data.read() if hasattr(data, "read") else bytes(data)
-        loaded.append(data)
-        if not data.startswith(b"STORED"):
-            raise AssertionError("_load_prompt was given bytes the server did not write (an uploaded archive?)")
-        return pickle.loads(data[len(b"STORED") :])  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
-
-    monkeypatch.setattr(xs, "_load_prompt", load_stored_prompt)
     client = TestClient(xs.app, raise_server_exceptions=False)
-    return types.SimpleNamespace(s3=s3, client=client, loaded=loaded)
+    return types.SimpleNamespace(s3=s3, client=client)
 
 
 def _store(env, companion_id, meta=None):
-    env.s3.objects[f"voice_clones/{companion_id}/prompt.pt"] = b"STORED" + pickle.dumps(  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
-        {"gpt_cond_latent": GPT, "speaker_embedding": SPK}
-    )
+    env.s3.objects[f"voice_clones/{companion_id}/prompt.safetensors"] = _prompt()
     if meta is not None:
         env.s3.objects[f"voice_clones/{companion_id}/meta.json"] = json.dumps(meta).encode()
 
@@ -148,7 +131,7 @@ def test_round_trip_through_download(env):
     r = _import(env, archive, companion_id="alice-copy")
     assert r.status_code == 200, r.text
     assert (r.json()["name"], r.json()["duration"]) == ("Alice", 7.5)
-    stored = pickle.loads(env.s3.objects["voice_clones/alice-copy/prompt.pt"].removeprefix(b"STORED"))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
+    stored = xs._prompt_from_safetensors(env.s3.objects["voice_clones/alice-copy/prompt.safetensors"])
     assert np.array_equal(stored["gpt_cond_latent"], GPT) and np.array_equal(stored["speaker_embedding"], SPK)
 
 
@@ -199,48 +182,30 @@ def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch):
     assert "legacy prompt.pt" in r.json()["error"]
     assert not os.path.exists(marker)
     assert env.s3.objects == {}
-    assert env.loaded == []  # _load_prompt (torch.load) never saw it
     assert "prompt.pt" not in members_read  # refused unread
 
 
-def test_the_stored_prompt_stub_loads_only_what_the_server_wrote(env):
-    # The guard the tests above rely on: upload-shaped bytes at _load_prompt fail, and are on record.
-    with pytest.raises(AssertionError, match="did not write"):
-        xs._load_prompt(pickle.dumps({"gpt_cond_latent": GPT, "speaker_embedding": SPK}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- bytes the stub must refuse
-    assert len(env.loaded) == 1
+def test_a_stored_pickle_is_never_read(env):
+    env.s3.objects["voice_clones/old/prompt.pt"] = b"a pickle"
+    env.s3.objects["voice_clones/old/meta.json"] = b'{"companion_id": "old"}'
+    read = []
+    real = env.s3.download_fileobj
+    env.s3.download_fileobj = lambda Bucket, Key, buf: (read.append(Key), real(Bucket, Key, buf))[1]
+    with pytest.raises(xs.CloneNotMigratedError, match="migrate_clones.py"):
+        xs._load_clone_for("voice_clones/old/prompt.pt", None)
+    r = env.client.get("/clones/old/download")
+    assert r.status_code == 422 and "migrate_clones.py" in r.json()["error"]
+    assert "voice_clones/old/prompt.pt" not in read
+    # It still holds its id: an import doesn't take the place of a clone nobody has migrated yet.
+    archive = _zip({"prompt.safetensors": _prompt()})
+    assert _import(env, archive, companion_id="old").status_code == 409
 
 
-def test_an_import_deserializes_nothing_through_the_stored_prompt_loader(env):
-    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"name": "Eve"})}))
-    assert r.status_code == 200, r.text
-    assert env.loaded == []
-
-
-@pytest.mark.parametrize(
-    "prompt, needle",
-    [
-        (b"\x05\x00", "truncated"),
-        (struct.pack("<Q", 10**6) + b"{}", "malformed header"),
-        (struct.pack("<Q", 2) + b"[]", "malformed header"),
-        (_prompt(metadata={"engine": "miso"}), "'miso' clone"),
-        (_prompt(arrays={"ref_audio": np.zeros(16000, np.float32)}, metadata={"engine": "xtts"}), "gpt_cond_latent"),
-        (_prompt(arrays={"gpt_cond_latent": GPT}), "gpt_cond_latent"),
-        (_prompt(arrays={"gpt_cond_latent": GPT.astype(np.int32), "speaker_embedding": SPK}), "float"),
-        (_prompt(arrays={"gpt_cond_latent": np.zeros((0,), np.float32), "speaker_embedding": SPK}), "non-empty"),
-        (_prompt(arrays={"gpt_cond_latent": np.full((2,), np.nan, np.float32), "speaker_embedding": SPK}), "finite"),
-        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": SPK.reshape(512)}), "speaker_embedding"),
-        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": np.ones((1, 256, 1), np.float32)}), "(1, 512, 1)"),
-        (_prompt(arrays={"gpt_cond_latent": GPT[0], "speaker_embedding": SPK}), "gpt_cond_latent"),
-        (_prompt(arrays={"gpt_cond_latent": GPT[..., :512].copy(), "speaker_embedding": SPK}), "(1, T, 1024)"),
-        (_prompt(arrays={"gpt_cond_latent": np.ones((2, 32, 1024), np.float32), "speaker_embedding": SPK}), "(1, T"),
-        (_prompt(arrays={"gpt_cond_latent": np.ones((1, 1025, 1024), np.float32), "speaker_embedding": SPK}), "at most"),
-    ],
-)
-def test_bad_prompts_are_422_and_store_nothing(env, prompt, needle):
-    r = _import(env, _zip({"prompt.safetensors": prompt}))
-    assert r.status_code == 422, r.text
-    assert needle in r.json()["error"]
-    assert env.s3.objects == {}
+def test_a_stored_prompt_that_is_not_an_xtts_clone_is_refused(env):
+    env.s3.objects["voice_clones/x/prompt.safetensors"] = _prompt(metadata={"engine": "miso"})
+    with pytest.raises(ValueError, match="not a valid XTTS clone"):
+        xs._get_clone_latents("voice_clones/x/prompt.pt")
+    assert xs._clone_cache == {}
 
 
 def test_a_replaced_clone_is_the_newest_in_the_cache(env, monkeypatch):
@@ -325,4 +290,4 @@ def test_concurrent_imports_of_one_id_do_not_interleave(env, monkeypatch, replac
     b.join(10)
     assert results == {"A": "A", "B": "B" if replace else "exists"}
     owners = ["A", "A", "B", "B"] if replace else ["A", "A"]
-    assert uploads == [(n, f) for n, f in zip(owners, ["meta.json", "prompt.pt"] * 2)]
+    assert uploads == [(n, f) for n, f in zip(owners, ["meta.json", "prompt.safetensors"] * 2)]

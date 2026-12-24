@@ -61,14 +61,41 @@ and consent in depth; this page is what each engine does with what you send.
 
 ## After cloning
 
-- A clone lives at `voice_clones/<companion_id>/` on the engine that made it (`prompt.pt` and `meta.json`), and is
-  used by passing `voice_clone_id`. **Clones don't move between engines**: each engine's `prompt.pt` is its own
+- A clone lives at `voice_clones/<companion_id>/` on the engine that made it (`prompt.safetensors` and `meta.json`), and is
+  used by passing `voice_clone_id`. **Clones don't move between engines**: each engine's prompt is its own
   format.
 - On every engine, `GET /clones/<id>/download` backs a clone up as a zip and `POST /clones/import` restores it to
   the same engine. The archive carries the prompt as `prompt.safetensors`; import refuses older archives that hold
   a `prompt.pt` (unpickling an upload can run code), so re-download a clone from a current engine before moving
   it. See [miso-api.md](miso-api.md#get-clonescompanion_iddownload).
 - Clone a real person's voice only with their consent; see [api.md#security](api.md#security).
+
+### Migrate stored clones
+
+Versions up to 0.4 stored each clone's prompt as `prompt.pt`, a pickle. Miso, XTTS and Qwen no longer read one
+([ADR 0013](adr/0013-stored-clones-are-safetensors-and-no-server-unpickles.md)): speaking in or downloading such a clone
+answers `422` until it is converted. Do this once per engine, after pulling the new image:
+
+```bash
+docker compose --profile xtts stop xtts
+docker compose --profile xtts run --rm xtts python migrate_clones.py --dry-run   # says what would change
+docker compose --profile xtts run --rm xtts python migrate_clones.py
+docker compose --profile xtts up -d xtts
+```
+
+For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `python` with `/app/.venv/bin/python`.
+
+- Every clone keeps its `voice_clone_id`, name, owner and sound. Clients change nothing.
+- Each `prompt.pt` is deleted only after its `prompt.safetensors` has been written and read back. A clone that can't be
+  converted is reported and left alone, and the command exits `1`. It is safe to run again.
+- **An older version can't read a converted clone.** Pass `--keep` to leave the pickles in place while you might go
+  back, and run it again without `--keep` afterwards. The same goes for anything else that reads the engine's bucket
+  directly.
+- The command unpickles the stored files, which is the risk the engines no longer take. Run it only if nobody but the
+  engine could have written to that storage. If you aren't sure, don't run it: delete the clones and make them again.
+- XTTS and Qwen up to 0.2, and Miso in 0.1, also unpickled the archives they imported. A hostile archive could have run code then, though it
+  left no pickle of its own in storage. If one of those engines imported an archive you don't trust, the migration
+  doesn't undo that: rebuild that host and replace its credentials.
 
 ## Home Assistant
 

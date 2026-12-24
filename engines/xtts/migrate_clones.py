@@ -1,0 +1,95 @@
+"""One-time: convert this engine's stored clones from ``prompt.pt`` (a pickle) to ``prompt.safetensors``.
+
+    docker compose --profile xtts run --rm xtts python migrate_clones.py [--dry-run] [--keep]
+
+Stop the engine first: this takes none of its locks. For each ``voice_clones/<id>/prompt.pt`` it writes
+``prompt.safetensors``, reads that back, and only then deletes the pickle. ``--dry-run`` changes nothing; ``--keep``
+leaves the pickles, for going back to an older version. A clone it can't convert is reported and left as it was, and
+the exit status is 1. Running it again is safe.
+
+This is the only place that unpickles a clone. ``weights_only=True`` narrows what a pickle can do but has known
+bypasses (ADR 0013), so run it only on storage that nobody but this engine could write to. Otherwise delete the clones
+and make them again.
+"""
+
+import argparse
+import io
+import sys
+
+import xtts_server as server
+
+
+def list_keys() -> list[str]:
+    pages = server._get_s3_client().get_paginator("list_objects_v2")
+    return [
+        obj["Key"]
+        for page in pages.paginate(Bucket=server.S3_BUCKET_NAME, Prefix="voice_clones/")
+        for obj in page.get("Contents", [])
+    ]
+
+
+def read(key: str) -> bytes | None:
+    return server._read_s3_bytes(key)
+
+
+def write(key: str, data: bytes) -> None:
+    server._upload_to_s3(data, key, "application/octet-stream")
+
+
+def delete(key: str) -> None:
+    reply = server._get_s3_client().delete_objects(Bucket=server.S3_BUCKET_NAME, Delete={"Objects": [{"Key": key}]})
+    if (reply or {}).get("Errors"):  # a refused key is not an exception
+        raise RuntimeError(f"converted, but the pickle was not deleted: {reply['Errors']}")
+
+
+def load_pickle(data: bytes) -> dict:
+    """A stored XTTS clone: ``{"gpt_cond_latent": Tensor, "speaker_embedding": Tensor}``."""
+    import torch
+
+    prompt = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+    if not (isinstance(prompt, dict) and all(torch.is_tensor(prompt.get(k)) for k in server._LATENT_KEYS)):
+        raise ValueError("not an XTTS clone (needs gpt_cond_latent and speaker_embedding tensors)")
+    if not all(prompt[k].is_floating_point() for k in server._LATENT_KEYS):
+        raise ValueError("a malformed XTTS clone (its latents are not floats)")
+    return prompt
+
+
+def migrate(*, dry_run: bool = False, keep: bool = False) -> int:
+    """Convert every stored pickle; returns how many could not be converted."""
+    failed = 0
+    for key in sorted(k for k in list_keys() if server._CLONE_KEY_RE.fullmatch(k)):
+        target = server._prompt_object(key)
+        try:
+            data = read(target)
+            converted = data is None  # an existing prompt.safetensors is newer than the pickle: never overwritten
+            if data is None:
+                data = server._prompt_to_safetensors(load_pickle(read(key)))
+            server._prompt_from_safetensors(data)  # what the server will do with it; raises if it can't use it
+            if not dry_run:
+                if converted:
+                    write(target, data)
+                    if read(target) != data:
+                        raise RuntimeError(f"{target} did not read back as written")
+                if not keep:
+                    delete(key)
+        except Exception as exc:
+            failed += 1
+            print(f"FAILED {key}: {exc}", file=sys.stderr)
+            continue
+        print(
+            f"{'would migrate' if dry_run else 'migrated'} {key}: "
+            f"{'converted' if converted else 'already converted'}, pickle {'kept' if keep else 'deleted'}"
+        )
+    return failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Convert stored clones from prompt.pt to prompt.safetensors.")
+    parser.add_argument("--dry-run", action="store_true", help="say what would change; write and delete nothing")
+    parser.add_argument("--keep", action="store_true", help="leave each prompt.pt in place")
+    args = parser.parse_args(argv)
+    return 1 if migrate(dry_run=args.dry_run, keep=args.keep) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

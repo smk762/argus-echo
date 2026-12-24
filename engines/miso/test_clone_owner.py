@@ -30,9 +30,8 @@ class CloneOwnerTest(_LocalStorageCase):
         self.addCleanup(env.stop)
 
     def own(self, cid, owner="argus-mask"):
-        buf = io.BytesIO()
-        torch.save({"ref_audio": torch.zeros(SR), "ref_text": "hi", "speaker": 0, "sample_rate": SR}, buf)
-        self.storage.put(f"voice_clones/{cid}/prompt.pt", buf.getvalue(), "application/octet-stream")
+        prompt = srv._prompt_to_safetensors({"ref_audio": torch.zeros(SR), "ref_text": "hi", "speaker": 0, "sample_rate": SR})
+        self.storage.put(f"voice_clones/{cid}/prompt.safetensors", prompt, "application/octet-stream")
         meta = {"companion_id": cid, "name": cid, **({"owner": owner} if owner != "-" else {})}
         self.storage.put(f"voice_clones/{cid}/meta.json", json.dumps(meta).encode(), "application/json")
 
@@ -168,14 +167,14 @@ class CloneOwnerTest(_LocalStorageCase):
 
     def test_failed_prompt_write_rolls_back_meta_on_new_clone_and_import(self):
         client = TestClient(srv.app, raise_server_exceptions=False)
-        with self._fail_put_for("voice_clones/new-clone/prompt.pt"):
+        with self._fail_put_for("voice_clones/new-clone/prompt.safetensors"):
             r = self._clone_raw(client, MASK, "new-clone")
         self.assertEqual(r.status_code, 500)
         self.assertEqual(self.stored(), {})
         self.assertEqual(self.client.get("/clones").json()["clones"], [])
         self.assertNotIn("voice_clones/new-clone/prompt.pt", srv._clone_cache)
 
-        with self._fail_put_for("voice_clones/new-import/prompt.pt"):
+        with self._fail_put_for("voice_clones/new-import/prompt.safetensors"):
             r = self.import_(MASK, "new-import", replace=False)
         self.assertEqual(r.status_code, 500)
         self.assertEqual(self.stored(), {})
@@ -199,7 +198,7 @@ class CloneOwnerTest(_LocalStorageCase):
         before = self.stored()
         client = TestClient(srv.app, raise_server_exceptions=False)
 
-        # Failed meta.json write leaves existing prompt.pt, meta.json and cache untouched.
+        # Failed meta.json write leaves the existing prompt, meta.json and cache untouched.
         for call in (
             lambda: self._clone_raw(client, MASK, "alice"),
             lambda: self.import_(MASK, "alice", replace=True),
@@ -211,14 +210,14 @@ class CloneOwnerTest(_LocalStorageCase):
             self.assertIs(srv._clone_cache[key], cached)
             self.assertEqual(self.download(COMPOSER, "alice").status_code, 404)
 
-        # Failed prompt.pt write restores previous meta.json and evicts _clone_cache.
+        # Failed prompt write restores previous meta.json and evicts _clone_cache.
         for call in (
             lambda: self._clone_raw(client, MASK, "alice"),
             lambda: self.import_(MASK, "alice", replace=True),
         ):
             srv._load_clone("alice")
             self.assertIn(key, srv._clone_cache)
-            with self._fail_put_for(key):
+            with self._fail_put_for(srv._prompt_object(key)):
                 r = call()
             self.assertEqual(r.status_code, 500)
             self.assertEqual(self.stored(), before)
@@ -303,7 +302,7 @@ class CloneOwnerTest(_LocalStorageCase):
 
     def test_the_listing_never_carries_a_clones_transcript(self):
         # GET /clones takes no token. A meta.json from an older writer may hold the reference transcript, which is
-        # otherwise only in prompt.pt, behind the owner's token.
+        # otherwise only in the prompt, behind the owner's token.
         self.own("alice")
         meta = {**self.meta(), "ref_text": "what alice said", "reference_text": "what alice said"}
         self.storage.put("voice_clones/alice/meta.json", json.dumps(meta).encode(), "application/json")
@@ -332,7 +331,7 @@ class CloneOwnerTest(_LocalStorageCase):
             srv._load_clone_for("alice", None)
 
     def test_a_delete_that_fails_half_way_is_an_error_and_keeps_the_owner(self):
-        # A failed object delete used to be skipped and the clone reported deleted. With meta.json gone and prompt.pt
+        # A failed object delete used to be skipped and the clone reported deleted. With meta.json gone and the prompt
         # left, the clone had no owner, so any caller could download, replace or speak in it.
         self.own("alice")
         srv._load_clone("alice")
@@ -340,7 +339,7 @@ class CloneOwnerTest(_LocalStorageCase):
         real_delete, real_list = self.storage.delete, self.storage.list_keys
 
         def delete(key):
-            if key.endswith("prompt.pt"):
+            if key.endswith("prompt.safetensors"):
                 raise OSError("device busy")
             return real_delete(key)
 
@@ -353,7 +352,7 @@ class CloneOwnerTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 500, r.text)
         self.assertIn("not deleted", r.json()["error"])
         self.assertEqual(self.meta()["owner"], "argus-mask")
-        self.assertIn("voice_clones/alice/prompt.pt", self.stored())
+        self.assertIn("voice_clones/alice/prompt.safetensors", self.stored())
         self.assertNotIn("voice_clones/alice/prompt.pt", srv._clone_cache)
         self.assertEqual(self.download(COMPOSER).status_code, 404)
         # The owner's next delete finishes it.
@@ -367,4 +366,4 @@ class CloneOwnerTest(_LocalStorageCase):
         real_delete = self.storage.delete
         with mock.patch.object(self.storage, "delete", lambda key: order.append(key) or real_delete(key)):
             self.assertEqual(self.delete(MASK).status_code, 200)
-        self.assertEqual(order, ["voice_clones/alice/prompt.pt", "voice_clones/alice/meta.json"])
+        self.assertEqual(order, ["voice_clones/alice/prompt.safetensors", "voice_clones/alice/meta.json"])

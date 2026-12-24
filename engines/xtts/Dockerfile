@@ -80,7 +80,7 @@ from huggingface_hub import snapshot_download; \
 snapshot_download('${XTTS_HF_REPO}', revision='${XTTS_HF_REVISION}', local_dir='${XTTS_WEIGHTS_DIR}')" \
  && python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}"
 
-COPY xtts_server.py .
+COPY xtts_server.py migrate_clones.py ./
 
 # The image's identity, reported in /health as `image` (null when unset, e.g. a local build). release.yml passes the
 # release tag and commit; a container can't read its own digest. Last, so a new revision rebuilds only this layer.

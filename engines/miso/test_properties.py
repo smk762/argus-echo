@@ -361,7 +361,7 @@ def _assert_answered(env, response) -> None:
         return
     companion_id = response.json()["companion_id"]
     assert srv._COMPANION_ID_RE.fullmatch(companion_id)
-    assert _stored(env) == {f"voice_clones/{companion_id}/prompt.pt", f"voice_clones/{companion_id}/meta.json"}
+    assert _stored(env) == {f"voice_clones/{companion_id}/prompt.safetensors", f"voice_clones/{companion_id}/meta.json"}
     stored = json.loads(env.storage.get(f"voice_clones/{companion_id}/meta.json"))
     assert stored["companion_id"] == companion_id
     json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")  # what any later response must carry

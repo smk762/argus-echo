@@ -236,7 +236,7 @@ class CloneVoiceTest(_LocalStorageCase):
             self.assertEqual(len(heard), 3 * SR)
             np.testing.assert_allclose(heard, level, atol=1e-3)
 
-        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        stored = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(stored["ref_audio"].shape[-1], 6 * SR)
         self.assertEqual(stored["ref_text"], "first clip says this. second clip says that.")
         meta = json.loads(self.storage.get("voice_clones/alice/meta.json"))
@@ -261,7 +261,7 @@ class CloneVoiceTest(_LocalStorageCase):
             )
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(len(seen), 2)
-        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        stored = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(stored["ref_text"], "clip 0 clip 1")
 
     def test_caller_transcript_skips_the_stt_engine(self):
@@ -337,7 +337,7 @@ class CloneVoiceTest(_LocalStorageCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(r.json()["reference_text_source"], "stt")
         self.assertIn("MISO_REF_MAX_SECONDS", r.json()["reference_text_discarded"])
-        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        stored = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(stored["ref_text"], "clip 0 clip 1")
 
     def test_without_stt_url_the_clone_has_no_transcript(self):
@@ -460,13 +460,13 @@ class ImportCloneTest(_LocalStorageCase):
         for override in ("", "alice"):  # the id from the archive, or named by the caller
             with self.assertRaises(srv.CloneExistsError):
                 srv._import_clone(other, override, "")
-        kept = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        kept = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(kept["ref_audio"].shape[-1], SR)
         self.assertEqual(json.loads(self.storage.get("voice_clones/alice/meta.json"))["name"], "A")
 
         replaced = srv._import_clone(other, "", "", replace=True)
         self.assertEqual(replaced["companion_id"], "alice")
-        kept = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        kept = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(kept["ref_audio"].shape[-1], 2 * SR)
 
     def test_import_route_answers_409_then_takes_replace(self):
@@ -631,7 +631,7 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(
             sorted(self.storage.list_keys("voice_clones/")),
-            ["voice_clones/bob/meta.json", "voice_clones/bob/prompt.pt"],
+            ["voice_clones/bob/meta.json", "voice_clones/bob/prompt.safetensors"],
         )
 
     def test_malformed_safetensors_are_422(self):
@@ -693,30 +693,6 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 422, r.text)
         self.assertIn("meta.json is unexpectedly large", r.json()["error"])
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
-
-    def test_legacy_stored_clone_loads_and_downloads_as_safetensors(self):
-        from safetensors.torch import load
-
-        # A clone an earlier version stored: a torch pickle, no sample_rate field.
-        pt = io.BytesIO()
-        torch.save({"ref_audio": torch.full((SR,), 0.125), "ref_text": "old", "speaker": 0}, pt)
-        self.storage.put("voice_clones/old/prompt.pt", pt.getvalue())
-        self.storage.put("voice_clones/old/meta.json", json.dumps({"companion_id": "old", "name": "Old"}).encode())
-
-        prompt = srv._load_clone("old")
-        self.assertEqual(prompt["ref_text"], "old")
-
-        r = self.client.get("/clones/old/download")
-        self.assertEqual(r.status_code, 200, r.text)
-        members = self._unzip(r.content)
-        self.assertNotIn("prompt.pt", members)
-        torch.testing.assert_close(load(members["prompt.safetensors"])["ref_audio"], torch.full((SR,), 0.125))
-        self.assertEqual(json.loads(members["meta.json"])["name"], "Old")
-
-        # ...and that archive imports on this version.
-        r = self._import(r.content, companion_id="old2")
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["total_seconds"], 1.0)
 
     def test_download_of_a_missing_clone_is_404(self):
         self.assertEqual(self.client.get("/clones/ghost/download").status_code, 404)

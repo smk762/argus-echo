@@ -10,6 +10,16 @@
 
 ### Security
 
+- **Breaking: stored clones are `prompt.safetensors`, and Miso, XTTS and Qwen no longer unpickle a clone** (ADR 0013).
+  0.3.0 stopped unpickling uploaded archives but still loaded each stored `prompt.pt` with
+  `torch.load(weights_only=True)`, which has known bypasses, so write access to clone storage could run code in the
+  engine. **Migration, once per engine:** clones stored by any earlier version answer `422` until you stop the engine
+  and run `migrate_clones.py` from its image
+  ([docs/voice-cloning.md](docs/voice-cloning.md#migrate-stored-clones)). They keep their `voice_clone_id`, name,
+  owner and sound. An older version can't read a converted clone: use `--keep` if you may go back. The command
+  unpickles the old files, so if anyone else could have written to that storage, delete the clones and make them again
+  instead. If an XTTS or Qwen engine
+  before 0.3.0, or Miso before 0.2.0, imported an archive you don't trust, code may already have run on it: rebuild it.
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
   `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the

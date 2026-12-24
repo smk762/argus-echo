@@ -1,8 +1,7 @@
 """Clone storage safety: companion ids can't escape `voice_clones/{id}/`, and
-stored prompt.pt blobs are never unpickled with code execution."""
+a stored prompt.pt (an older version's pickle) is never read."""
 
 import asyncio
-import io
 import json
 import pickle
 import tempfile
@@ -30,9 +29,7 @@ class _Boom:
 
 
 def _prompt_bytes(**extra) -> bytes:
-    buf = io.BytesIO()
-    torch.save({"ref_audio": torch.zeros(10), "ref_text": "hi", "speaker": 0, **extra}, buf)
-    return buf.getvalue()
+    return srv._prompt_to_safetensors({"ref_audio": torch.zeros(10), "ref_text": "hi", "speaker": 0, **extra})
 
 
 class CloneIdSafetyTest(unittest.TestCase):
@@ -40,7 +37,7 @@ class CloneIdSafetyTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.storage = srv.LocalStorage(self.tmp.name, "http://x")
         for cid in ("alice", "bob"):
-            self.storage.put(f"voice_clones/{cid}/prompt.pt", _prompt_bytes())
+            self.storage.put(f"voice_clones/{cid}/prompt.safetensors", _prompt_bytes())
             self.storage.put(f"voice_clones/{cid}/meta.json", b'{"companion_id": "%s"}' % cid.encode())
         self.storage.put("media/keep.wav", b"x")
         patcher = mock.patch.object(srv, "_storage", self.storage)
@@ -72,18 +69,18 @@ class CloneIdSafetyTest(unittest.TestCase):
     def test_delete_traversal_removes_nothing(self):
         for bad in ("voice_clones/../x", "voice_clones//x", "..", "voice_clones/.."):
             self.assertFalse(srv._delete_clone(bad), bad)
-        self.assertTrue(self.storage.exists("voice_clones/alice/prompt.pt"))
-        self.assertTrue(self.storage.exists("voice_clones/bob/prompt.pt"))
+        self.assertTrue(self.storage.exists("voice_clones/alice/prompt.safetensors"))
+        self.assertTrue(self.storage.exists("voice_clones/bob/prompt.safetensors"))
         self.assertTrue(self.storage.exists("media/keep.wav"))
         self.assertTrue(srv._delete_clone("alice"))
-        self.assertFalse(self.storage.exists("voice_clones/alice/prompt.pt"))
-        self.assertTrue(self.storage.exists("voice_clones/bob/prompt.pt"))
+        self.assertFalse(self.storage.exists("voice_clones/alice/prompt.safetensors"))
+        self.assertTrue(self.storage.exists("voice_clones/bob/prompt.safetensors"))
 
     def _plant(self, cid, name=None, created_at=0):
         meta = {"companion_id": cid, "created_at": created_at}
         if name is not None:
             meta["name"] = name
-        self.storage.put(f"voice_clones/{cid}/prompt.pt", _prompt_bytes())
+        self.storage.put(f"voice_clones/{cid}/prompt.safetensors", _prompt_bytes())
         self.storage.put(f"voice_clones/{cid}/meta.json", json.dumps(meta).encode())
 
     def test_resolve_exact_name_beats_earlier_slug_match(self):
@@ -95,9 +92,9 @@ class CloneIdSafetyTest(unittest.TestCase):
         self.assertLess(order.index("alice-smith"), order.index("bob"))
         self.assertEqual(srv._resolve_clone_companion_id("Alice Smith"), "bob")
         self.assertTrue(srv._delete_clone("Alice Smith"))
-        self.assertFalse(self.storage.exists("voice_clones/bob/prompt.pt"))
-        self.assertTrue(self.storage.exists("voice_clones/alice-smith/prompt.pt"))
-        self.assertTrue(self.storage.exists("voice_clones/alice/prompt.pt"))
+        self.assertFalse(self.storage.exists("voice_clones/bob/prompt.safetensors"))
+        self.assertTrue(self.storage.exists("voice_clones/alice-smith/prompt.safetensors"))
+        self.assertTrue(self.storage.exists("voice_clones/alice/prompt.safetensors"))
 
     def test_resolve_ambiguous_slug_deletes_nothing(self):
         self._plant("alpha", name="Cool Voice", created_at=10)
@@ -107,15 +104,15 @@ class CloneIdSafetyTest(unittest.TestCase):
         resp = asyncio.run(srv.delete_clone("cool-voice", None))
         self.assertEqual(resp.status_code, 404)
         for cid in ("alpha", "beta", "alice", "bob"):
-            self.assertTrue(self.storage.exists(f"voice_clones/{cid}/prompt.pt"), cid)
+            self.assertTrue(self.storage.exists(f"voice_clones/{cid}/prompt.safetensors"), cid)
 
     def test_resolve_ambiguous_exact_name_returns_none(self):
         self._plant("alpha", name="Twin", created_at=10)
         self._plant("beta", name="twin", created_at=5)
         self.assertIsNone(srv._resolve_clone_companion_id("Twin"))
         self.assertFalse(srv._delete_clone("Twin"))
-        self.assertTrue(self.storage.exists("voice_clones/alpha/prompt.pt"))
-        self.assertTrue(self.storage.exists("voice_clones/beta/prompt.pt"))
+        self.assertTrue(self.storage.exists("voice_clones/alpha/prompt.safetensors"))
+        self.assertTrue(self.storage.exists("voice_clones/beta/prompt.safetensors"))
 
     def test_resolve_unique_slug_when_no_exact_match(self):
         self._plant("alpha", name="Cool Voice", created_at=3)
@@ -136,23 +133,37 @@ class CloneIdSafetyTest(unittest.TestCase):
             resp = asyncio.run(srv.clone_voice(audio=[mock.Mock()], reference_text="", companion_id=bad, voice_name=""))
             self.assertEqual(resp.status_code, 422, bad)
 
-    def test_load_clone_uses_weights_only(self):
-        self.storage.put("voice_clones/evil/prompt.pt", pickle.dumps({"ref_audio": _Boom()}))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
+    def test_a_stored_pickle_is_never_read(self):
+        evil = pickle.dumps({"ref_audio": _Boom()})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it is never loaded
+        self.storage.put("voice_clones/evil/prompt.pt", evil)
         _PAYLOAD_RAN.clear()
-        with mock.patch.object(torch, "load", wraps=torch.load) as load:
-            with self.assertRaises(ValueError):
+        read = []
+        real_get = self.storage.get
+        with (
+            mock.patch.object(self.storage, "get", side_effect=lambda key: read.append(key) or real_get(key)),
+            mock.patch.object(torch, "load", side_effect=AssertionError("a server unpickled a stored clone")),
+        ):
+            with self.assertRaisesRegex(srv.CloneNotMigratedError, "migrate_clones.py"):
                 srv._load_clone("evil")
-        self.assertEqual(_PAYLOAD_RAN, [], "the stored pickle's payload ran")
-        self.assertTrue(load.called)
-        for call in load.call_args_list:
-            self.assertIs(call.kwargs.get("weights_only"), True)
+            resp = asyncio.run(srv.download_clone("evil", None))
+        self.assertEqual(resp.status_code, 422)
+        self.assertIn("migrate_clones.py", json.loads(resp.body)["error"])
+        self.assertNotIn("voice_clones/evil/prompt.pt", read)
+        self.assertEqual(_PAYLOAD_RAN, [])
         self.assertNotIn("voice_clones/evil/prompt.pt", srv._clone_cache)
 
+    def test_an_unmigrated_clone_still_takes_its_id_and_can_be_deleted(self):
+        self.storage.put("voice_clones/old/prompt.pt", b"a pickle")
+        self.assertTrue(srv._clone_stored("voice_clones/old/prompt.pt"))
+        self.assertEqual(srv._resolve_clone_companion_id("old"), "old")
+        self.assertTrue(srv._delete_clone("old"))
+        self.assertEqual(self.storage.list_keys("voice_clones/old/"), [])
+
     def test_load_clone_validates_structure(self):
-        buf = io.BytesIO()
-        torch.save({"ref_text": "no audio"}, buf)
-        self.storage.put("voice_clones/bad/prompt.pt", buf.getvalue())
-        with self.assertRaises(ValueError):
+        from safetensors.torch import save
+
+        self.storage.put("voice_clones/bad/prompt.safetensors", save({"other": torch.zeros(1)}))
+        with self.assertRaisesRegex(ValueError, "malformed"):
             srv._load_clone("bad")
         prompt = srv._load_clone("alice")
         self.assertTrue(torch.is_tensor(prompt["ref_audio"]))
