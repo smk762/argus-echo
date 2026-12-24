@@ -2818,8 +2818,9 @@ async def analyze_clips(request: Request):
                 return _upload_refused(exc)
             suffix = os.path.splitext(clip.filename or "")[1] or ".wav"
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-                f.write(data)
+                # Record the path before writing: a write that fails (ENOSPC, say) must still be unlinked.
                 raw_paths.append(f.name)
+                f.write(data)
             names.append(clip.filename or f"clip-{len(names) + 1}")
         result = await asyncio.to_thread(_analyze_clips, raw_paths, names)
     finally:
