@@ -231,11 +231,18 @@ def test_store_wav_refuses_a_name_that_leaves_the_data_dir(tmp_path, monkeypatch
 
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
-    (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
-    assert client.get("/media/" + "a" * 32 + ".wav").content == b"RIFF"
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    synthesised = client.post("/synthesise", json={"text": "hello"})
+    assert synthesised.status_code == 200
+    name = synthesised.json()["audio_url"].rsplit("/media/", 1)[1]
+    assert gs._MEDIA_NAME_RE.fullmatch(name)  # the server's own name is one of the forms it allows
+    served = client.get(f"/media/{name}")
+    assert served.status_code == 200 and served.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(served.content)) as w:
+        assert w.readframes(w.getnframes()) == PCM
     (tmp_path / "secret.txt").write_text("x")
-    for name in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):
-        assert client.get(f"/media/{name}").status_code == 404
+    for bad in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):  # nothing but the server's own names
+        assert client.get(f"/media/{bad}").status_code == 404
 
 
 def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
