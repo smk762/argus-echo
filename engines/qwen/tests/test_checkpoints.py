@@ -213,6 +213,12 @@ class AdminLoadTests(CheckpointTestCase):
         self.assertIsNone(r.json()["weights"]["checkpoint"])
         self.assertEqual(self.loads, list(self.stock))
 
+    def test_omitted_checkpoint_loads_the_stock_models(self):
+        r = self.client.post("/admin/load", json={}, headers=AUTH)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["weights"]["checkpoint"])
+        self.assertEqual(self.loads, list(self.stock))
+
     def test_an_idle_unload_keeps_the_checkpoint(self):
         _write_model(self.root / "voice")
         self.assertEqual(self.load("voice").status_code, 200)
