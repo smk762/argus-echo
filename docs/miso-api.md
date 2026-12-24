@@ -277,9 +277,13 @@ Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref
 
 ## GET /clones/{companion_id}/download
 
+Requires `Authorization: Bearer` with a named consumer's token from `ECHO_CLONE_TOKENS` (`401` without one;
+`503` while no clone tokens are configured, unless `ECHO_CLONE_INSECURE=1` on a loopback bind; see
+[Admin](#admin)). Only a clone's recorded owner may download it ([owners](api.md#clone-owners)).
+
 Response `200`: `application/zip` named `<companion_id>.zip`, holding
-`prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist.
-`422` for a clone an older version stored that hasn't been
+`prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist or is owned by another
+consumer. `422` for a clone an older version stored that hasn't been
 [migrated](voice-cloning.md#migrate-stored-clones).
 
 The clone archive format:
