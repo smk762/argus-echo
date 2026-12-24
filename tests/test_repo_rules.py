@@ -1675,15 +1675,41 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         assert _plain_http_key_host_defaults(ok) == [], ok
 
 
+_PYTHON_IMAGE = re.compile(r"^(?:.*/)?python:(\d+\.\d+)(?:$|[.-]|@)")
+
+
 def _python_path_mismatches(dockerfile: str) -> list[str]:
     """Each ``pythonX.Y`` an image names in a path that isn't the ``python:X.Y`` its final stage is built from."""
-    bases = re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE)
-    if not bases:
-        return []
-    body = "\n".join(_instructions(dockerfile))
+    instructions = _instructions(dockerfile)
+    stage_bases: dict[str, str | None] = {}
+    base: str | None = None
+    for instruction in instructions:
+        parts = instruction.split(None, 1)
+        if not parts or parts[0].upper() != "FROM":
+            continue
+        if len(parts) < 2:
+            base = None
+            continue
+        tokens = parts[1].split()
+        while tokens and tokens[0].startswith("--"):
+            tokens.pop(0)
+        if not tokens or (len(tokens) > 1 and not (len(tokens) == 3 and tokens[1].upper() == "AS")):
+            base = None
+            continue
+        image = tokens[0]
+        if image.lower() in stage_bases:
+            base = stage_bases[image.lower()]
+        else:
+            match = _PYTHON_IMAGE.match(image)
+            base = match.group(1) if match else None
+        if len(tokens) == 3:
+            stage_bases[tokens[2].lower()] = base
+    if base is None:
+        raise AssertionError("final stage has no pinned python:X.Y base image")
+    body = "\n".join(_final_stage(instructions))
     # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
     # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
-    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != bases[-1]]
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != base]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1710,6 +1736,49 @@ def test_the_python_path_scan_bites() -> None:
     ):
         assert _python_path_mismatches(bare) == ["3.11"], bare
         assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
+
+    # FROM flags (--platform=...), stage aliases (AS name), and multi-stage builds are parsed on the final stage.
+    flagged = (
+        "FROM --platform=$BUILDPLATFORM python:3.12-slim\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(flagged) == ["3.11"]
+    assert _python_path_mismatches(flagged.replace("python3.11", "python3.12")) == []
+
+    aliased = (
+        "FROM --platform=linux/amd64 python:3.12-slim AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(aliased) == ["3.11"]
+
+    multistage = (
+        "FROM python:3.12-slim AS builder\n"
+        "RUN echo /usr/local/lib/python3.12/site-packages\n"
+        "FROM --platform=$BUILDPLATFORM python:3.13-slim AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(multistage) == ["3.12"]
+    fixed_multistage = multistage.replace("python3.12/site-packages/nvidia", "python3.13/site-packages/nvidia")
+    assert _python_path_mismatches(fixed_multistage) == []
+
+    inherited = (
+        "FROM python:3.12-slim AS base\n"
+        "FROM --platform=linux/amd64 base AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(inherited) == ["3.11"]
+
+    # An unpinned or unrecognised final base must fail loudly rather than passing vacuously.
+    for unpinned in (
+        "FROM python:3\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM python:${PY_VERSION}\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM ubuntu:24.04\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM python:3.12-slim AS builder\nFROM python:${PY_VERSION}\n",
+        "FROM\n",
+        "",
+    ):
+        with pytest.raises(AssertionError, match="no pinned python:X.Y base image"):
+            _python_path_mismatches(unpinned)
 
 
 @pytest.mark.parametrize("broken", ["miso", "wyoming-whisper"])  # the first profile and the last
