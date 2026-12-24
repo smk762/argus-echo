@@ -1634,7 +1634,7 @@ def _bucket_wildcard(resource: str) -> bool:
     # ``voice*`` and ``voice/*`` grant a whole bucket; ``generated/voice/*`` has a prefix after the bucket.
     if not resource.endswith("*"):
         return False
-    body = resource[:-1].rstrip("/")
+    body = resource[:-1].strip("/")
     return "/" not in body
 
 
@@ -1700,6 +1700,14 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
     assert _bucket_wildcard("other/*") is True
     assert _bucket_wildcard("voice/generated/*") is False
     assert _bucket_wildcard("generated/voice/*") is False
+    # A leading slash must not hide a whole-bucket grant: rstrip("/") left "/voice" and looked "scoped".
+    assert _bucket_wildcard("/voice/*") is True
+    assert _bucket_wildcard("/voice*") is True
+    assert _bucket_wildcard("/voice/generated/*") is False
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::/voice/*"}') == {"/voice/*"}
+    assert any(
+        _bucket_wildcard(resource) for resource in _voice_policy_resources('{"Resource": "arn:aws:s3:::/voice/*"}')
+    )
 
 
 def test_the_docs_say_grok_media_is_an_unguessable_capability_url() -> None:
