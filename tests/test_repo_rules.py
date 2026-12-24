@@ -637,19 +637,54 @@ def _passes_text_splitting(source: str) -> bool:
     return False
 
 
+def _splits_text_sources(directory: Path) -> list[Path]:
+    """Server modules under an engine directory, including a nested package. Tests are not the server."""
+    skip = {".venv", "__pycache__", "node_modules", "tests"}
+    return [
+        path
+        for path in directory.rglob("*.py")
+        if not skip.intersection(path.relative_to(directory).parts) and not path.name.startswith("test_")
+    ]
+
+
 def _splits_text(engine: str) -> bool:
     """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
     directory = ENGINES / engine
     if not directory.is_dir():
         # A misspelled or renamed engine would glob nothing and read as "doesn't split": fail instead.
         raise FileNotFoundError(f"no engine directory {directory}")
-    return any(_passes_text_splitting(p.read_text()) for p in directory.glob("*.py"))
+    sources = _splits_text_sources(directory)
+    if not sources:
+        # An empty directory, or one whose server moved and left no modules, is the same silent miss.
+        raise FileNotFoundError(f"no server modules in {directory}")
+    return any(_passes_text_splitting(p.read_text()) for p in sources)
 
 
 def test_a_missing_engine_directory_fails_loudly() -> None:
     # A misspelled or renamed engine must not read as "doesn't split text": the spaCy check would skip it silently.
     with pytest.raises(FileNotFoundError, match="no_such_engine"):
         _splits_text("no_such_engine")
+
+
+def test_an_engine_directory_with_no_server_modules_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = tmp_path / "engines"
+    (engines / "hollow").mkdir(parents=True)
+    (engines / "hollow" / "tests").mkdir()
+    (engines / "hollow" / "tests" / "test_server.py").write_text("model.inference(text, enable_text_splitting=True)\n")
+    monkeypatch.setattr(sys.modules[__name__], "ENGINES", engines)
+    with pytest.raises(FileNotFoundError, match="no server modules"):
+        _splits_text("hollow")
+
+
+def test_the_text_splitting_scan_reads_a_nested_server_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engines = tmp_path / "engines"
+    nested = engines / "nested" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "server.py").write_text("model.inference(text, enable_text_splitting=True)\n")
+    monkeypatch.setattr(sys.modules[__name__], "ENGINES", engines)
+    assert _splits_text("nested")
 
 
 def test_an_engine_that_splits_text_installs_spacy() -> None:
@@ -836,12 +871,19 @@ WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 def _instructions(dockerfile: str) -> list[str]:
     """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
-    return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    # Docker drops a `#` line even inside a continued instruction. Joining first would paste that text into the RUN.
+    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
+    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
+    return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
 def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
     assert _instructions("RUN a \\\r\n  && b\r\nUSER echo\r\n") == ["RUN a && b", "USER echo"]
+
+
+def test_instructions_drop_a_comment_inside_a_continued_instruction() -> None:
+    dockerfile = "RUN apt-get install a \\\n  # note\n  b\nUSER echo\n"
+    assert _instructions(dockerfile) == ["RUN apt-get install a b", "USER echo"]
 
 
 def _is_home_env(instruction: str) -> bool:
@@ -1283,9 +1325,15 @@ def test_the_clone_route_scan_bites() -> None:
 
 
 # A shell installer fetched at build time, piped into a shell: whatever the URL serves that day runs in the build.
-_PIPED_INSTALLER = re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
+_PIPED_INSTALLER = re.compile(
+    r"\b(?:curl|wget)\b[^|]*\|\s*"
+    r"(?:sudo(?:\s+-\S+)*\s+)?"
+    r"(?:(?:/usr/bin/)?env\s+)?"
+    r"(?:/(?:usr/)?bin/)?"
+    r"(?:sh|bash|python3?)\b"
+)
 # An image a build copies from, pinned to an exact tag and digest.
-_PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
+_PINNED_FROM = re.compile(r"--from=\S+:[^\s@]+@sha256:[0-9a-f]{64}(?=\s|$)")
 
 
 def _piped_installers(dockerfile: str) -> list[str]:
@@ -1313,17 +1361,35 @@ def test_the_installer_scan_bites() -> None:
     assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")
     assert _piped_installers("run curl -fsSL https://x.example/install.sh | sh\n")
     assert _piped_installers("Run\twget -qO- https://x.example/i.sh | bash\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | sudo -E bash\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | /bin/sh\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | /usr/bin/env bash\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | python3\n")
     assert not _piped_installers("RUN curl -fsS http://localhost:8031/health | grep ok\n")
+
+
+def test_the_pinned_from_scan_matches_a_digest_at_end_of_instruction() -> None:
+    digest = "a" * 64
+    assert _PINNED_FROM.search(f"COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:{digest}")
+    assert _PINNED_FROM.search(f"COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:{digest} /uv /usr/local/bin/")
+    assert not _PINNED_FROM.search("COPY --from=ghcr.io/astral-sh/uv:0.11.9 /uv /usr/local/bin/")
 
 
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 
 
-def _release_tag_script() -> str:
+def _release_tag_job(text: str) -> str:
+    """The `release-tag` job block, so a `tag` step in another job is not read as this one."""
+    match = re.search(r"^  release-tag:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
+    assert match, "release.yml has no release-tag job"
+    return match.group("body")
+
+
+def _release_tag_script(text: str | None = None) -> str:
     """The `run` script of release-tag's `tag` step, dedented."""
-    text = RELEASE.read_text()
+    job = _release_tag_job(RELEASE.read_text() if text is None else text)
     match = re.search(
-        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", text, re.M
+        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", job, re.M
     )
     assert match, "release.yml has no release-tag `tag` step with a run script"
     return "\n".join(line[10:] for line in match["body"].splitlines()) + "\n"
@@ -1335,6 +1401,23 @@ def _release_tag_outputs(ref_name: str, tmp_path: Path) -> dict[str, str]:
     env["GITHUB_OUTPUT"] = str(out)
     subprocess.run(["bash", "-e", "-c", _release_tag_script()], env=env, check=True, cwd=tmp_path)
     return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_the_release_tag_script_is_taken_from_the_release_tag_job() -> None:
+    text = (
+        "jobs:\n"
+        "  decoy:\n"
+        "    steps:\n"
+        "      - id: tag\n"
+        "        run: |\n"
+        "          echo decoy\n"
+        "  release-tag:\n"
+        "    steps:\n"
+        "      - id: tag\n"
+        "        run: |\n"
+        "          echo real\n"
+    )
+    assert _release_tag_script(text) == "echo real\n"
 
 
 def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
