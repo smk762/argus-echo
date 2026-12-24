@@ -143,13 +143,21 @@ class S3CredentialsTest(unittest.TestCase):
                 probe.doCleanups()
 
     def test_no_default_credentials(self):
-        for env in ({}, {"S3_ACCESS_KEY_ID": "key"}, {"S3_ACCESS_KEY_ID": "", "S3_SECRET_ACCESS_KEY": "secret"}):
+        key, secret = "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"
+        for env, missing in (
+            ({}, (key, secret)),
+            ({key: "key"}, (secret,)),
+            ({key: "", secret: "secret"}, (key,)),
+            ({key: "key", secret: "  "}, (secret,)),
+        ):
             with mock.patch.dict("os.environ", env):
                 for name in ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"):
                     if name not in env:
                         os.environ.pop(name, None)
-                with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
+                with self.assertRaises(RuntimeError, msg=env) as refused:
                     srv.S3Storage()
+                for name in missing:
+                    self.assertIn(name, str(refused.exception), env)
 
     def test_an_unusable_endpoint_is_refused_at_startup(self):
         creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}

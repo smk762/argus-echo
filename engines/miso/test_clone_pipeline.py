@@ -438,6 +438,17 @@ class ImportCloneTest(_LocalStorageCase):
                 srv._import_clone(_archive(prompt), "bob", "")
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
+    def test_non_finite_reference_audio_is_refused(self):
+        client = TestClient(srv.app)
+        for bad in (float("nan"), float("inf"), float("-inf"), 1e300):  # 1e300 is finite until the cast to float32
+            samples = torch.zeros(SR, dtype=torch.float64)
+            samples[SR // 2] = bad
+            files = {"archive": ("v.zip", _archive({"ref_audio": samples}), "application/zip")}
+            r = client.post("/clones/import", files=files, data={"companion_id": "bob"})
+            self.assertEqual(r.status_code, 422, (bad, r.text))
+            self.assertIn("NaN or infinite", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
     def test_sidecar_numbers_are_validated_and_duration_comes_from_the_prompt(self):
         for bad in ({"total_seconds": "x", "num_clips": "3"}, {"total_seconds": None, "num_clips": True},
                     {"total_seconds": {"a": 1}, "num_clips": -2}, {"total_seconds": 999.0, "num_clips": 2.5}):

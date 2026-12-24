@@ -2,8 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Miso's `/clones/import` refuses a clone whose `ref_audio` holds NaN or infinite samples (`422`). It was stored and
+  every synthesis in that voice got the corrupt reference.
+- `gpu-tenant.yaml` declares 18700 MiB for Miso (was 18500). Its measured peak, 18.1 GB, doesn't say GB or GiB; read
+  as GiB it is 18534 MiB, over the old budget. **Migration:** a deployment with its own copy of the manifest should
+  raise Miso's `vram_mb` too.
+
 ### Changed
 
+- **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
+  `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
+  Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
 - **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
   `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
   still uses a private temporary file that is deleted afterwards.
@@ -34,6 +45,11 @@
   "no owner"; they now answer `500`, as XTTS does. XTTS and Qwen delete `meta.json` last, and keep it when S3 refuses
   another object, as Miso does.
 - **A Wyoming bridge with no token no longer offers owned clones**, which the engine would refuse to speak in.
+- **`/clone-voice` stores an optional consent record id.** The form field `consent_id` is written to the
+  clone's `meta.json` on Miso, XTTS and Qwen. Grok keeps no `meta.json`: the id is stored in
+  `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
+  voice to xAI. Default off, so existing clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone
+  that names none.
 - **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
   `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
   as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's

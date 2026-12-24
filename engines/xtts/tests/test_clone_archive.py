@@ -149,15 +149,13 @@ def test_the_importing_consumer_is_the_owner_whatever_the_archive_says(env, monk
     assert json.loads(env.s3.objects["voice_clones/eve/meta.json"])["owner"] == "agent-composer"
 
 
-def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch):
+def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch, tmp_path):
     """GHSA-63cw-57p8-fm3p: torch.load(weights_only=True) on an upload can run code on torch < 2.10."""
-    marker = "/tmp/xtts_archive_pwned_marker"
-    if os.path.exists(marker):
-        os.unlink(marker)
+    marker = tmp_path / "pwned"
 
     class Evil:
         def __reduce__(self):
-            return (os.system, (f"touch {marker}",))
+            return (os.system, (f"touch '{marker}'",))
 
     archive = _zip({"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
 
@@ -180,7 +178,7 @@ def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch):
     r = _import(env, archive)
     assert r.status_code == 422
     assert "legacy prompt.pt" in r.json()["error"]
-    assert not os.path.exists(marker)
+    assert not marker.exists()
     assert env.s3.objects == {}
     assert "prompt.pt" not in members_read  # refused unread
 

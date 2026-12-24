@@ -130,7 +130,9 @@ class CloneIdSafetyTest(unittest.TestCase):
 
     def test_clone_voice_rejects_invalid_companion_id(self):
         for bad in ("../../media/x", "other/../victim", "", "a.b"):
-            resp = asyncio.run(srv.clone_voice(audio=[mock.Mock()], reference_text="", companion_id=bad, voice_name=""))
+            resp = asyncio.run(
+                srv.clone_voice(audio=[mock.Mock()], reference_text="", companion_id=bad, voice_name="", consent_id="")
+            )
             self.assertEqual(resp.status_code, 422, bad)
 
     def test_a_stored_pickle_is_never_read(self):

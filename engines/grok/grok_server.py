@@ -50,7 +50,8 @@ Env vars:
   GROK_STREAM_LATENCY     — xAI's optimize_streaming_latency for /synthesise/stream, 0-2 (default 1)
   GROK_VOICES_TTL_S       — seconds the built-in voice list is cached (default 3600)
   GROK_MAX_CLIP_MB        — /clone-voice upload cap (default 25)
-  GROK_DATA_DIR           — where /synthesise keeps WAVs (default ./grok-data)
+  ECHO_REQUIRE_CONSENT    — "1" refuses /clone-voice without a consent_id (default off)
+  GROK_DATA_DIR           — where /synthesise keeps WAVs, owners.json and consent.json (default ./grok-data)
   GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
   GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
   GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit)
@@ -905,6 +906,35 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
 
 # ── end of the clone routes' guard ───────────────────────────────────────────
 
+# ── Clone consent: optional record id, required when ECHO_REQUIRE_CONSENT is set
+# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
+# record's id as the form field `consent_id` and stores it with the clone. Echo does not
+# look the record up. Default off, so existing clients keep working. ECHO_REQUIRE_CONSENT=1
+# (1, true or yes) refuses a clone that names none.
+
+_CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ECHO_REQUIRE_CONSENT is set"
+_CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
+
+
+def _require_consent() -> bool:
+    return os.environ.get("ECHO_REQUIRE_CONSENT", "").strip().lower() in ("1", "true", "yes")
+
+
+def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
+    """``(consent_id, error)``. ``error`` is set when the form is refused."""
+    value = (raw or "").strip()
+    if not value:
+        if _require_consent():
+            return None, _CONSENT_REQUIRED_ERROR
+        return None, None
+    if not _CONSENT_ID_RE.fullmatch(value):
+        return None, _CONSENT_ID_ERROR
+    return value, None
+
+
+# ── end of the clone consent
+
 
 # ── Synthesis: the same named consumer tokens ────────────────────────────────
 # Every utterance is billed to XAI_API_KEY's team, so on this engine /synthesise and /synthesise/stream take the
@@ -986,7 +1016,15 @@ async def synthesise_stream(req: SynthesiseRequest):
                 _refund(*charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
-    headers = {"X-Sample-Rate": str(SAMPLE_RATE), "X-Audio-Format": "pcm_f32le", "X-Channels": "1"}
+    headers = {
+        "X-Sample-Rate": str(SAMPLE_RATE),
+        "X-Audio-Format": "pcm_f32le",
+        "X-Channels": "1",
+        "X-Echo-Engine": "grok",
+        "X-Echo-Model": quote(body["voice_id"]),
+        "X-Echo-Clone": quote(req.voice_clone_id or ""),
+        "X-Echo-Renderer": "xai",
+    }
     return _RelayResponse(relay(), on_close=release, media_type="application/octet-stream", headers=headers)
 
 
@@ -1023,6 +1061,10 @@ async def synthesise(req: SynthesiseRequest):
         "format": "wav",
         # xAI offers no seed parameter, so never echo req.seed as if the audio were reproducible.
         "seed": None,
+        "engine": "grok",
+        "model": body["voice_id"],
+        "clone": req.voice_clone_id or None,
+        "renderer": "xai",
     }
 
 
@@ -1138,6 +1180,7 @@ def _clone_item(v: dict) -> dict:
         "language": v.get("language"),
         "created_at": v.get("created_at"),
         "engine": "grok",
+        "consent_id": None,
     }
 
 
@@ -1145,6 +1188,7 @@ def _clone_item(v: dict) -> dict:
 async def list_clones():
     clones: list[dict] = []
     token: str | None = None
+    consents = _read_consents()
     for _ in range(CLONE_PAGES):
         params: dict[str, Any] = {"limit": 100}
         if token:
@@ -1153,7 +1197,11 @@ async def list_clones():
         items = data.get("voices") if isinstance(data, dict) else None
         if not isinstance(items, list):
             raise ApiError(502, "xAI's /custom-voices answer has no `voices` list")
-        clones += [_clone_item(v) for v in items if isinstance(v, dict) and v.get("voice_id")]
+        clones += [
+            {**_clone_item(v), "consent_id": consents.get(str(v.get("voice_id")))}
+            for v in items
+            if isinstance(v, dict) and v.get("voice_id")
+        ]
         token = data.get("pagination_token")
         if not token:
             break
@@ -1221,6 +1269,51 @@ def _write_owners(owners: dict[str, str]) -> None:
         raise
 
 
+# ── Consent: Grok keeps no meta.json, so the record lives against xAI's voice id ─
+# A clone sends the source clip to xAI, which keeps the voice. The consent a caller names
+# must cover that third-party send. Stored in GROK_DATA_DIR/consent.json, keyed by voice_id.
+
+
+def _consents_path() -> Path:
+    return DATA_DIR / "consent.json"
+
+
+def _read_consents() -> dict[str, str]:
+    try:
+        data = json.loads(_consents_path().read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.error("grok_consents_unreadable", error=type(exc).__name__)
+        raise ApiError(500, "the voice consent records are unreadable") from None
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        logger.error("grok_consents_unreadable", error="malformed")
+        raise ApiError(500, "the voice consent records are unreadable")
+    return {str(k): v for k, v in data.items()}
+
+
+def _write_consents(consents: dict[str, str]) -> None:
+    """Replace consent.json. Same atomic write as owners.json."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".consent.", suffix=".part", dir=DATA_DIR)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(consents, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(_consents_path())
+        dir_fd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
+
+
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     consumer: str | None = Depends(_clone_consumer),
@@ -1230,7 +1323,11 @@ async def clone_voice(
     reference_text: str = Form(""),  # accepted for parity; xAI needs no transcript
     language: str = Form(""),
     description: str = Form(""),
+    consent_id: str = Form(""),
 ):
+    consent_id, consent_error = _consent_from_form(consent_id)
+    if consent_error:
+        raise ApiError(422, consent_error)
     if len(audio) != 1:
         raise ApiError(422, "Grok Voice clones from exactly one clip (at most 120 s; 90-120 s recommended)")
     if not _VOICE_ID_RE.fullmatch(companion_id):
@@ -1251,6 +1348,8 @@ async def clone_voice(
         form["description"] = description.strip()[:1000]
     if consumer is not None:
         _read_owners()  # unreadable records refuse the clone here, before xAI makes a voice nobody could be given
+    if consent_id is not None:
+        _read_consents()  # unreadable records refuse the clone here, before the clip is sent to xAI
     filename = audio[0].filename or "reference.wav"
     content_type = audio[0].content_type or "application/octet-stream"
     try:
@@ -1297,6 +1396,26 @@ async def clone_voice(
                             else f"left at xAI with no owner: delete {voice_id!r} in the xAI console"
                         ),
                     ) from None
+    if consent_id is not None:
+        voice_id = item["companion_id"]
+        async with _owners_lock:
+            consents = _read_consents()
+            consents[voice_id] = consent_id
+            try:
+                _write_consents(consents)
+            except OSError as exc:
+                logger.error("grok_consent_write_failed", voice_id=voice_id, error=type(exc).__name__)
+                removed = await _discard_voice(voice_id)
+                raise ApiError(
+                    500,
+                    "the voice's consent record could not be stored under GROK_DATA_DIR, so the voice was "
+                    + (
+                        "deleted"
+                        if removed
+                        else f"left at xAI with no consent record: delete {voice_id!r} in the xAI console"
+                    ),
+                ) from None
+        item = {**item, "consent_id": consent_id}
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
 
@@ -1353,6 +1472,9 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
             raise _upstream_error(r, r.content, what="delete")
         if owners.pop(voice_id, None) is not None:
             _write_owners(owners)
+        consents = _read_consents()
+        if consents.pop(voice_id, None) is not None:
+            _write_consents(consents)
     logger.info("grok_voice_deleted", voice_id=voice_id)
     return {"status": "deleted", "companion_id": voice_id, "objects": 1}
 

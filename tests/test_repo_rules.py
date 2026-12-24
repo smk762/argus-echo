@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -206,6 +207,14 @@ def _request_stt_url_reads(source: str) -> list[str]:
                     route or _marks_request_input(arg.annotation) or _marks_request_input(default)
                 ):
                     found.append(arg.arg)
+                if arg.annotation is not None:
+                    for sub in ast.walk(arg.annotation):
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Tuple):
+                            for elt in sub.slice.elts:
+                                if isinstance(elt, ast.Call):
+                                    alias = _from_call(elt)
+                                    if alias and _is_stt_url_name(alias):
+                                        found.append(alias)
             defaults = [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
             for default in defaults:
                 if isinstance(default, ast.Call):
@@ -270,6 +279,18 @@ def test_the_stt_url_scan_catches_json_form_and_query_fields() -> None:
     assert _request_stt_url_reads('url = os.environ.get("MISO_STT_URL")') == []
     assert _request_stt_url_reads('url = os.environ["MISO_STT_URL"]') == []
     assert _request_stt_url_reads("audio_url: str | None = None") == []
+
+
+def test_the_stt_url_scan_catches_annotated_aliases() -> None:
+    assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('async def f(x: Annotated[str | None, Query(alias="whisper_url")] = None): ...') == [
+        "whisper_url"
+    ]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Body(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Header(alias="x_stt_url")]): ...') == ["x_stt_url"]
+    assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
+    assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
 
 
 def test_the_stt_url_scan_ignores_helper_arguments() -> None:
@@ -1033,12 +1054,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
     if name != "bearer":
         return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
     return any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -1075,6 +1101,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
@@ -1371,6 +1403,20 @@ def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
     assert "_clone_consumer" in next(iter(blocks.values()))
 
 
+def test_every_tts_engine_carries_the_same_clone_consent() -> None:
+    # Engines don't share code, so the consent form check is copied: a fix to one copy must reach them all.
+    blocks = {
+        path: _block(
+            (ENGINES / path).read_text(),
+            "# ── Clone consent: optional record id",
+            "# ── end of the clone consent",
+        )
+        for path in CLONE_GUARDED
+    }
+    assert len(set(blocks.values())) == 1, sorted(blocks)
+    assert "_consent_from_form" in next(iter(blocks.values()))
+
+
 def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
     # argus-cortex's broker client drops a token bound for a plain-http host nobody allowed (0.20). The engines
     # carried their own copy of that rule until then; a second copy would drift from cortex's.
@@ -1643,15 +1689,41 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         assert _plain_http_key_host_defaults(ok) == [], ok
 
 
+_PYTHON_IMAGE = re.compile(r"^(?:.*/)?python:(\d+\.\d+)(?:$|[.-]|@)")
+
+
 def _python_path_mismatches(dockerfile: str) -> list[str]:
     """Each ``pythonX.Y`` an image names in a path that isn't the ``python:X.Y`` its final stage is built from."""
-    bases = re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE)
-    if not bases:
-        return []
-    body = "\n".join(_instructions(dockerfile))
+    instructions = _instructions(dockerfile)
+    stage_bases: dict[str, str | None] = {}
+    base: str | None = None
+    for instruction in instructions:
+        parts = instruction.split(None, 1)
+        if not parts or parts[0].upper() != "FROM":
+            continue
+        if len(parts) < 2:
+            base = None
+            continue
+        tokens = parts[1].split()
+        while tokens and tokens[0].startswith("--"):
+            tokens.pop(0)
+        if not tokens or (len(tokens) > 1 and not (len(tokens) == 3 and tokens[1].upper() == "AS")):
+            base = None
+            continue
+        image = tokens[0]
+        if image.lower() in stage_bases:
+            base = stage_bases[image.lower()]
+        else:
+            match = _PYTHON_IMAGE.match(image)
+            base = match.group(1) if match else None
+        if len(tokens) == 3:
+            stage_bases[tokens[2].lower()] = base
+    if base is None:
+        raise AssertionError("final stage has no pinned python:X.Y base image")
+    body = "\n".join(_final_stage(instructions))
     # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
     # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
-    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != bases[-1]]
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != base]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1678,6 +1750,70 @@ def test_the_python_path_scan_bites() -> None:
     ):
         assert _python_path_mismatches(bare) == ["3.11"], bare
         assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
+
+    # FROM flags (--platform=...), stage aliases (AS name), and multi-stage builds are parsed on the final stage.
+    flagged = (
+        "FROM --platform=$BUILDPLATFORM python:3.12-slim\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(flagged) == ["3.11"]
+    assert _python_path_mismatches(flagged.replace("python3.11", "python3.12")) == []
+
+    aliased = (
+        "FROM --platform=linux/amd64 python:3.12-slim AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(aliased) == ["3.11"]
+
+    multistage = (
+        "FROM python:3.12-slim AS builder\n"
+        "RUN echo /usr/local/lib/python3.12/site-packages\n"
+        "FROM --platform=$BUILDPLATFORM python:3.13-slim AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(multistage) == ["3.12"]
+    fixed_multistage = multistage.replace("python3.12/site-packages/nvidia", "python3.13/site-packages/nvidia")
+    assert _python_path_mismatches(fixed_multistage) == []
+
+    inherited = (
+        "FROM python:3.12-slim AS base\n"
+        "FROM --platform=linux/amd64 base AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(inherited) == ["3.11"]
+
+    # An unpinned or unrecognised final base must fail loudly rather than passing vacuously.
+    for unpinned in (
+        "FROM python:3\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM python:${PY_VERSION}\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM ubuntu:24.04\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM python:3.12-slim AS builder\nFROM python:${PY_VERSION}\n",
+        "FROM\n",
+        "",
+    ):
+        with pytest.raises(AssertionError, match="no pinned python:X.Y base image"):
+            _python_path_mismatches(unpinned)
+
+
+@pytest.mark.parametrize("broken", ["miso", "wyoming-whisper"])  # the first profile and the last
+def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path, broken: str) -> None:
+    # The step's own script, run as GitHub runs it (`bash -e`), with a docker that rejects one profile.
+    workflow = (ROOT / ".github" / "workflows" / "engines.yml").read_text()
+    step = re.search(r"- name: Every profile resolves\n        run: \|\n((?:          .*\n)+)", workflow)
+    assert step
+    script = tmp_path / "step.sh"
+    script.write_text(textwrap.dedent(step[1]))
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$3" != "$BROKEN_PROFILE" ]\n')  # docker compose --profile <name> config -q
+    docker.chmod(0o755)
+
+    def run(profile: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "BROKEN_PROFILE": profile}
+        return subprocess.run(["bash", "-e", str(script)], env=env, capture_output=True, text=True, check=False)
+
+    ok = run("")
+    assert ok.returncode == 0 and f"{broken} ok" in ok.stdout, ok.stderr
+    assert run(broken).returncode != 0
 
 
 def test_miso_names_one_python_everywhere() -> None:
@@ -1802,3 +1938,30 @@ def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
     assert _uncopied_modules(tmp_path) == {"helper"}
     (tmp_path / "Dockerfile").write_text("COPY server.py helper.py ./\n")
     assert _uncopied_modules(tmp_path) == set()
+
+
+def _vram_shortfalls(manifest: str) -> list[str]:
+    """Residents whose ``vram_mb`` isn't above a ``measured peak N GB`` in the comment before them. The unit is
+    ambiguous there, so N is read as GiB, the larger of the two."""
+    short: list[str] = []
+    peaks: list[float] = []
+    name = ""
+    for line in manifest.splitlines():
+        if line.lstrip().startswith("#"):
+            peaks += [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+        elif match := re.match(r"\s*- name:\s*(\S+)", line):
+            name = match[1]
+        elif match := re.match(r"\s*vram_mb:\s*(\d+)", line):
+            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in peaks if int(match[1]) <= peak]
+            peaks = []
+    return short
+
+
+def test_vram_budgets_are_above_their_measured_peak() -> None:
+    # iris places by vram_mb: a budget at or under what the engine was seen to use over-commits the card.
+    entry = "  # measured peak 18.1 GB of device memory\n  - name: miso\n    vram_mb: {}\n"
+    assert _vram_shortfalls(entry.format(18500)) == ["miso: 18500 MiB <= 18534 MiB"]
+    assert _vram_shortfalls(entry.format(18700)) == []
+    manifest = (ROOT / "gpu-tenant.yaml").read_text()
+    assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
+    assert _vram_shortfalls(manifest) == []
