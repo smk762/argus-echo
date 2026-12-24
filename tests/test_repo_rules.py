@@ -47,6 +47,47 @@ def test_the_import_check_catches_both_forms() -> None:
     assert not _imports_argus_echo("from .argus_echo import x\nimport argus_echoes")
 
 
+def _language_codes(value: ast.AST) -> set[str]:
+    """Codes named by a ``LANGUAGES`` value.
+
+    A dict contributes its keys only: values are display names and are not split into tokens.
+    A string is split only when it is the whitespace-delimited code list (the assignment itself,
+    or the receiver of ``.split()``). An element of a list, tuple or set is one code.
+    """
+    if isinstance(value, ast.Dict):
+        codes: set[str] = set()
+        for key in value.keys:
+            if key is None:
+                continue
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                codes.add(key.value)
+            else:
+                codes |= _language_codes(key)
+        return codes
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return set(value.value.split())
+    if isinstance(value, ast.Call):
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr == "split":
+            return _language_codes(func.value)
+        codes = set()
+        for arg in value.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                codes.add(arg.value)
+            else:
+                codes |= _language_codes(arg)
+        return codes
+    if isinstance(value, ast.List | ast.Tuple | ast.Set):
+        codes = set()
+        for elt in value.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                codes.add(elt.value)
+            else:
+                codes |= _language_codes(elt)
+        return codes
+    return set()
+
+
 def _assigned_languages(source: str) -> set[str]:
     """The language codes in a module-level ``LANGUAGES = ...`` assignment, without importing the engine."""
     tree = ast.parse(source)
@@ -62,11 +103,7 @@ def _assigned_languages(source: str) -> set[str]:
             value = node.value
         if value is None:
             continue
-        codes: set[str] = set()
-        for child in ast.walk(value):
-            if isinstance(child, ast.Constant) and isinstance(child.value, str):
-                codes.update(child.value.split())
-        return codes
+        return _language_codes(value)
     raise AssertionError("no module-level LANGUAGES assignment")
 
 
@@ -87,6 +124,16 @@ def test_the_language_list_scan_reads_both_assignment_shapes() -> None:
     assert _assigned_languages(drifted) != _assigned_languages(whisper)
 
 
+def test_the_language_list_scan_takes_dict_keys_and_splits_only_a_code_string() -> None:
+    # A name is not a code. Dict values are ignored (and not split); only a single whitespace-delimited string is.
+    named = 'LANGUAGES = {"en": "English", "zh": "Mandarin Chinese"}\n'
+    assert _assigned_languages(named) == {"en", "zh"}
+    flat = 'LANGUAGES = "en fr zh"\n'
+    assert _assigned_languages(flat) == {"en", "fr", "zh"}
+    listed = 'LANGUAGES = ["en", "Mandarin Chinese"]\n'
+    assert _assigned_languages(listed) == {"en", "Mandarin Chinese"}
+
+
 def _is_stt_url_name(name: str) -> bool:
     compact = re.sub(r"[^a-z0-9]", "", name.lower())
     return "url" in compact and ("stt" in compact or "whisper" in compact)
@@ -99,9 +146,14 @@ def _is_environ(node: ast.AST) -> bool:
 
 
 def _request_stt_url_reads(source: str) -> list[str]:
-    """Request JSON, form or query fields that would let a caller name the STT engine."""
+    """Request JSON, form or query fields that would let a caller name the STT engine.
+
+    A function argument counts only on a route handler (``@app.post`` and the other ``_ROUTE_METHODS``) or when that
+    parameter's default or annotation is itself a request marker. ``def _build_client(stt_url: str)`` is not one.
+    """
     found: list[str] = []
     tree = ast.parse(source)
+    request_inputs = {"Form", "Query", "Field", "Body", "Header"}
 
     def _alias(call: ast.Call) -> str | None:
         for kw in call.keywords:
@@ -112,9 +164,33 @@ def _request_stt_url_reads(source: str) -> list[str]:
     def _from_call(call: ast.Call) -> str | None:
         func = call.func
         name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-        if name in {"Form", "Query", "Field", "Body", "Header"}:
+        if name in request_inputs:
             return _alias(call)
         return None
+
+    def _is_route_decorator(deco: ast.AST) -> bool:
+        func = deco.func if isinstance(deco, ast.Call) else deco
+        return isinstance(func, ast.Attribute) and func.attr in _ROUTE_METHODS
+
+    def _marks_request_input(node: ast.AST | None) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in request_inputs
+        if isinstance(node, ast.Attribute):
+            return node.attr in request_inputs
+        if isinstance(node, ast.Call):
+            return _marks_request_input(node.func)
+        if isinstance(node, ast.Subscript):
+            return _marks_request_input(node.value) or _marks_request_input(node.slice)
+        if isinstance(node, ast.Tuple):
+            return any(_marks_request_input(elt) for elt in node.elts)
+        return False
+
+    def _named_args(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.arg, ast.AST | None]]:
+        positional = [*fn.args.posonlyargs, *fn.args.args]
+        missing = [None] * (len(positional) - len(fn.args.defaults))
+        paired = list(zip(positional, [*missing, *fn.args.defaults], strict=True))
+        paired.extend(zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True))
+        return paired
 
     class_fields: set[int] = set()
     for node in ast.walk(tree):
@@ -124,8 +200,11 @@ def _request_stt_url_reads(source: str) -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                if _is_stt_url_name(arg.arg):
+            route = any(_is_route_decorator(deco) for deco in node.decorator_list)
+            for arg, default in _named_args(node):
+                if _is_stt_url_name(arg.arg) and (
+                    route or _marks_request_input(arg.annotation) or _marks_request_input(default)
+                ):
                     found.append(arg.arg)
                 if arg.annotation is not None:
                     for sub in ast.walk(arg.annotation):
@@ -211,6 +290,32 @@ def test_the_stt_url_scan_catches_annotated_aliases() -> None:
     assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
     assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
     assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
+
+
+def test_the_stt_url_scan_ignores_helper_arguments() -> None:
+    # A parameter named like an STT URL is a request field only on a route, or when Form/Query/Field/Body/Header
+    # marks that parameter. Renaming ``_build_client(stt_url)`` must not be required to satisfy the rule.
+    assert _request_stt_url_reads("def _build_client(stt_url: str):\n    return stt_url\n") == []
+    assert _request_stt_url_reads("async def fetch(*, whisper_url: str = ''):\n    ...\n") == []
+    assert _request_stt_url_reads("def fetch(stt_url: str, /):\n    ...\n") == []
+    assert _request_stt_url_reads("@cache\ndef _build_client(stt_url: str):\n    return stt_url\n") == []
+    handler = "@app.exception_handler(ApiError)\nasync def h(request, stt_url: str):\n    pass\n"
+    assert _request_stt_url_reads(handler) == []
+    route = '@app.post("/transcribe")\nasync def transcribe(stt_url: str):\n    ...\n'
+    assert _request_stt_url_reads(route) == ["stt_url"]
+    router = '@router.get("/x")\nasync def transcribe(whisper_url: str):\n    ...\n'
+    assert _request_stt_url_reads(router) == ["whisper_url"]
+    assert _request_stt_url_reads("def transcribe(*, stt_url: str = Query(None)):\n    ...\n") == ["stt_url"]
+    assert _request_stt_url_reads("def transcribe(whisper_url: Annotated[str, Query()]):\n    ...\n") == ["whisper_url"]
+    assert _request_stt_url_reads("def transcribe(stt_url: Annotated[str, fastapi.Form()]):\n    ...\n") == ["stt_url"]
+    both = (
+        "def _build_client(stt_url: str):\n"
+        "    return stt_url\n"
+        '@app.post("/transcribe", dependencies=[Depends(_clone_consumer)])\n'
+        "async def transcribe(whisper_url: str):\n"
+        "    return _build_client(whisper_url)\n"
+    )
+    assert _request_stt_url_reads(both) == ["whisper_url"]
 
 
 _BUCKET = re.compile(r"^\s*S3_BUCKET_NAME:\s*\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]+)\}\s*$")
@@ -1564,7 +1669,9 @@ def _python_path_mismatches(dockerfile: str) -> list[str]:
     if not bases:
         return []
     body = "\n".join(_instructions(dockerfile))
-    return [v for v in re.findall(r"/python(\d+\.\d+)/", body) if v != bases[-1]]
+    # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
+    # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != bases[-1]]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1580,6 +1687,17 @@ def test_the_python_path_scan_bites() -> None:
     stale = "FROM python:3.13-slim\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
     assert _python_path_mismatches(stale) == ["3.12"]
     assert _python_path_mismatches(stale.replace("python3.12", "python3.13")) == []
+    # The version only has to end a path segment. A required trailing slash misses the interpreter
+    # itself: /usr/local/bin/python3.11, ENV PYTHON=/usr/bin/python3.11, and a quoted JSON exec form.
+    for bare in (
+        "FROM python:3.13-slim\nCOPY /usr/local/bin/python3.11 /usr/local/bin/\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11\n",
+        'FROM python:3.13-slim\nCMD ["/usr/bin/python3.11"]\n',
+        "FROM python:3.13-slim\nENV PYTHON='/usr/bin/python3.11'\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11",
+    ):
+        assert _python_path_mismatches(bare) == ["3.11"], bare
+        assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
 
 
 def test_miso_names_one_python_everywhere() -> None:
