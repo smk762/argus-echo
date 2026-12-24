@@ -100,6 +100,7 @@ Response `200`, `Content-Type: application/octet-stream`, headers:
 | `X-Sample-Rate` | `24000` |
 | `X-Audio-Format` | `pcm_f32le` |
 | `X-Channels` | `1` |
+| `X-Echo-Watermark` | `none`: the stream is not watermarked, unlike `/synthesise` |
 | `Cache-Control` | `no-store` |
 | `X-Echo-Engine` | `miso` |
 | `X-Echo-Model` | `MISO_MODEL` |
@@ -112,6 +113,8 @@ them in order. The joined stream gets the same edge fades and length budget as
 `/synthesise`, but it is a separate sampling run (so not the same audio), and
 streamed audio is **not watermarked**: the
 watermark needs the whole clip, which would cost the low first-byte latency.
+That is a deliberate exception, and `X-Echo-Watermark: none` states it on each
+response so a client can label the audio.
 (The server holds back the last `MISO_FADE_OUT_MS` of each chunk until it knows
 whether more follows, so the fades match.)
 

@@ -150,10 +150,21 @@ def test_speak_measures_the_stream() -> None:
 
 
 @pytest.mark.parametrize(
+    ("sent", "reported"),
+    [({}, "unknown"), ({"X-Echo-Watermark": "none"}, "none"), ({"X-Echo-Watermark": "unknown"}, "unknown")],
+)
+def test_speak_reports_the_watermark(sent, reported) -> None:
+    report = check("http://e", speak="Hello.", transport=engine(stream_headers={**STREAM_HEADERS, **sent}))
+    assert report.ok, report.findings
+    assert f"watermark {reported}" in _finding(report, "POST /synthesise/stream").detail
+
+
+@pytest.mark.parametrize(
     ("headers", "pcm", "why"),
     [
         ({"X-Sample-Rate": "24000"}, PCM, "bad stream headers"),
         ({**STREAM_HEADERS, "X-Audio-Format": "opus"}, PCM, "bad stream headers"),
+        ({**STREAM_HEADERS, "X-Echo-Watermark": "yes"}, PCM, "bad stream headers"),
         (STREAM_HEADERS, PCM[:-1], "not a whole number"),
         (STREAM_HEADERS, b"", "no audio"),
     ],

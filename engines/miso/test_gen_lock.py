@@ -103,6 +103,7 @@ class GenLockTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(srv, "STREAM_STALL_S", 5.0):
             resp = await srv.synthesise_stream(srv.SynthesiseRequest(text="hello"))
             self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers["x-echo-watermark"], "none")  # unlike /synthesise, which is marked
             self.assertTrue(self.mgr.gen_lock.locked())
             scope = _scope("/synthesise/stream")
 

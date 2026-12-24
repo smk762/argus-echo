@@ -85,6 +85,11 @@ rendered the audio).
 | `X-Sample-Rate` | `24000` |
 | `X-Audio-Format` | `pcm_f32le` (little-endian float32 in [-1, 1]) |
 | `X-Channels` | `1` |
+| `X-Echo-Watermark` | `none` on Miso, XTTS and Qwen: the stream carries no AI-generated-audio watermark. `unknown` on Grok: xAI rendered it and the relay doesn't check for a mark. An engine from before this header sends none; read that as `unknown` |
+
+**Streamed audio is an exception to Miso's watermark**: `/synthesise` marks the clip and the stream can't, because the
+mark needs the whole clip ([Security](#security)). A client that must label AI-generated audio reads
+`X-Echo-Watermark` and labels the audio itself unless it knows the audio is marked.
 
 XTTS also sends `X-XTTS-Device`: where the stream runs (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen send the
 weights generating the stream, with the other headers, before the first byte:
@@ -448,7 +453,8 @@ compare checkpoints fairly clone the reference under each.
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
 - **Watermarking stays as each engine already does it, and echo offers no detection route.** Miso keeps its
   existing SilentCipher mark on `/synthesise` and does not watermark `/synthesise/stream` (the mark needs the
-  whole clip; [miso-api.md](miso-api.md)). Miso's watermark key is unchanged. XTTS and Qwen add no mark, and
+  whole clip; [miso-api.md](miso-api.md)). Every engine's stream says so in
+  [`X-Echo-Watermark`](#synthesis). Miso's watermark key is unchanged. XTTS and Qwen add no mark, and
   echo does not add one. Grok adds none of its own:
   [xAI's watermarking docs](https://docs.x.ai/developers/advanced-api-usage/watermarking) state that voice API
   audio is watermarked by default, and that a team can opt a voice model out except when the end user is in the

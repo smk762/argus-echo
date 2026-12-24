@@ -1958,6 +1958,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 "X-Sample-Rate": str(sample_rate),
                 "X-Audio-Format": "pcm_f32le",
                 "X-Channels": "1",
+                "X-Echo-Watermark": "none",
                 "Connection": "close",
                 "X-Echo-Model": quote(identity["model"] or ""),
                 "X-Echo-Checkpoint": quote(identity["checkpoint"] or ""),  # percent-encoded; empty for stock

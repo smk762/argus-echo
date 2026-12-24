@@ -696,6 +696,7 @@ def test_responses_carry_the_weights_their_lease_held(client, coqui, mgr, torch_
     r = client.post("/synthesise/stream", json={"text": "hi", "speaker": "A"})
     assert r.status_code == 200, r.text
     assert r.headers["x-echo-checkpoint"] == "forge/run%207"  # percent-encoded
+    assert r.headers["x-echo-watermark"] == "none"
     assert r.headers["x-echo-weights"] == weights["fingerprint"]
 
 
