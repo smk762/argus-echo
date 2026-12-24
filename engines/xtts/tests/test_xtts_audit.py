@@ -106,6 +106,26 @@ def test_out_of_memory_stays_a_retryable_503(client, monkeypatch):
     assert client.get("/health").status_code == 200
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "CUDA error: device-side assert triggered at 0x7f",
+        "CUBLAS_STATUS_EXECUTION_FAILED when calling `cublasSgemm(handle, ...)`",
+        "cuDNN error: CUDNN_STATUS_INTERNAL_ERROR",
+        "NCCL error: unhandled system error",
+    ],
+)
+def test_any_gpu_stack_fault_is_500_and_marks_the_worker_unhealthy(client, monkeypatch, message):
+    assert client.get("/health").status_code == 200
+    r = _synthesise_raising(client, monkeypatch, RuntimeError(message))
+    assert r.status_code == 500
+    assert r.json()["error"] == "GPU error; this worker needs a restart"
+    assert message not in r.text
+    health = client.get("/health")
+    assert health.status_code == 503
+    assert health.json()["status"] == "gpu_error"
+
+
 def test_oom_is_recognised_by_type(monkeypatch):
     class OutOfMemoryError(RuntimeError):
         pass
