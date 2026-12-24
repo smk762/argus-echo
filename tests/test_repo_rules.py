@@ -1949,6 +1949,72 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
 
 
+# Every way a stored clone could reach an unpickler: torch.load (weights_only or not, under any alias), torch.save (which
+# would write the next one), a pickle module, or numpy with allow_pickle.
+_PICKLERS = {"pickle", "_pickle", "dill", "cloudpickle", "joblib"}
+
+
+def _unpickling(source: str) -> list[str]:
+    found = []
+    tree = ast.parse(source)
+    torches = {"torch", "torch.serialization"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            torches |= {a.asname for a in node.names if a.asname and a.name in ("torch", "torch.serialization")}
+        elif isinstance(node, ast.ImportFrom) and node.module == "torch":
+            torches |= {a.asname or a.name for a in node.names if a.name == "serialization"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in ("load", "save") and ast.unparse(node.value) in torches:
+            found.append(f"{node.lineno}: {ast.unparse(node)}")
+        elif isinstance(node, ast.keyword) and node.arg == "allow_pickle":
+            if not (isinstance(node.value, ast.Constant) and node.value.value is False):
+                found.append(f"{node.value.lineno}: allow_pickle")
+        elif isinstance(node, ast.Import):
+            found += [f"{node.lineno}: import {a.name}" for a in node.names if a.name.split(".")[0] in _PICKLERS]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names = {a.name for a in node.names}
+            if node.module.split(".")[0] in _PICKLERS or (
+                node.module in ("torch", "torch.serialization") and names & {"load", "save"}
+            ):
+                found.append(f"{node.lineno}: from {node.module} import")
+    return found
+
+
+@pytest.mark.parametrize("server", ["miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py"])
+def test_no_engine_server_can_unpickle_a_stored_clone(server: str) -> None:
+    assert _unpickling((ENGINES / server).read_text()) == []
+    # Unpickling is a separate one-time command, shipped in the image beside the server.
+    engine = server.split("/")[0]
+    assert "torch.load" in (ENGINES / engine / "migrate_clones.py").read_text()
+    copies = [line for line in (ENGINES / engine / "Dockerfile").read_text().splitlines() if line.startswith("COPY")]
+    assert any("migrate_clones.py" in line for line in copies)
+
+
+def test_the_unpickling_check_catches_each_form() -> None:
+    for source in (
+        "import torch\ntorch.load(b, weights_only=True)",
+        "torch.save(p, b)",
+        "import pickle",
+        "from pickle import loads",
+        "from torch import load",
+        "import torch as t\nt.load(b)",
+        "import torch\ntorch.serialization.load(b)",
+        "import torch.serialization as ts\nts.load(b)",
+        "from torch import serialization\nserialization.load(b)",
+        "from torch.serialization import load",
+        "from cloudpickle import loads",
+        "from dill import loads",
+        "np.load(f, allow_pickle=True)",
+    ):
+        assert _unpickling(source), source
+    for source in (
+        "from safetensors.torch import load\nload(b)\n# torch.load",
+        "import json\njson.load(f)",
+        "np.load(f, allow_pickle=False)",
+    ):
+        assert _unpickling(source) == [], source
+
+
 def _imports(source: str) -> set[str]:
     names: set[str] = set()
     for node in ast.walk(ast.parse(source)):

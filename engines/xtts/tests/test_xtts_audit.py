@@ -181,6 +181,7 @@ def _clone(client, monkeypatch, tmp_path, kept_seconds):
     monkeypatch.setattr(xs, "PREPROCESS", True)
     monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"STORED")
     files = [("audio", (f"c{i}.wav", b"x" * 10, "audio/wav")) for i in range(2)]
     return client.post("/clone-voice", files=files, data={"companion_id": "abc"}), reached_model
 
@@ -232,12 +233,12 @@ def _clone_reports(client, monkeypatch, tmp_path, overrides):
         return _Tensor(), _Tensor()
 
     torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED")
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(xs, "PREPROCESS", True)
     monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
     monkeypatch.setattr(xs, "_audio_duration", lambda path: None)
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"STORED")
     monkeypatch.setattr(xs._mgr, "lease", lambda *a, **k: _Lease())
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key, ct="": stored.__setitem__(key, data))
     monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: None)  # no earlier meta.json to restore
@@ -309,6 +310,7 @@ def test_clone_with_unprobeable_clips_is_left_to_the_model(client, monkeypatch, 
     monkeypatch.setattr(xs, "PREPROCESS", False)
     monkeypatch.setattr(xs, "_audio_duration", lambda path: None)
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"STORED")
     client.post("/clone-voice", files=[("audio", ("c.ogg", b"x" * 10, "audio/ogg"))], data={"companion_id": "abc"})
     assert len(reached_model) == 1
 
@@ -444,9 +446,7 @@ class _Bucket:
 
 
 def _store_with(monkeypatch, objects, fail, cache):
-    torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"NEW")
-    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"NEW")
     bucket = _Bucket(objects, fail)
     monkeypatch.setattr(xs, "_upload_to_s3", bucket.upload)
     monkeypatch.setattr(xs, "_get_s3_client", lambda: bucket)
@@ -457,19 +457,19 @@ def _store_with(monkeypatch, objects, fail, cache):
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_a_failed_meta_write_stores_no_prompt(monkeypatch, existing):
-    old = {"voice_clones/abc/prompt.pt": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
+    old = {"voice_clones/abc/prompt.safetensors": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
     objects = dict(old) if existing else {}
     cache = xs.OrderedDict({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
     _store_with(monkeypatch, objects, {"voice_clones/abc/meta.json"}, cache)
-    assert objects == (old if existing else {})  # no ownerless prompt.pt, and S3 agrees with the cache
+    assert objects == (old if existing else {})  # no ownerless prompt, and S3 agrees with the cache
     assert dict(cache) == ({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
 
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_a_failed_prompt_write_restores_meta(monkeypatch, existing):
-    old = {"voice_clones/abc/prompt.pt": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
+    old = {"voice_clones/abc/prompt.safetensors": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
     objects = dict(old) if existing else {}
     cache = xs.OrderedDict({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
-    _store_with(monkeypatch, objects, {"voice_clones/abc/prompt.pt"}, cache)
+    _store_with(monkeypatch, objects, {"voice_clones/abc/prompt.safetensors"}, cache)
     assert objects == (old if existing else {})
     assert "voice_clones/abc/prompt.pt" not in cache

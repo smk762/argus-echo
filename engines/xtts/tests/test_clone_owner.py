@@ -4,7 +4,6 @@ write lock, so a replace can't overwrite another consumer's clone or take it ove
 
 import contextlib
 import json
-import pickle
 import sys
 import types
 
@@ -76,6 +75,9 @@ class _Mgr:
 
 
 class _Tensor:
+    def __init__(self, array):
+        self.array = array
+
     def detach(self):
         return self
 
@@ -87,14 +89,12 @@ class _Tensor:
 def env(monkeypatch, tmp_path):
     s3 = _S3()
     torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED" + pickle.dumps(obj))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(xs, "_get_s3_client", lambda: s3)
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key, ct="": s3.objects.__setitem__(key, data))
-    monkeypatch.setattr(xs, "_to_array", lambda t: t)
+    monkeypatch.setattr(xs, "_to_array", lambda t: getattr(t, "array", t))
     monkeypatch.setattr(xs, "_from_array", lambda a: a)
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
-    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(getattr(data, "getvalue", lambda: data)().removeprefix(b"STORED")))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     # /clone-voice without a model: preprocessing and the latents are stand-ins.
     monkeypatch.setattr(xs, "_mgr", _Mgr())
     monkeypatch.setattr(xs, "_gpu_fault", None, raising=False)
@@ -107,13 +107,13 @@ def env(monkeypatch, tmp_path):
         return str(out), {"applied": [], "warnings": [], "kept_seconds": 4.0}
 
     monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
-    monkeypatch.setattr(xs, "_conditioning_latents", lambda paths: (_Tensor(), _Tensor()))
+    monkeypatch.setattr(xs, "_conditioning_latents", lambda paths: (_Tensor(GPT), _Tensor(SPK)))
     monkeypatch.setenv("ECHO_CLONE_TOKENS", TOKENS)
     return types.SimpleNamespace(s3=s3, client=TestClient(xs.app, raise_server_exceptions=False))
 
 
 def _store(env, companion_id, owner):
-    env.s3.objects[f"voice_clones/{companion_id}/prompt.pt"] = b"STORED" + pickle.dumps(  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
+    env.s3.objects[f"voice_clones/{companion_id}/prompt.safetensors"] = xs._prompt_to_safetensors(
         {"gpt_cond_latent": GPT, "speaker_embedding": SPK}
     )
     meta = {"companion_id": companion_id, "name": companion_id, **({"owner": owner} if owner != "-" else {})}
@@ -281,9 +281,9 @@ def test_only_the_owner_synthesises_in_an_owned_clones_voice(env, spoken, path):
 def test_only_a_clones_own_key_is_a_voice_clone_id(env):
     # Any other spelling would be looked up without knowing whose clone it is.
     _store(env, "alice", "argus-mask")
-    prompt = env.s3.objects["voice_clones/alice/prompt.pt"]
+    prompt = env.s3.objects["voice_clones/alice/prompt.safetensors"]
     for key in ("voice_clones//alice/prompt.pt", "/voice_clones/alice/prompt.pt", "alice", "voice_clones/alice/prompt.pt\n"):
-        env.s3.objects[key] = prompt
+        env.s3.objects[key] = env.s3.objects[xs._prompt_object(key)] = prompt
         for consumer in (None, "argus-mask"):
             with pytest.raises(ValueError, match="Voice clone not found"):
                 xs._load_clone_for(key, consumer)

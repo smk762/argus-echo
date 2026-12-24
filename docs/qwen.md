@@ -49,14 +49,14 @@ Differences from the other engines:
 `GET /clones`, `GET /clones/{companion_id}/download`, `DELETE /clones/{companion_id}` and `POST /clones/import`
 behave as on XTTS (see [miso-api.md](miso-api.md#get-clones) for the shapes), with these Qwen specifics:
 
-- A stored Qwen `prompt.pt` is qwen-tts's `create_voice_clone_prompt` result: a one-item list of
-  `VoiceClonePromptItem` (speaker embedding, and for ICL clones the reference codec tokens and transcript). Only
-  this server writes it, and it is loaded with `torch.load(weights_only=True)` with only that class allowed.
-- The download archive carries the item as `prompt.safetensors`: `ref_spk_embedding` (float32) and, for an ICL
+- A Qwen clone is qwen-tts's `create_voice_clone_prompt` result: one `VoiceClonePromptItem` (speaker embedding, and
+  for ICL clones the reference codec tokens and transcript).
+- It is stored, and downloaded, as `prompt.safetensors`: `ref_spk_embedding` (float32) and, for an ICL
   clone, `ref_code` (int64) as tensors, with `x_vector_only_mode`, `icl_mode`, `ref_text` and the embedding's own
   dtype (`ref_spk_embedding_dtype`, so a bfloat16 embedding comes back as bfloat16) as safetensors metadata.
-  Parsing it never runs code.
-- `GET /clones` lists every `voice_clones/<id>/prompt.pt`. Clones made before Qwen wrote `meta.json` are listed
+  Parsing it never runs code. A clone an older version stored is a pickled `prompt.pt`, which this engine lists but
+  doesn't read (`422`) until [migrated](voice-cloning.md#migrate-stored-clones).
+- `GET /clones` lists every clone with a stored prompt. Clones made before Qwen wrote `meta.json` are listed
   from the prompt alone (`name` = id, `created_at` = upload time), and their download carries a generated
   `meta.json`. Every `meta.json` Qwen writes has `"engine": "qwen-tts"`.
 - `POST /clones/import` accepts only a Qwen clone: `422` if the archive's `meta.json` or prompt metadata names

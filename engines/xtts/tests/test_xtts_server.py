@@ -21,72 +21,6 @@ import torch
 import xtts_server as xs
 
 
-# ── 59b9e3a46b: torch.load(weights_only=True) + structure validation ─────────
-
-
-class _Evil:
-    """Unpickled in full, it creates *marker*."""
-
-    def __init__(self, marker):
-        self.marker = marker
-
-    def __reduce__(self):
-        return (os.system, (f"touch '{self.marker}'",))
-
-
-def _saved(obj) -> bytes:
-    buf = io.BytesIO()
-    torch.save(obj, buf)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- writes the test's inputs, the attack payload among them; the tests prove the weights_only loader refuses it
-    return buf.getvalue()
-
-
-def test_load_prompt_accepts_clone_format():
-    prompt = {"gpt_cond_latent": torch.randn(1, 32, 1024), "speaker_embedding": torch.randn(1, 512, 1)}
-    out = xs._load_prompt(_saved(prompt))
-    assert set(out) == {"gpt_cond_latent", "speaker_embedding"}
-    assert torch.equal(out["gpt_cond_latent"], prompt["gpt_cond_latent"])
-
-
-def test_load_prompt_refuses_pickle_payload(tmp_path):
-    marker = tmp_path / "pwned"
-    blob = _saved({"gpt_cond_latent": _Evil(marker), "speaker_embedding": torch.zeros(1)})
-    with pytest.raises(ValueError):
-        xs._load_prompt(blob)
-    assert not marker.exists()
-    # The payload is live: the full unpickler runs it, so a missing marker above means the loader refused it.
-    torch.load(io.BytesIO(blob), weights_only=False)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- the control: this test's own payload, which only touches a file in tmp_path
-    assert marker.exists()
-
-
-@pytest.mark.parametrize(
-    "obj",
-    [
-        [torch.zeros(1), torch.zeros(1)],
-        {"gpt_cond_latent": torch.zeros(1)},
-        {"gpt_cond_latent": torch.zeros(1), "speaker_embedding": "nope"},
-        {"gpt_cond_latent": torch.zeros(1, dtype=torch.long), "speaker_embedding": torch.zeros(1)},
-        {"gpt_cond_latent": torch.zeros(0), "speaker_embedding": torch.zeros(1)},
-    ],
-)
-def test_load_prompt_rejects_bad_structure(obj):
-    with pytest.raises(ValueError):
-        xs._load_prompt(_saved(obj))
-
-
-def test_get_clone_latents_uses_safe_loader(monkeypatch, tmp_path):
-    blob = _saved({"gpt_cond_latent": _Evil(tmp_path / "pwned"), "speaker_embedding": torch.zeros(1)})
-
-    class S3:
-        def download_fileobj(self, bucket, key, buf):
-            buf.write(blob)
-
-    monkeypatch.setattr(xs, "_get_s3_client", lambda: S3())
-    xs._clone_cache.clear()
-    with pytest.raises(ValueError, match="not a valid XTTS clone"):
-        xs._get_clone_latents("voice_clones/x/prompt.pt")
-    assert "voice_clones/x/prompt.pt" not in xs._clone_cache
-
-
 # ── fake model / manager wiring ───────────────────────────────────────────────
 
 
@@ -885,8 +819,9 @@ def test_import_refuses_an_oversized_archive(importer, monkeypatch):
     assert importer.uploads == {}
 
 
-def test_import_does_not_overwrite_an_existing_clone(importer):
-    importer.s3.existing.add("voice_clones/victim/prompt.pt")
+@pytest.mark.parametrize("stored", ["prompt.safetensors", "prompt.pt"])  # migrated or not
+def test_import_does_not_overwrite_an_existing_clone(importer, stored):
+    importer.s3.existing.add(f"voice_clones/victim/{stored}")
     r = importer(_archive(meta={"companion_id": "victim", "name": "Victim"}))
     assert r.status_code == 409
     assert importer.uploads == {}
@@ -896,14 +831,14 @@ def test_import_replaces_an_existing_clone_only_when_asked(importer):
     importer.s3.existing.add("voice_clones/victim/prompt.pt")
     r = importer(_archive(meta={"companion_id": "victim"}), replace="true")
     assert r.status_code == 200, r.text
-    assert "voice_clones/victim/prompt.pt" in importer.uploads
+    assert "voice_clones/victim/prompt.safetensors" in importer.uploads
 
 
 def test_import_of_a_new_id_still_works(importer):
     r = importer(_archive(meta={"companion_id": "Fresh Voice", "name": "Fresh"}))
     assert r.status_code == 200, r.text
     assert r.json()["companion_id"] == "fresh-voice"
-    assert set(importer.uploads) == {"voice_clones/fresh-voice/prompt.pt", "voice_clones/fresh-voice/meta.json"}
+    assert set(importer.uploads) == {"voice_clones/fresh-voice/prompt.safetensors", "voice_clones/fresh-voice/meta.json"}
 
 
 def test_do_move_refuses_state_when_no_model():

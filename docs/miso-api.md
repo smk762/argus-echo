@@ -256,13 +256,16 @@ written to disk.
 Stored layout, the same as the XTTS engine:
 
 ```
-voice_clones/<companion_id>/prompt.pt   # torch dict: ref_audio, ref_text, speaker, sample_rate, engine
-voice_clones/<companion_id>/meta.json   # the metadata above
+voice_clones/<companion_id>/prompt.safetensors   # as in the clone archive, below
+voice_clones/<companion_id>/meta.json            # the metadata above
 ```
 
-Only the server writes `prompt.pt` (from `/clone-voice`, or re-serialised from a
-validated import), so stored clones keep that format. Archives that leave or enter
-the engine use `prompt.safetensors` instead; see below.
+The stored prompt is the archive's `prompt.safetensors`, read back on synthesis and
+download with the same parser and checks as an import, so the engine never unpickles
+a clone. The `voice_clone_id` is still `voice_clones/<companion_id>/prompt.pt`. A
+file at that path is a pickle an older version stored: the engine doesn't read it,
+and synthesis or download with that clone is a `422` until
+[the migration](voice-cloning.md#migrate-stored-clones) has converted it.
 
 To pin sampling for a voice, add `"temperature"` and/or `"topk"` to its
 `meta.json`. Request fields still take precedence; invalid values are ignored.
@@ -276,7 +279,8 @@ Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref
 
 Response `200`: `application/zip` named `<companion_id>.zip`, holding
 `prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist.
-Clones stored by earlier versions are converted on the way out.
+`422` for a clone an older version stored that hasn't been
+[migrated](voice-cloning.md#migrate-stored-clones).
 
 The clone archive format:
 
@@ -413,7 +417,7 @@ opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The
 That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the
 port sees every stored clone's `companion_id`, `voice_clone_id`, name, `owner` and the rest of its `meta.json`,
 other consumers' clones included. It gives no audio and no transcript: the reference transcript is kept in
-`prompt.pt`, and a `ref_text` or `reference_text` field found in a `meta.json` is left out of the listing. An
+the stored prompt, and a `ref_text` or `reference_text` field found in a `meta.json` is left out of the listing. An
 owned clone's id is no use for synthesis, download, replace or delete without its owner's token.
 
 | Route | Effect | Response |

@@ -33,6 +33,7 @@ rule bites, add a check and move its row there rather than adding prose here.
 - `src/argus_echo/check.py`, `cli.py` — `argus-echo check <url>`: read-only checks of a running engine, per advertised capability; `--speak` streams one utterance, `--transcribe` sends a bundled clip.
 - `engines/miso/` — Miso server plus the vendored upstream MisoTTS inference code (`models.py`, `moshi_compat.py`, `watermarking.py`, patched `generator.py`), locked by its own `uv.lock`. Flat test files.
 - `engines/xtts/`, `engines/qwen/` — single-file servers with `tests/` (model faked; Qwen stubs torch, XTTS's `test_xtts_server.py` needs the real one, CPU in CI).
+- `engines/{miso,xtts,qwen}/migrate_clones.py` — one-time conversion of clones stored as pickles; the only code that unpickles one (ADR 0012).
 - `engines/grok/` — hosted TTS: relays the `tts` contract to xAI's `/v1/tts` with `XAI_API_KEY`. No model, GPU, iris resident or `/admin/*`; `tests/` fake api.x.ai with an httpx MockTransport.
 - `engines/whisper/` — speech to text (faster-whisper large-v3-turbo), single-file server with `tests/` (fake model and VAD).
 - `engines/wyoming/` — the Wyoming TTS bridge (CPU).

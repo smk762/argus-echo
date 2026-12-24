@@ -385,7 +385,7 @@ class CloneVoiceTests(unittest.TestCase):
         ):
             r = self._post(companion_id="alice_1")
         self.assertEqual(r.status_code, 409)
-        exists.assert_called_once_with("voice_clones/alice_1/prompt.pt")
+        exists.assert_called_once_with("voice_clones/alice_1/prompt.safetensors")
         leased.assert_not_called()
 
     def test_new_or_replace_proceeds(self):

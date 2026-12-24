@@ -217,12 +217,15 @@ On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
 mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
 voice id). `ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
-speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored at
-`voice_clones/<companion_id>/prompt.pt` with a `meta.json`. To speak with it, send the `voice_clone_id` that
+speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
+`voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns: that full key,
-`voice_clones/<companion_id>/prompt.pt`, not the bare `companion_id`, which is `422 Voice clone not found`. The
+`voice_clones/<companion_id>/prompt.pt`, not the bare `companion_id`, which is `422 Voice clone not found`. (That
+key is an identifier: it kept its old name when the stored file became `prompt.safetensors`.) A clone stored by an
+older version is still a pickle at that key. No engine reads it: `422` naming the clone and
+[the migration](voice-cloning.md#migrate-stored-clones), until that has run. The
 clone-management routes (`/clones/{companion_id}/download`, `DELETE /clones/{companion_id}`) take the bare id.
-**Clones are engine-specific**: each engine's `prompt.pt` is its own format, which is why each engine gets its
+**Clones are engine-specific**: each engine's prompt is its own format, which is why each engine gets its
 own bucket. Every engine's download archive holds `prompt.safetensors` + `meta.json`, with the engine's own
 tensors inside, and its import refuses an archive with only a pickled `prompt.pt` (a download from an older
 version; re-export it from a current engine), because unpickling an upload can run code. `POST /clones/import`

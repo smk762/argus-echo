@@ -1,10 +1,9 @@
 """/clone-voice stores a consent record id in meta.json; ECHO_REQUIRE_CONSENT=1 refuses a clone without one."""
 
 import json
-import sys
-import types
 
 import pytest
+import torch
 import xtts_server as xs
 from fastapi.testclient import TestClient
 
@@ -60,12 +59,6 @@ def _clone(client, monkeypatch, tmp_path, **data):
         out.write_bytes(b"")
         return str(out), {"applied": [], "warnings": [], "kept_seconds": 4.0}
 
-    class _Tensor:
-        def detach(self):
-            return self
-
-        cpu = detach
-
     class _Lease:
         async def __aenter__(self):
             return None
@@ -73,13 +66,10 @@ def _clone(client, monkeypatch, tmp_path, **data):
         async def __aexit__(self, *exc):
             return False
 
-    torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED")
-    monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(xs, "PREPROCESS", True)
     monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
     monkeypatch.setattr(xs, "_audio_duration", lambda path: None)
-    monkeypatch.setattr(xs, "_conditioning_latents", lambda paths: (_Tensor(), _Tensor()))
+    monkeypatch.setattr(xs, "_conditioning_latents", lambda paths: (torch.ones(1, 32, 1024), torch.ones(1, 512, 1)))
     monkeypatch.setattr(xs._mgr, "lease", lambda *a, **k: _Lease())
     monkeypatch.setattr(xs, "_upload_to_s3", lambda payload, key, ct="": stored.__setitem__(key, payload))
     monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: None)

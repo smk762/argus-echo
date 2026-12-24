@@ -20,12 +20,11 @@ Endpoints (mirroring the XTTS sidecar):
   POST /admin/{evict,unload,wake} — bearer ARGUS_ADMIN_TOKEN (closed when unset)
 
 A Miso "voice clone" is one-shot: we store the (preprocessed) reference audio
-at 24 kHz mono + its transcript + speaker id as prompt.pt, then pass it as a
+at 24 kHz mono + its transcript + speaker id as prompt.safetensors, then pass it as a
 conditioning Segment to generate() at synth time. This mirrors XTTS's
-`voice_clones/{companion_id}/{prompt.pt,meta.json}` storage layout so /clones,
-download and import keep working. Stored prompt.pt objects are only ever written
-by this server; the clone *archive* (download/import) carries the prompt as
-prompt.safetensors instead, so uploaded bytes never reach a pickle loader.
+`voice_clones/{companion_id}/{prompt.safetensors,meta.json}` storage layout so /clones,
+download and import keep working. Stored prompts and clone archives
+(download/import) are both prompt.safetensors, so no pickle is ever loaded.
 
 Native sample rate: 24 kHz (Mimi) — identical to XTTS, so no resample needed in
 the Wyoming bridge or browser PCM path.
@@ -1077,7 +1076,7 @@ class MisoModelManager:
 
 _mgr = MisoModelManager()
 _clone_cache: OrderedDict = OrderedDict()
-# Held across a stored clone's owner check and writes (prompt.pt, meta.json, cache entry), so a create, import or
+# Held across a stored clone's owner check and writes (the prompt, meta.json, cache entry), so a create, import or
 # delete of one id can't act on an owner another request has just changed. Striped by id: a fixed number of locks,
 # and unrelated ids rarely wait.
 _clone_write_locks = tuple(threading.Lock() for _ in range(64))
@@ -1135,6 +1134,26 @@ def _clone_prompt_key(companion_id: str) -> str:
     return f"voice_clones/{cid}/prompt.pt"
 
 
+def _prompt_object(clone_key: str) -> str:
+    """Where a clone's prompt is stored, for its key (its voice_clone_id, ``voice_clones/<id>/prompt.pt``)."""
+    return clone_key.removesuffix("prompt.pt") + "prompt.safetensors"
+
+
+class CloneNotMigratedError(ValueError):
+    """A stored clone is still the pickle an older version wrote, which this server does not read."""
+
+    def __init__(self, clone_id: str):
+        super().__init__(
+            f"Voice clone {clone_id} is stored in the old pickled format, which is no longer read. "
+            "Run migrate_clones.py (docs/voice-cloning.md#migrate-stored-clones)"
+        )
+
+
+def _clone_stored(clone_key: str) -> bool:
+    """Whether a clone is stored, migrated or not."""
+    return _storage.exists(_prompt_object(clone_key)) or _storage.exists(clone_key)
+
+
 def _load_clone(clone_id: str):
     """Load a stored Miso clone {ref_audio, ref_text, speaker} by its key."""
     key = _clone_prompt_key(clone_id)
@@ -1142,24 +1161,20 @@ def _load_clone(clone_id: str):
         _clone_cache.move_to_end(key)
         return _clone_cache[key]
 
-    import torch
-
     try:
-        raw = _storage.get(key)
+        raw = _storage.get(_prompt_object(key))
     except Exception as exc:
+        unmigrated = False
+        with contextlib.suppress(Exception):  # storage that can't answer is reported as the get's failure
+            unmigrated = _storage.exists(key)
+        if unmigrated:
+            logger.error("clone_not_migrated", clone_id=clone_id)
+            raise CloneNotMigratedError(clone_id) from exc
         raise ValueError(f"Voice clone not found: {clone_id}") from exc
-    # weights_only=True: the prompt is tensors + str/int, so never run the full
-    # pickle unpickler on stored bytes (that would be code execution).
     try:
-        prompt = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
-    except Exception as exc:
-        raise ValueError(f"Invalid or untrusted voice clone: {clone_id}") from exc
-    if not (isinstance(prompt, dict) and torch.is_tensor(prompt.get("ref_audio"))):
-        raise ValueError(f"Voice clone is malformed (no ref_audio tensor): {clone_id}")
-    if not isinstance(prompt.get("ref_text", ""), str):
-        raise ValueError(f"Voice clone is malformed (ref_text): {clone_id}")
-    if not isinstance(prompt.get("speaker", 0), int):
-        raise ValueError(f"Voice clone is malformed (speaker): {clone_id}")
+        prompt = _prompt_from_safetensors(raw)
+    except ValueError as exc:
+        raise ValueError(f"Voice clone is malformed: {clone_id} ({exc})") from exc
 
     _clone_cache[key] = prompt
     if len(_clone_cache) > _CLONE_CACHE_MAX:
@@ -1283,10 +1298,10 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
 
 
 def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, prompt: dict) -> None:
-    """Write ``meta.json`` and ``prompt.pt`` and update ``_clone_cache``. Hold ``_clone_write_lock(companion_id)``.
+    """Write ``meta.json`` and ``prompt.safetensors`` and update ``_clone_cache``. Hold ``_clone_write_lock(companion_id)``.
 
-    ``meta.json`` is written before ``prompt.pt`` so a failed write can never commit ``prompt.pt`` without its
-    owner record. If ``meta.json`` fails, ``prompt.pt`` and ``_clone_cache`` are untouched. If ``prompt.pt``
+    ``meta.json`` is written before the prompt so a failed write can never commit a prompt without its
+    owner record. If ``meta.json`` fails, the prompt and ``_clone_cache`` are untouched. If the prompt
     fails, ``meta.json`` is restored to its previous bytes (or deleted when there were none) and ``_clone_cache``
     is evicted so it cannot hold a stale prompt.
     """
@@ -1295,7 +1310,7 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
 
     _storage.put(meta_key, json.dumps(meta).encode("utf-8"), "application/json")
     try:
-        _storage.put(s3_key, prompt_bytes, "application/octet-stream")
+        _storage.put(_prompt_object(s3_key), prompt_bytes, "application/octet-stream")
     except Exception:
         _clone_cache.pop(s3_key, None)
         try:
@@ -2941,7 +2956,7 @@ async def clone_voice(
 
     Clips are standardised (mono → 24 kHz → high-pass → VAD trim → loudness),
     concatenated (capped at MISO_REF_MAX_SECONDS) and stored with their
-    transcript + speaker as `voice_clones/{companion_id}/prompt.pt`, plus a
+    transcript + speaker as `voice_clones/{companion_id}/prompt.safetensors`, plus a
     `meta.json` sidecar — the same layout the XTTS sidecar uses, so /clones,
     download and import are unchanged. `reference_text` is the transcript of the
     reference audio; if empty and MISO_STT_URL is set, each stored clip is
@@ -3078,8 +3093,7 @@ async def clone_voice(
         "sample_rate": SAMPLE_RATE,
         "engine": "miso",
     }
-    buf = io.BytesIO()
-    torch.save(prompt, buf)
+    prompt_bytes = _prompt_to_safetensors(prompt)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
     meta = {
         "voice_clone_id": s3_key,
@@ -3106,7 +3120,7 @@ async def clone_voice(
                 return False  # another consumer's clone: never overwritten, never taken over
             # Re-cloning overwrites meta.json; keep any pinned temperature/top-k.
             meta.update(_sampling_meta_fields(_load_clone_meta(s3_key)))
-            _store_clone_objects(companion_id, s3_key, buf.getvalue(), meta, prompt)
+            _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, prompt)
             return True
 
     if not await asyncio.to_thread(_store):
@@ -3132,7 +3146,7 @@ def _list_clones() -> list[dict]:
             meta = json.loads(_storage.get(key).decode("utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError("meta.json is not an object")
-            # The listing takes no token. This server keeps a clone's transcript in prompt.pt, which only its owner
+            # The listing takes no token. This server keeps a clone's transcript in its prompt, which only its owner
             # reads, but a meta.json written by something older (or by hand) may carry one.
             clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
         except Exception as exc:
@@ -3170,7 +3184,7 @@ def _resolve_clone_companion_id(companion_id: str) -> Optional[str]:
         return None
 
     def _stored(cid: str) -> bool:
-        return _is_valid_companion_id(cid) and _storage.exists(f"voice_clones/{cid}/prompt.pt")
+        return _is_valid_companion_id(cid) and _clone_stored(f"voice_clones/{cid}/prompt.pt")
 
     if raw.startswith("voice_clones/"):
         # Accept only `voice_clones/{id}` or `voice_clones/{id}/prompt.pt` for an
@@ -3239,7 +3253,7 @@ def _delete_clone(companion_id: str, consumer: str | None = None) -> bool:
 def _delete_clone_objects(cid: str) -> bool:
     """Delete every object of a clone. Hold ``_clone_write_lock(cid)``.
 
-    ``prompt.pt`` goes first and ``meta.json`` last, and ``meta.json`` stays if anything else could not be deleted:
+    The prompt goes first and ``meta.json`` last, and ``meta.json`` stays if anything else could not be deleted:
     it holds the owner, and a prompt left behind without it would be an unowned clone, open to every caller. A
     delete that fails raises (the route answers 500), so a clone that is still partly stored is never reported as
     deleted; the next delete finishes it. The cache entry goes either way."""
@@ -3249,7 +3263,7 @@ def _delete_clone_objects(cid: str) -> bool:
         return False
 
     prompt_key, meta_key = _clone_prompt_key(cid), f"{prefix}meta.json"
-    keys.sort(key=lambda k: (k == meta_key, k != prompt_key, k))
+    keys.sort(key=lambda k: (k == meta_key, k not in (_prompt_object(prompt_key), prompt_key), k))
     removed = 0
     failed: list[str] = []
     try:
@@ -3293,7 +3307,11 @@ async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_
 # tensor bytes, so parsing one never runs code. A legacy prompt.pt (a torch pickle)
 # in an uploaded archive is refused: torch.load(weights_only=True) on untrusted
 # bytes is CVE-2025-32434 on torch 2.4, and later torch releases keep finding
-# unpickler bypasses. Stored clones stay prompt.pt: this server wrote them.
+# unpickler bypasses.
+#
+# A stored clone is the same prompt.safetensors, beside its meta.json, so this server has no unpickler to reach
+# (ADR 0012). voice_clones/<id>/prompt.pt is still the clone's public voice_clone_id, but an object at that key is a
+# pickle an older version wrote: never read here, only converted by migrate_clones.py.
 _ARCHIVE_PROMPT = "prompt.safetensors"
 _LEGACY_ARCHIVE_PROMPT = "prompt.pt"
 _ARCHIVE_FORMAT = "miso-clone"
@@ -3302,7 +3320,7 @@ _ARCHIVE_INT_RE = re.compile(r"-?[0-9]{1,9}")
 
 
 def _prompt_to_safetensors(prompt: dict) -> bytes:
-    """Serialise a validated clone prompt as the archive's prompt.safetensors."""
+    """Serialise a validated clone prompt as prompt.safetensors, stored and archived alike."""
     import torch
     from safetensors.torch import save
 
@@ -3347,7 +3365,7 @@ def _archive_int(metadata: dict, field: str, default: int) -> int:
 
 
 def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
-    """Parse and validate an uploaded prompt.safetensors into a clone prompt.
+    """Parse and validate a prompt.safetensors, uploaded or stored, into a clone prompt.
 
     Only safetensors' own parser touches the bytes: no pickle, no torch.load."""
     import torch
@@ -3393,13 +3411,12 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
 def _build_clone_zip(companion_id: str) -> bytes:
     """Bundle a stored clone as prompt.safetensors (+ meta.json).
 
-    The stored prompt.pt was written by this server and loads through
-    _load_clone; legacy and new clones alike leave as safetensors."""
+    The stored prompt is read and validated through _load_clone."""
     if not _is_valid_companion_id(companion_id):
         raise ValueError(f"Invalid voice clone id: {companion_id!r}")
     prompt_key = f"voice_clones/{companion_id}/prompt.pt"
     meta_key = f"voice_clones/{companion_id}/meta.json"
-    if not _storage.exists(prompt_key):
+    if not _clone_stored(prompt_key):
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
     prompt_bytes = _prompt_to_safetensors(_load_clone(companion_id))
     meta_bytes = _storage.get(meta_key) if _storage.exists(meta_key) else None
@@ -3463,8 +3480,6 @@ def _import_clone(
     another consumer owns it (``CloneOwnedByOtherError``, whatever ``replace`` says). An archive holding
     only a legacy prompt.pt is refused unread: uploaded bytes never reach
     torch.load or any other unpickler."""
-    import torch
-
     try:
         z = zipfile.ZipFile(io.BytesIO(zip_bytes))
     except Exception as exc:  # not a zip, or one this build can't read (a newer zip version): the archive's fault
@@ -3538,9 +3553,8 @@ def _import_clone(
     companion_id = companion_id[:64].strip("-") or f"voice-{int(time.time())}"
     if not _is_valid_companion_id(companion_id):
         raise ValueError(f"Invalid companion_id: {companion_id!r}")
-    # Stored clones stay prompt.pt, re-serialised here from the validated tensors.
-    buf = io.BytesIO()
-    torch.save(prompt, buf)
+    # Re-serialised from the validated tensors, so the stored prompt holds only what validation passed.
+    prompt_bytes = _prompt_to_safetensors(prompt)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
     meta = {
         "voice_clone_id": s3_key,
@@ -3558,9 +3572,9 @@ def _import_clone(
     with _clone_write_lock(companion_id):
         if _owned_by_another(companion_id, owner):
             raise CloneOwnedByOtherError(f"Voice clone not found: {companion_id}")
-        if not replace and _storage.exists(s3_key):
+        if not replace and _clone_stored(s3_key):
             raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
-        _store_clone_objects(companion_id, s3_key, buf.getvalue(), meta, prompt)
+        _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, prompt)
     logger.info("voice_imported", companion_id=companion_id, s3_key=s3_key)
     return {**meta, "duration": meta["total_seconds"]}
 

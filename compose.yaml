@@ -30,7 +30,7 @@ x-gpu: &gpu
             capabilities: [gpu]
 
 # One S3 endpoint, but a bucket per engine: every engine stores a clone at
-# voice_clones/<companion_id>/prompt.pt, and the three prompt.pt formats differ, so a
+# voice_clones/<companion_id>/prompt.safetensors, and the three formats differ, so a
 # shared bucket would let a clone on one engine overwrite another's.
 x-s3: &s3
   S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}

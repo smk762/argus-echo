@@ -163,11 +163,11 @@ credentials have no default: the server refuses to start without both.
 | `S3_PUBLIC_URL` | `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` | Public base for returned `audio_url`s: `<S3_PUBLIC_URL>/<key>`. Only `generated/voice/` must be readable there; keep `voice_clones/` private (see below). Set it when clients reach the store by another address than the engine does. Must be an http(s) URL, or the engine refuses to start |
 
 Both backends use the same keys: `generated/voice/<uuid>.wav` for synthesis
-output and `voice_clones/<companion_id>/{prompt.pt,meta.json}` for clones.
+output and `voice_clones/<companion_id>/{prompt.safetensors,meta.json}` for clones.
 Generated WAVs are never deleted by the server.
 
 Make only `generated/voice/` public. Clone objects are a speaker's voice identity
-(`prompt.pt` is a PyTorch artifact) and must never be readable without auth: the
+(the prompt holds the reference audio and transcript) and must never be readable without auth: the
 engine never puts them in a URL and serves them only through the authenticated
 `/clones/{id}/download`, so give anonymous readers no access to `voice_clones/`. A bucket
 policy that does this (MinIO and AWS S3 alike; replace `voice` with `S3_BUCKET_NAME`):
