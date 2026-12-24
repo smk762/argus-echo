@@ -73,7 +73,7 @@ and consent in depth; this page is what each engine does with what you send.
 ### Migrate stored clones
 
 Versions up to 0.4 stored each clone's prompt as `prompt.pt`, a pickle. Miso, XTTS and Qwen no longer read one
-([ADR 0012](adr/0012-stored-clones-are-safetensors-and-no-server-unpickles.md)): speaking in or downloading such a clone
+([ADR 0013](adr/0013-stored-clones-are-safetensors-and-no-server-unpickles.md)): speaking in or downloading such a clone
 answers `422` until it is converted. Do this once per engine, after pulling the new image:
 
 ```bash
