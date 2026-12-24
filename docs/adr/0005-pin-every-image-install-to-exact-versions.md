@@ -51,7 +51,7 @@ fixed stack, so it raised this in its review of #30 (#32).
   and 2.9.1 in Miso's `uv.lock` (ADR 0004, #42). Moving them means a newer CUDA index and coqui-tts, qwen-tts and Miso
   (moshi, torchtune) re-verified on a GPU against #30's measurement, so it isn't a constraints-file edit alone. The
   exposed surface is what the engines still pass to `torch.load`: model checkpoints from their weights source. No clone
-  reaches an unpickler, uploaded (ADR 0004) or stored (ADR 0012), except once, in the migration command an operator
+  reaches an unpickler, uploaded (ADR 0004) or stored (ADR 0013), except once, in the migration command an operator
   runs, so using the advisory takes write access to an engine's weights, or to its bucket before that migration.
 - Gap: the rule covers the XTTS, Qwen and Miso images only. Whisper pins its main libraries directly (#32), and the
   Grok, Whisper and Wyoming images aren't under the test.
