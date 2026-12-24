@@ -2085,6 +2085,21 @@ def test_the_miso_cpu_idle_docs_keep_the_never_unload_sentinel() -> None:
     assert "-1" in text and "never unloads" in text, text
 
 
+def test_the_miso_cpu_idle_docs_qualify_the_added_together_sum() -> None:
+    """-1 (any negative) means never: plain addition read GPU=-1 with CPU=300 as a real 299 s idle
+    timeout, so an operator on a CPU-only host could not get the never-unload behaviour it asks for."""
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
+    assert paragraph, "miso-config.md has no CPU-only idle paragraph"
+    text = paragraph.group(0)
+    assert "negative" in text, text
+    assert re.search(r"[^.\n]*never unloads[^.\n]*", text), text
+    # The sum is stated only for values that are not negative, so -1 can't be read as part of it.
+    sum_sentence = re.search(r"[^.\n]*added together[^.\n]*", text)
+    assert sum_sentence, text
+    assert "0" in sum_sentence.group(0), sum_sentence.group(0)
+
+
 def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> None:
     doc = (ROOT / "docs" / "miso-api.md").read_text()
     section = re.search(r"^## POST /clone-voice\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
