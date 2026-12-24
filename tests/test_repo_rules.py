@@ -1033,12 +1033,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
     if name != "bearer":
         return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
     return any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -1075,6 +1080,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
@@ -1701,3 +1712,30 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
     assert len(publishes) == 2
     for step in publishes:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
+
+
+def _vram_shortfalls(manifest: str) -> list[str]:
+    """Residents whose ``vram_mb`` isn't above a ``measured peak N GB`` in the comment before them. The unit is
+    ambiguous there, so N is read as GiB, the larger of the two."""
+    short: list[str] = []
+    peaks: list[float] = []
+    name = ""
+    for line in manifest.splitlines():
+        if line.lstrip().startswith("#"):
+            peaks += [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+        elif match := re.match(r"\s*- name:\s*(\S+)", line):
+            name = match[1]
+        elif match := re.match(r"\s*vram_mb:\s*(\d+)", line):
+            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in peaks if int(match[1]) <= peak]
+            peaks = []
+    return short
+
+
+def test_vram_budgets_are_above_their_measured_peak() -> None:
+    # iris places by vram_mb: a budget at or under what the engine was seen to use over-commits the card.
+    entry = "  # measured peak 18.1 GB of device memory\n  - name: miso\n    vram_mb: {}\n"
+    assert _vram_shortfalls(entry.format(18500)) == ["miso: 18500 MiB <= 18534 MiB"]
+    assert _vram_shortfalls(entry.format(18700)) == []
+    manifest = (ROOT / "gpu-tenant.yaml").read_text()
+    assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
+    assert _vram_shortfalls(manifest) == []
