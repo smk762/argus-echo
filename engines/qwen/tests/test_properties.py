@@ -175,6 +175,23 @@ def _assert_is_a_qwen_prompt(items) -> None:
     assert item.ref_text
 
 
+def test_prompt_assertion_checks_every_embedding_value():
+    spk = FakeTensor((2,), values=np.array([0.0, np.nan], np.float32))
+    item = FakeItem(None, spk, True, False)
+
+    with pytest.raises(AssertionError):
+        _assert_is_a_qwen_prompt([item])
+
+
+def test_prompt_assertion_checks_every_code_frame():
+    spk = FakeTensor((2,), values=np.array([0.0, 1.0], np.float32))
+    code = FakeTensor((2, 16), floating=False, values=np.array([[0] * 16, [2048] * 16], np.int64))
+    item = FakeItem(code, spk, False, True, "reference")
+
+    with pytest.raises(AssertionError):
+        _assert_is_a_qwen_prompt([item])
+
+
 @shared_fixture
 @given(data=st.one_of(prompt_files(), malformed_prompts()))
 @example(data=struct.pack("<Q", 5000) + b"[" * 5000)  # a header nested past the JSON parser's recursion limit
