@@ -1,7 +1,7 @@
 """Clone management (/clones, download, delete, import), /clone-voice's meta.json and upload cap,
 the prompt.pt validation, and /analyze-clips.
 
-torch is stubbed: its load/save become pickle, and tensors are FakeTensor, so _load_prompt and
+torch is stubbed: its load/save become JSON, and tensors are FakeTensor, so _load_prompt and
 _validate_prompt run for real against a stand-in VoiceClonePromptItem. S3 is an in-memory fake.
 """
 
@@ -11,7 +11,6 @@ import datetime
 import io
 import json
 import os
-import pickle
 import sys
 import types
 import unittest
@@ -91,20 +90,56 @@ def xvec_item():
     return FakeItem(None, FakeTensor((1024,)), True, False, None)
 
 
+def _encode_fake(obj):
+    if isinstance(obj, FakeTensor):
+        return {
+            "__fake__": "tensor",
+            "shape": list(obj.shape),
+            "floating": bool(obj.floating),
+            "dtype": obj.dtype,
+            "values": obj.values,
+        }
+    if isinstance(obj, FakeItem):
+        return {
+            "__fake__": "item",
+            "ref_code": obj.ref_code,
+            "ref_spk_embedding": obj.ref_spk_embedding,
+            "x_vector_only_mode": obj.x_vector_only_mode,
+            "icl_mode": obj.icl_mode,
+            "ref_text": obj.ref_text,
+        }
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    raise TypeError(f"cannot serialize {type(obj).__name__}")
+
+
+def _decode_fake(d: dict):
+    tag = d.get("__fake__")
+    if tag == "tensor":
+        return FakeTensor(d["shape"], floating=d["floating"], dtype=d["dtype"], values=d["values"])
+    if tag == "item":
+        return FakeItem(
+            ref_code=d["ref_code"],
+            ref_spk_embedding=d["ref_spk_embedding"],
+            x_vector_only_mode=d["x_vector_only_mode"],
+            icl_mode=d["icl_mode"],
+            ref_text=d["ref_text"],
+        )
+    return d
+
+
 def _fake_load(buf, map_location=None, weights_only=False):
     assert weights_only, "prompt.pt must be loaded with weights_only=True"
     data = buf.read()
     if not data.startswith(b"PT"):
         raise RuntimeError("not a torch archive")
-    return pickle.loads(
-        data[2:]
-    )  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
+    return json.loads(data[2:].decode("utf-8"), object_hook=_decode_fake)
 
 
 def _fake_save(obj, buf):
-    buf.write(
-        b"PT" + pickle.dumps(obj)
-    )  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
+    buf.write(b"PT" + json.dumps(obj, default=_encode_fake).encode("utf-8"))
 
 
 def saved(obj) -> bytes:
@@ -237,6 +272,23 @@ class LoadPromptTests(_Base):
             self.assertIsInstance(out[0], FakeItem)
             self.assertEqual(out[0].icl_mode, items[0].icl_mode)
             self.assertEqual(out[0].ref_text, items[0].ref_text)
+
+    def test_fake_torch_stub_uses_json_not_pickle(self):
+        """The torch.load/save test stub serializes as JSON and never calls pickle."""
+        item = icl_item("hello")
+        item.ref_code = FakeTensor((2, 16), floating=False, values=[0] * 16 + [2047] * 16)
+        with (
+            mock.patch("pickle.dumps", side_effect=AssertionError("pickle.dumps must not be called")),
+            mock.patch("pickle.loads", side_effect=AssertionError("pickle.loads must not be called")),
+        ):
+            blob = saved([item])
+            self.assertTrue(blob.startswith(b"PT"))
+            self.assertIsInstance(json.loads(blob[2:].decode("utf-8")), list)
+            loaded = tts_server._load_prompt(blob)
+        self.assertEqual(loaded, [item])
+        for pickle_payload in (b"PT\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00\x8c\x01x\x94.", b"PTVhello\n."):
+            with self.assertRaises(ValueError):
+                _fake_load(io.BytesIO(pickle_payload), weights_only=True)
 
     def test_accepts_codes_at_both_ends_of_the_codebook(self):
         item = icl_item()
@@ -1261,6 +1313,81 @@ class OwnerTests(_Base):
             data={"companion_id": cid, "reference_text": "the transcript", "replace": str(replace).lower()},
             headers=self.auth(token),
         )
+
+    def speak(self, path, token, clone_id="voice_clones/alice/prompt.pt"):
+        r = self.client.post(path, json={"text": "Hello.", "voice_clone_id": clone_id}, headers=self.auth(token))
+        self.assertEqual(r.status_code, 422, r.text)
+        return r.json()["error"]
+
+    def test_only_the_owner_synthesises_in_an_owned_clones_voice(self):
+        self.own("alice")
+        self.own("bob", "-")
+        base = tts_server._mgr._base_model
+        # Synthesis that gets past the clone stops here, with a text of its own.
+        base.generate_voice_clone.side_effect = tts_server.RequestRefused("reached generation")
+        refused = "Voice clone prompt not found: voice_clones/alice/prompt.pt"
+        for path in ("/synthesise", "/synthesise/stream"):
+            with self.subTest(path=path):
+                tts_server._clone_cache.clear()
+                base.generate_voice_clone.reset_mock()
+                for token in (None, COMPOSER, "not-a-token-0123456789"):
+                    self.assertEqual(self.speak(path, token), refused)
+                missing = "voice_clones/nobody/prompt.pt"
+                self.assertEqual(self.speak(path, None, missing), f"Voice clone prompt not found: {missing}")
+                base.generate_voice_clone.assert_not_called()
+                self.assertEqual(self.speak(path, MASK), "reached generation")
+                # Cached by its owner's request, it is still the owner's alone.
+                self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+                self.assertEqual(self.speak(path, COMPOSER), refused)
+                self.assertEqual(self.speak(path, None, "voice_clones/bob/prompt.pt"), "reached generation")
+
+    def test_corrupt_meta_is_not_read_as_no_owner(self):
+        self.own("alice")
+        for bad in (b"{truncated", b"\xff\xfe", b"[]", b"null"):
+            self.s3.objects["voice_clones/alice/meta.json"] = bad
+            with self.subTest(meta=bad), self.assertRaises(RuntimeError):
+                tts_server._load_clone_for("voice_clones/alice/prompt.pt", None)
+
+    def test_a_half_deleted_clone_keeps_its_owner(self):
+        self.own("alice")
+        prompt = next(k for k in self.s3.objects if k.startswith("voice_clones/alice/prompt."))
+        self.s3.refuse_delete.add(prompt)
+        with self.assertRaisesRegex(RuntimeError, "records the owner"):
+            tts_server._delete_clone("alice")
+        self.assertTrue(tts_server._owned_by_another("alice", None))
+        self.s3.refuse_delete.clear()
+        self.assertEqual(tts_server._delete_clone("alice"), 2)
+
+    def test_only_a_clones_own_key_is_a_voice_clone_id(self):
+        # Any other spelling would be looked up without knowing whose clone it is.
+        self.own("alice")
+        prompt = self.s3.objects["voice_clones/alice/prompt.pt"]
+        for key in (
+            "voice_clones//alice/prompt.pt",
+            "/voice_clones/alice/prompt.pt",
+            "alice",
+            "voice_clones/alice/prompt.pt\n",
+        ):
+            self.s3.objects[key] = prompt
+            for consumer in (None, "argus-mask"):
+                with self.assertRaisesRegex(tts_server.RequestRefused, "not found", msg=repr(key)):
+                    tts_server._load_clone_for(key, consumer)
+
+    def test_the_owner_check_and_the_load_hold_the_clones_lock(self):
+        self.own("alice")
+        lock = tts_server._clone_lock("alice")  # kept referenced: the registry is weak
+        held = []
+        with contextlib.ExitStack() as stack:
+            for name in ("_owned_by_another", "_get_clone_prompt"):
+                real = getattr(tts_server, name)
+
+                def recording(*args, real=real):
+                    held.append(lock.locked())
+                    return real(*args)
+
+                stack.enter_context(mock.patch.object(tts_server, name, recording))
+            tts_server._load_clone_for("voice_clones/alice/prompt.pt", "argus-mask")
+        self.assertEqual(held, [True, True])
 
     def test_another_consumer_gets_404_and_changes_nothing(self):
         self.own("alice")

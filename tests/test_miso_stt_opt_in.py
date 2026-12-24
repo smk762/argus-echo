@@ -7,6 +7,7 @@ name into MISO_STT_URL). Voice clips are personal data; that fallback is not con
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
@@ -74,12 +75,177 @@ def test_a_malformed_explicit_url_is_still_refused(monkeypatch: pytest.MonkeyPat
     assert "whisper:8031" not in str(raised.value)
 
 
-def test_compose_does_not_copy_the_suite_whisper_url_into_miso_stt_url() -> None:
-    for line in (ROOT / "compose.yaml").read_text().splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#") or "MISO_STT_URL:" not in line:
+# Compose accepts MISO_STT_URL as a mapping (`KEY: value`, including a value on the next indented
+# line or a block scalar) or a list item (`- KEY=value`, quoted or not). Searching for the literal
+# `MISO_STT_URL:` skips the list form, and a same-line check never sees a value that is not on the
+# key's line, so both can copy ARGUS_WHISPER_URL and still pass.
+_MISO_STT_KEY = re.compile(r"(?<![A-Za-z0-9_])MISO_STT_URL\s*([:=])\s*")
+_BLOCK_HEADER = re.compile(r"[|>][+-]?\d*[+-]?")
+_SUITE_WHISPER = "ARGUS_WHISPER_URL"
+
+
+def _without_comment(line: str) -> str:
+    """*line* with an unquoted trailing comment removed."""
+    out: list[str] = []
+    quote: str | None = None
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = None
+            out.append(char)
             continue
-        assert "ARGUS_WHISPER_URL" not in line, line
+        if char in {"'", '"'}:
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1].isspace()):
+            break
+        out.append(char)
+    return "".join(out).rstrip()
+
+
+def _value_continues(separator: str, rest: str) -> bool:
+    """True when a `:` assignment's scalar is not finished on the key's line."""
+    if separator != ":":
+        return False
+    rest = rest.strip()
+    if not rest or _BLOCK_HEADER.fullmatch(rest):
+        return True
+    quote = rest[0]
+    return quote in {'"', "'"} and rest.count(quote) % 2 == 1
+
+
+def _miso_stt_values(text: str) -> list[tuple[int, str]]:
+    """Every MISO_STT_URL assignment as (line number, value), comments stripped.
+
+    Mapping, list and flow forms count. A colon key with no same-line scalar takes the following
+    more-indented lines, which is where Compose puts a folded or block value.
+    """
+    lines = text.splitlines()
+    found: list[tuple[int, str]] = []
+    for index, raw in enumerate(lines):
+        code = _without_comment(raw)
+        for match in _MISO_STT_KEY.finditer(code):
+            rest = code[match.end() :]
+            if not _value_continues(match.group(1), rest):
+                found.append((index + 1, rest.strip()))
+                continue
+            key_column = match.start()
+            same_line = rest.strip()
+            parts = [] if not same_line or _BLOCK_HEADER.fullmatch(same_line) else [same_line]
+            for nxt in lines[index + 1 :]:
+                if not nxt.strip():
+                    continue
+                nxt_code = _without_comment(nxt)
+                if not nxt_code.strip():
+                    continue
+                if len(nxt) - len(nxt.lstrip(" \t")) <= key_column:
+                    break
+                parts.append(nxt_code.strip())
+            found.append((index + 1, "\n".join(parts)))
+    return found
+
+
+def _miso_stt_whisper_copies(text: str) -> list[str]:
+    return [
+        f"line {number}: MISO_STT_URL references {_SUITE_WHISPER} ({value!r})"
+        for number, value in _miso_stt_values(text)
+        if _SUITE_WHISPER in value
+    ]
+
+
+def _assert_no_whisper_copy(text: str) -> None:
+    copies = _miso_stt_whisper_copies(text)
+    assert not copies, f"MISO_STT_URL must not reference {_SUITE_WHISPER}: {copies}"
+
+
+def test_compose_does_not_copy_the_suite_whisper_url_into_miso_stt_url() -> None:
+    _assert_no_whisper_copy((ROOT / "compose.yaml").read_text())
+
+
+# Forms the colon-only line filter skipped (`MISO_STT_URL:` not on the line that carries the value),
+# plus the mapping form it did see. Each must fail the guard.
+_BAD_MISO_STT_COMPOSE = (
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      - MISO_STT_URL=${ARGUS_WHISPER_URL}\n",
+        id="list-equals",
+    ),
+    pytest.param(
+        'services:\n  miso:\n    environment:\n      - "MISO_STT_URL=${ARGUS_WHISPER_URL}"\n',
+        id="list-quoted",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      - MISO_STT_URL = ${ARGUS_WHISPER_URL}\n",
+        id="list-equals-spaced",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      - MISO_STT_URL=${ARGUS_WHISPER_URL:-http://whisper:8031}\n",
+        id="list-default",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL: ${ARGUS_WHISPER_URL}\n",
+        id="mapping",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL : ${ARGUS_WHISPER_URL}\n",
+        id="mapping-space-before-colon",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL:\n        ${ARGUS_WHISPER_URL}\n",
+        id="value-on-next-line",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL: |\n        ${ARGUS_WHISPER_URL}\n",
+        id="block-scalar",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment: {MISO_STT_URL: ${ARGUS_WHISPER_URL}}\n",
+        id="flow-mapping",
+    ),
+    pytest.param(
+        'services:\n  miso:\n    environment: ["MISO_STT_URL=${ARGUS_WHISPER_URL}"]\n',
+        id="flow-list",
+    ),
+)
+
+
+@pytest.fixture(params=_BAD_MISO_STT_COMPOSE)
+def compose_that_copies_suite_whisper(request: pytest.FixtureRequest) -> str:
+    """A compose document that copies the suite Whisper URL into MISO_STT_URL."""
+    return request.param
+
+
+def test_guard_fails_when_miso_stt_url_copies_suite_whisper(compose_that_copies_suite_whisper: str) -> None:
+    with pytest.raises(AssertionError, match="ARGUS_WHISPER_URL"):
+        _assert_no_whisper_copy(compose_that_copies_suite_whisper)
+
+
+def test_legacy_line_filter_misses_list_form_and_a_following_line() -> None:
+    """The old `MISO_STT_URL:` line filter stays green on the two forms this guard used to skip."""
+    missed = (
+        "services:\n  miso:\n    environment:\n      - MISO_STT_URL=${ARGUS_WHISPER_URL}\n",
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL:\n        ${ARGUS_WHISPER_URL}\n",
+    )
+    for text in missed:
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") or "MISO_STT_URL:" not in line:
+                continue
+            assert "ARGUS_WHISPER_URL" not in line, line
+        with pytest.raises(AssertionError, match="ARGUS_WHISPER_URL"):
+            _assert_no_whisper_copy(text)
+
+
+def test_an_explicit_or_unset_miso_stt_url_is_not_a_whisper_copy() -> None:
+    for text in (
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL:\n      MISO_STT_TIMEOUT_S: 60\n",
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL: http://whisper:8031\n",
+        "services:\n  miso:\n    environment:\n      - MISO_STT_URL\n",
+        "services:\n  miso:\n    environment:\n      - MISO_STT_URL=http://own:1\n",
+        "services:\n  miso:\n    environment:\n      STT_URL: ${ARGUS_WHISPER_URL}\n",
+        "services:\n  miso:\n    environment:\n      # MISO_STT_URL: ${ARGUS_WHISPER_URL}\n      MISO_STT_URL:\n",
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL: http://own:1  # not ARGUS_WHISPER_URL\n",
+        "services:\n  miso:\n    environment:\n      MISO_STT_URL:\n        # ARGUS_WHISPER_URL is not consent\n      OTHER: 1\n",
+    ):
+        _assert_no_whisper_copy(text)
 
 
 def test_miso_resolves_stt_through_the_opt_in_and_shows_it() -> None:

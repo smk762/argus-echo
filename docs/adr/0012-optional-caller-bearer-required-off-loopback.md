@@ -41,8 +41,13 @@ beside them.
 
 - `ECHO_API_TOKEN` is an optional caller bearer, checked with argus-cortex `check_bearer`. Reads pass.
   `/admin/*`, the clone routes and Grok's synthesis keep their own tokens.
-- With the token unset, gated writes stay open when `ARGUS_PUBLISHED_BIND` (compose's `ECHO_BIND`) is loopback,
-  and answer `503` otherwise. A set token is required on loopback too.
+- On Miso, XTTS and Qwen, a named consumer's `ECHO_CLONE_TOKENS` bearer also satisfies the caller gate, so a
+  caller speaking in an owned clone (which requires its owner's consumer token on the same `Authorization`
+  header) can authenticate off loopback or when `ECHO_API_TOKEN` is set. `ECHO_API_TOKEN` never satisfies
+  clone ownership.
+- With `ECHO_API_TOKEN` unset, gated writes stay open when `ARGUS_PUBLISHED_BIND` (compose's `ECHO_BIND`) is
+  loopback, and close off loopback (`503` while no token is configured; `401` once `ECHO_API_TOKEN` or, on
+  Miso/XTTS/Qwen, `ECHO_CLONE_TOKENS` is set). A set `ECHO_API_TOKEN` is required on loopback too.
 - Each engine carries the same copied guard; `tests/test_repo_rules.py` keeps the copies aligned.
   Each engine's `test_caller_auth.py` enforces the bind and token cases.
 

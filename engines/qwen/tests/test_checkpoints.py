@@ -472,7 +472,7 @@ class FingerprintTests(CheckpointTestCase):
     def test_each_request_reports_the_slot_that_spoke_it(self):
         _write_model(self.root / "voice", weights=b"fine-tuned")
         models = self.load("voice").json()["weights"]["models"]
-        with mock.patch.object(tts_server, "_get_clone_prompt", lambda clone_id: ["prompt"]):
+        with mock.patch.object(tts_server, "_load_clone_for", lambda clone_id, consumer: ["prompt"]):
             cases = {
                 "custom_voice": [{"speaker": "ryan"}, {"speaker": "ryan", "voice_description": "a calm voice"}],
                 "base": [{"voice_clone_id": "voice_clones/x/prompt.pt"}],
@@ -505,7 +505,7 @@ class FingerprintTests(CheckpointTestCase):
         self.assertEqual(r.headers["x-echo-model"], "custom_voice")
         self.assertEqual(r.headers["x-echo-checkpoint"], "forge/run%207")
         self.assertEqual(r.headers["x-echo-weights"], models["custom_voice"]["fingerprint"])
-        with mock.patch.object(tts_server, "_get_clone_prompt", lambda clone_id: ["prompt"]):
+        with mock.patch.object(tts_server, "_load_clone_for", lambda clone_id, consumer: ["prompt"]):
             r = self.client.post(
                 "/synthesise/stream", json={"text": "hi", "voice_clone_id": "voice_clones/x/prompt.pt"}
             )
@@ -522,7 +522,7 @@ class FingerprintTests(CheckpointTestCase):
             "voice_clone_id": "voice_clones/x/prompt.pt",
             "voice_description": "a calm voice",
         }
-        with mock.patch.object(tts_server, "_get_clone_prompt", lambda clone_id: ["prompt"]):
+        with mock.patch.object(tts_server, "_load_clone_for", lambda clone_id, consumer: ["prompt"]):
             r = self.client.post("/synthesise/stream", json=body)
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.headers["x-echo-model"], "base")

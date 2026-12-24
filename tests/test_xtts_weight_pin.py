@@ -15,8 +15,24 @@ WEIGHTS = ("config.json", "model.pth", "vocab.json", "speakers_xtts.pth")
 
 
 def _instructions(dockerfile: str) -> list[str]:
-    joined = re.sub(r"\s*\\\n\s*", " ", dockerfile)
-    return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
+    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
+    return [line.strip() for line in joined.splitlines() if line.strip()]
+
+
+def _bake_checks_weights(run: str) -> bool:
+    """The bake RUN downloads one revision, then runs the verifier so a mismatch fails the build."""
+    download = run.find("snapshot_download")
+    verify = run.find("verify_xtts_weights.py")
+    if download < 0 or verify < 0 or verify < download:
+        return False
+    invoked = re.search(r"(?:^|&&|\|\||;)\s*python\s+\S*verify_xtts_weights\.py\b", run)
+    if not invoked:
+        return False
+    after = run[invoked.end() :]
+    if re.search(r"\|\|\s*(?:true|:)\b", after):
+        return False
+    return "xtts_v2.sha256" in run and "XTTS_WEIGHTS_DIR" in run
 
 
 def _verifier():
@@ -40,14 +56,30 @@ def test_xtts_image_pins_baked_weights_by_sha256() -> None:
     bakes = [line for line in instructions if line.startswith("RUN") and "snapshot_download" in line]
     assert len(bakes) == 1, bakes
     assert "revision=" in bakes[0] and "XTTS_HF_REVISION" in bakes[0]
-    assert "verify_xtts_weights.py" in bakes[0] and "xtts_v2.sha256" in bakes[0]
-    assert "XTTS_WEIGHTS_DIR" in bakes[0]
+    assert _bake_checks_weights(bakes[0]), bakes[0]
     pinned = _verifier().parse_manifest((ENGINES / "xtts" / "xtts_v2.sha256").read_text())
     assert set(pinned) >= set(WEIGHTS)
     assert all(not re.fullmatch(r"0{64}", digest) for digest in pinned.values())
     stock = (ENGINES / "xtts" / "xtts_server.py").read_text().split("def _stock_paths", 1)[1].split("\n    def ", 1)[0]
     assert stock.find("XTTS_WEIGHTS_DIR") != -1
     assert stock.find("XTTS_WEIGHTS_DIR") < stock.find("ModelManager")
+
+
+def test_the_weight_pin_check_requires_the_verifier_to_run_and_fail_the_build() -> None:
+    good = (
+        'RUN python -c "snapshot_download(repo, revision=rev, local_dir=dir)" '
+        '&& python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}"'
+    )
+    assert _bake_checks_weights(good)
+    mentioned = "RUN echo verify_xtts_weights.py xtts_v2.sha256 XTTS_WEIGHTS_DIR && snapshot_download(repo)"
+    assert not _bake_checks_weights(mentioned)
+    ignored = good + " || true"
+    assert not _bake_checks_weights(ignored)
+    before = (
+        'RUN python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}" '
+        '&& python -c "snapshot_download(repo, revision=rev, local_dir=dir)"'
+    )
+    assert not _bake_checks_weights(before)
 
 
 def test_the_weight_verifier_rejects_a_substituted_file(tmp_path: Path) -> None:

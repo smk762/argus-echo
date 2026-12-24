@@ -1,0 +1,61 @@
+"""/clone-voice stores a consent record id in meta.json; ECHO_REQUIRE_CONSENT=1 refuses a clone without one."""
+
+import json
+import os
+from unittest import mock
+
+import torch
+from fastapi.testclient import TestClient
+
+import miso_server as srv
+from test_clone_pipeline import SR, CloneVoiceTest, _LocalStorageCase
+
+CONSENT = "consent:" + ("ab" * 32)
+
+
+class CloneConsentTest(_LocalStorageCase):
+    def setUp(self):
+        super().setUp()
+        self.client = TestClient(srv.app)
+        CloneVoiceTest._preprocess(self, torch.full((3 * SR,), 0.25))
+
+    def clone(self, **data):
+        return self.client.post(
+            "/clone-voice",
+            files=[("audio", ("a.wav", b"clip-0", "audio/wav"))],
+            data={"companion_id": "alice", "reference_text": "hello there", **data},
+        )
+
+    def meta(self):
+        return json.loads(self.storage.get("voice_clones/alice/meta.json"))
+
+    def test_default_off_clones_without_a_consent_id(self):
+        r = self.clone()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(self.meta()["consent_id"])
+        self.assertIsNone(r.json()["consent_id"])
+
+    def test_a_consent_id_is_stored_in_meta_json(self):
+        r = self.clone(consent_id=CONSENT)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.meta()["consent_id"], CONSENT)
+        self.assertEqual(r.json()["consent_id"], CONSENT)
+
+    def test_require_consent_refuses_a_clone_without_one(self):
+        with mock.patch.dict(os.environ, {"ECHO_REQUIRE_CONSENT": "1"}):
+            r = self.clone()
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("consent_id", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+    def test_require_consent_accepts_a_clone_that_names_one(self):
+        with mock.patch.dict(os.environ, {"ECHO_REQUIRE_CONSENT": "1"}):
+            r = self.clone(consent_id=CONSENT)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.meta()["consent_id"], CONSENT)
+
+    def test_a_malformed_consent_id_is_422(self):
+        r = self.clone(consent_id="../etc/passwd")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("consent_id", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])

@@ -603,8 +603,20 @@ def _caller_token_required() -> bool:
     return bool(_caller_token()) or not _caller_bind_is_loopback()
 
 
+def _caller_consumer_tokens_configured() -> bool:
+    clone_tokens = globals().get("_clone_tokens")
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
+
+
+def _caller_matches_consumer(header: str | None) -> bool:
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
+
+
 async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ECHO_API_TOKEN when it is required."""
+    """Hold a write that is not already authenticated to ECHO_API_TOKEN (or a consumer's ECHO_CLONE_TOKENS bearer
+    on engines that define one) when it is required."""
     global _caller_token_open_logged
     if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
         return
@@ -617,12 +629,15 @@ async def _require_caller(conn: HTTPConnection) -> None:
             logger.info("caller_token_unset", routes="open because the bind is loopback")
         return
     token = _caller_token()
-    if not token:
+    if not token and not _caller_consumer_tokens_configured():
         raise StarletteHTTPException(
             status_code=503,
             detail=f"{_CALLER_TOKEN_VAR} is not configured, so this route is closed off a loopback bind",
         )
-    if not check_bearer(conn.headers.get("authorization"), token):
+    header = conn.headers.get("authorization")
+    ok_api = bool(token) and check_bearer(header, token)
+    ok_consumer = _caller_matches_consumer(header)
+    if not (ok_api or ok_consumer):
         raise StarletteHTTPException(
             status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
         )

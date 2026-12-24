@@ -10,11 +10,13 @@ The bridge is engine-agnostic: it targets whatever sidecar ``TTS_URL`` (or the
 legacy ``XTTS_URL``) points at, and the advertised program name/attribution are
 configurable, so one module powers the `wyoming-xtts`, `wyoming-miso` and `wyoming-qwen`
 services. Every engine streams float32 PCM; the rate is read from X-Sample-Rate.
-``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token (Grok needs one).
+``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token: Grok
+needs one for any voice, the other engines for a clone with an ``owner``.
 
 Voices advertised in the Wyoming `info` response:
   * one built-in studio speaker (``XTTS_DEFAULT_SPEAKER``)
-  * every stored clone from ``GET /clones`` as ``clone:<companion_id>``
+  * every stored clone from ``GET /clones`` as ``clone:<companion_id>``, except an owned one when no token is sent
+    (the engine would refuse to speak in it)
 
 When HA selects a ``clone:<id>`` voice the bridge sends ``voice_clone_id`` to
 the sidecar; any other voice name is forwarded as a built-in ``speaker``.
@@ -51,8 +53,8 @@ _LOGGER = logging.getLogger(f"wyoming_{PROGRAM_NAME}")
 # Upstream sidecar URL. Prefer the engine-neutral TTS_URL; fall back to the
 # legacy XTTS_URL for back-compat with the original wyoming-xtts config.
 XTTS_URL = (os.getenv("TTS_URL") or os.getenv("XTTS_URL") or "http://xtts:8031").rstrip("/")
-# Bearer token for the engine's synthesis route, for an engine that asks for one (Grok: one of its consumers'
-# ECHO_CLONE_TOKENS tokens; any engine whose ECHO_API_TOKEN is set). Unset: no header is sent.
+# Bearer token for the engine's synthesis route: one of its consumers' ECHO_CLONE_TOKENS tokens (Grok asks for one
+# always, the other engines for a clone that consumer owns), or ECHO_API_TOKEN when set. Unset: no header is sent.
 TTS_TOKEN = (os.getenv("TTS_TOKEN") or os.getenv("ECHO_API_TOKEN") or "").strip()
 DEFAULT_SPEAKER = os.getenv("XTTS_DEFAULT_SPEAKER", "Claribel Dervla")
 DEFAULT_VOICE = os.getenv("WYOMING_TTS_DEFAULT_VOICE", "").strip()
@@ -234,9 +236,13 @@ async def _build_info() -> Info:
 
     languages = await _fetch_languages()
     voices: list[TtsVoice] = [_voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})", languages) for name in names]
+    has_token = bool(_auth_headers())
     for clone in await _fetch_clones():
         cid = (clone.get("companion_id") or "").strip()
         if not cid:
+            continue
+        if clone.get("owner") and not has_token:
+            _LOGGER.info("not offering clone:%s: it has an owner, and no TTS_TOKEN is sent to the engine", cid)
             continue
         label = clone.get("name") or cid
         voices.append(_voice(f"clone:{cid}", f"Cloned voice: {label}", languages))
@@ -365,7 +371,7 @@ _token_refusal_logged = False
 
 def _auth_headers() -> dict[str, str]:
     """The synthesis request's ``Authorization`` header, or nothing. The token never crosses plain http to a host that
-    is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401."""
+    is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401 (Grok) or 422 (an owned clone)."""
     global _token_refusal_logged
     if not TTS_TOKEN:
         return {}

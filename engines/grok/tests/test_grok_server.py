@@ -148,6 +148,7 @@ def test_stream_relays_pcm_as_24k_f32le_across_odd_chunk_splits(xai, client):
         "pcm_f32le",
         "1",
     )
+    assert r.headers["x-echo-watermark"] == "unknown"  # xAI's default is documented, not checked here
     samples = np.frombuffer(r.content, dtype="<f4")
     np.testing.assert_allclose(samples, [0, 0.5, -0.5, 32767 / 32768, -1.0, 0.25])
     (sent,) = xai.bodies("/v1/tts")

@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,47 @@ def test_the_import_check_catches_both_forms() -> None:
     assert not _imports_argus_echo("from .argus_echo import x\nimport argus_echoes")
 
 
+def _language_codes(value: ast.AST) -> set[str]:
+    """Codes named by a ``LANGUAGES`` value.
+
+    A dict contributes its keys only: values are display names and are not split into tokens.
+    A string is split only when it is the whitespace-delimited code list (the assignment itself,
+    or the receiver of ``.split()``). An element of a list, tuple or set is one code.
+    """
+    if isinstance(value, ast.Dict):
+        codes: set[str] = set()
+        for key in value.keys:
+            if key is None:
+                continue
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                codes.add(key.value)
+            else:
+                codes |= _language_codes(key)
+        return codes
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return set(value.value.split())
+    if isinstance(value, ast.Call):
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr == "split":
+            return _language_codes(func.value)
+        codes = set()
+        for arg in value.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                codes.add(arg.value)
+            else:
+                codes |= _language_codes(arg)
+        return codes
+    if isinstance(value, ast.List | ast.Tuple | ast.Set):
+        codes = set()
+        for elt in value.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                codes.add(elt.value)
+            else:
+                codes |= _language_codes(elt)
+        return codes
+    return set()
+
+
 def _assigned_languages(source: str) -> set[str]:
     """The language codes in a module-level ``LANGUAGES = ...`` assignment, without importing the engine."""
     tree = ast.parse(source)
@@ -62,11 +104,7 @@ def _assigned_languages(source: str) -> set[str]:
             value = node.value
         if value is None:
             continue
-        codes: set[str] = set()
-        for child in ast.walk(value):
-            if isinstance(child, ast.Constant) and isinstance(child.value, str):
-                codes.update(child.value.split())
-        return codes
+        return _language_codes(value)
     raise AssertionError("no module-level LANGUAGES assignment")
 
 
@@ -87,6 +125,16 @@ def test_the_language_list_scan_reads_both_assignment_shapes() -> None:
     assert _assigned_languages(drifted) != _assigned_languages(whisper)
 
 
+def test_the_language_list_scan_takes_dict_keys_and_splits_only_a_code_string() -> None:
+    # A name is not a code. Dict values are ignored (and not split); only a single whitespace-delimited string is.
+    named = 'LANGUAGES = {"en": "English", "zh": "Mandarin Chinese"}\n'
+    assert _assigned_languages(named) == {"en", "zh"}
+    flat = 'LANGUAGES = "en fr zh"\n'
+    assert _assigned_languages(flat) == {"en", "fr", "zh"}
+    listed = 'LANGUAGES = ["en", "Mandarin Chinese"]\n'
+    assert _assigned_languages(listed) == {"en", "Mandarin Chinese"}
+
+
 def _is_stt_url_name(name: str) -> bool:
     compact = re.sub(r"[^a-z0-9]", "", name.lower())
     return "url" in compact and ("stt" in compact or "whisper" in compact)
@@ -99,9 +147,14 @@ def _is_environ(node: ast.AST) -> bool:
 
 
 def _request_stt_url_reads(source: str) -> list[str]:
-    """Request JSON, form or query fields that would let a caller name the STT engine."""
+    """Request JSON, form or query fields that would let a caller name the STT engine.
+
+    A function argument counts only on a route handler (``@app.post`` and the other ``_ROUTE_METHODS``) or when that
+    parameter's default or annotation is itself a request marker. ``def _build_client(stt_url: str)`` is not one.
+    """
     found: list[str] = []
     tree = ast.parse(source)
+    request_inputs = {"Form", "Query", "Field", "Body", "Header"}
 
     def _alias(call: ast.Call) -> str | None:
         for kw in call.keywords:
@@ -112,9 +165,33 @@ def _request_stt_url_reads(source: str) -> list[str]:
     def _from_call(call: ast.Call) -> str | None:
         func = call.func
         name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-        if name in {"Form", "Query", "Field", "Body", "Header"}:
+        if name in request_inputs:
             return _alias(call)
         return None
+
+    def _is_route_decorator(deco: ast.AST) -> bool:
+        func = deco.func if isinstance(deco, ast.Call) else deco
+        return isinstance(func, ast.Attribute) and func.attr in _ROUTE_METHODS
+
+    def _marks_request_input(node: ast.AST | None) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in request_inputs
+        if isinstance(node, ast.Attribute):
+            return node.attr in request_inputs
+        if isinstance(node, ast.Call):
+            return _marks_request_input(node.func)
+        if isinstance(node, ast.Subscript):
+            return _marks_request_input(node.value) or _marks_request_input(node.slice)
+        if isinstance(node, ast.Tuple):
+            return any(_marks_request_input(elt) for elt in node.elts)
+        return False
+
+    def _named_args(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.arg, ast.AST | None]]:
+        positional = [*fn.args.posonlyargs, *fn.args.args]
+        missing = [None] * (len(positional) - len(fn.args.defaults))
+        paired = list(zip(positional, [*missing, *fn.args.defaults], strict=True))
+        paired.extend(zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=True))
+        return paired
 
     class_fields: set[int] = set()
     for node in ast.walk(tree):
@@ -124,9 +201,20 @@ def _request_stt_url_reads(source: str) -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                if _is_stt_url_name(arg.arg):
+            route = any(_is_route_decorator(deco) for deco in node.decorator_list)
+            for arg, default in _named_args(node):
+                if _is_stt_url_name(arg.arg) and (
+                    route or _marks_request_input(arg.annotation) or _marks_request_input(default)
+                ):
                     found.append(arg.arg)
+                if arg.annotation is not None:
+                    for sub in ast.walk(arg.annotation):
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Tuple):
+                            for elt in sub.slice.elts:
+                                if isinstance(elt, ast.Call):
+                                    alias = _from_call(elt)
+                                    if alias and _is_stt_url_name(alias):
+                                        found.append(alias)
             defaults = [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]
             for default in defaults:
                 if isinstance(default, ast.Call):
@@ -191,6 +279,44 @@ def test_the_stt_url_scan_catches_json_form_and_query_fields() -> None:
     assert _request_stt_url_reads('url = os.environ.get("MISO_STT_URL")') == []
     assert _request_stt_url_reads('url = os.environ["MISO_STT_URL"]') == []
     assert _request_stt_url_reads("audio_url: str | None = None") == []
+
+
+def test_the_stt_url_scan_catches_annotated_aliases() -> None:
+    assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('async def f(x: Annotated[str | None, Query(alias="whisper_url")] = None): ...') == [
+        "whisper_url"
+    ]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Body(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Header(alias="x_stt_url")]): ...') == ["x_stt_url"]
+    assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
+    assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
+    assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
+
+
+def test_the_stt_url_scan_ignores_helper_arguments() -> None:
+    # A parameter named like an STT URL is a request field only on a route, or when Form/Query/Field/Body/Header
+    # marks that parameter. Renaming ``_build_client(stt_url)`` must not be required to satisfy the rule.
+    assert _request_stt_url_reads("def _build_client(stt_url: str):\n    return stt_url\n") == []
+    assert _request_stt_url_reads("async def fetch(*, whisper_url: str = ''):\n    ...\n") == []
+    assert _request_stt_url_reads("def fetch(stt_url: str, /):\n    ...\n") == []
+    assert _request_stt_url_reads("@cache\ndef _build_client(stt_url: str):\n    return stt_url\n") == []
+    handler = "@app.exception_handler(ApiError)\nasync def h(request, stt_url: str):\n    pass\n"
+    assert _request_stt_url_reads(handler) == []
+    route = '@app.post("/transcribe")\nasync def transcribe(stt_url: str):\n    ...\n'
+    assert _request_stt_url_reads(route) == ["stt_url"]
+    router = '@router.get("/x")\nasync def transcribe(whisper_url: str):\n    ...\n'
+    assert _request_stt_url_reads(router) == ["whisper_url"]
+    assert _request_stt_url_reads("def transcribe(*, stt_url: str = Query(None)):\n    ...\n") == ["stt_url"]
+    assert _request_stt_url_reads("def transcribe(whisper_url: Annotated[str, Query()]):\n    ...\n") == ["whisper_url"]
+    assert _request_stt_url_reads("def transcribe(stt_url: Annotated[str, fastapi.Form()]):\n    ...\n") == ["stt_url"]
+    both = (
+        "def _build_client(stt_url: str):\n"
+        "    return stt_url\n"
+        '@app.post("/transcribe", dependencies=[Depends(_clone_consumer)])\n'
+        "async def transcribe(whisper_url: str):\n"
+        "    return _build_client(whisper_url)\n"
+    )
+    assert _request_stt_url_reads(both) == ["whisper_url"]
 
 
 _BUCKET = re.compile(r"^\s*S3_BUCKET_NAME:\s*\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]+)\}\s*$")
@@ -532,19 +658,54 @@ def _passes_text_splitting(source: str) -> bool:
     return False
 
 
+def _splits_text_sources(directory: Path) -> list[Path]:
+    """Server modules under an engine directory, including a nested package. Tests are not the server."""
+    skip = {".venv", "__pycache__", "node_modules", "tests"}
+    return [
+        path
+        for path in directory.rglob("*.py")
+        if not skip.intersection(path.relative_to(directory).parts) and not path.name.startswith("test_")
+    ]
+
+
 def _splits_text(engine: str) -> bool:
     """The engine's server asks coqui-tts to split long text into sentences, which needs spaCy."""
     directory = ENGINES / engine
     if not directory.is_dir():
         # A misspelled or renamed engine would glob nothing and read as "doesn't split": fail instead.
         raise FileNotFoundError(f"no engine directory {directory}")
-    return any(_passes_text_splitting(p.read_text()) for p in directory.glob("*.py"))
+    sources = _splits_text_sources(directory)
+    if not sources:
+        # An empty directory, or one whose server moved and left no modules, is the same silent miss.
+        raise FileNotFoundError(f"no server modules in {directory}")
+    return any(_passes_text_splitting(p.read_text()) for p in sources)
 
 
 def test_a_missing_engine_directory_fails_loudly() -> None:
     # A misspelled or renamed engine must not read as "doesn't split text": the spaCy check would skip it silently.
     with pytest.raises(FileNotFoundError, match="no_such_engine"):
         _splits_text("no_such_engine")
+
+
+def test_an_engine_directory_with_no_server_modules_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = tmp_path / "engines"
+    (engines / "hollow").mkdir(parents=True)
+    (engines / "hollow" / "tests").mkdir()
+    (engines / "hollow" / "tests" / "test_server.py").write_text("model.inference(text, enable_text_splitting=True)\n")
+    monkeypatch.setattr(sys.modules[__name__], "ENGINES", engines)
+    with pytest.raises(FileNotFoundError, match="no server modules"):
+        _splits_text("hollow")
+
+
+def test_the_text_splitting_scan_reads_a_nested_server_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engines = tmp_path / "engines"
+    nested = engines / "nested" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "server.py").write_text("model.inference(text, enable_text_splitting=True)\n")
+    monkeypatch.setattr(sys.modules[__name__], "ENGINES", engines)
+    assert _splits_text("nested")
 
 
 def test_an_engine_that_splits_text_installs_spacy() -> None:
@@ -731,12 +892,19 @@ WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 def _instructions(dockerfile: str) -> list[str]:
     """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    joined = re.sub(r"\s*\\\r?\n\s*", " ", dockerfile.replace("\r\n", "\n"))
-    return [line.strip() for line in joined.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    # Docker drops a `#` line even inside a continued instruction. Joining first would paste that text into the RUN.
+    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
+    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
+    return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
 def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
     assert _instructions("RUN a \\\r\n  && b\r\nUSER echo\r\n") == ["RUN a && b", "USER echo"]
+
+
+def test_instructions_drop_a_comment_inside_a_continued_instruction() -> None:
+    dockerfile = "RUN apt-get install a \\\n  # note\n  b\nUSER echo\n"
+    assert _instructions(dockerfile) == ["RUN apt-get install a b", "USER echo"]
 
 
 def _is_home_env(instruction: str) -> bool:
@@ -928,12 +1096,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
     if name != "bearer":
         return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
     return any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -970,6 +1143,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
@@ -1178,9 +1357,15 @@ def test_the_clone_route_scan_bites() -> None:
 
 
 # A shell installer fetched at build time, piped into a shell: whatever the URL serves that day runs in the build.
-_PIPED_INSTALLER = re.compile(r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:sh|bash)\b")
+_PIPED_INSTALLER = re.compile(
+    r"\b(?:curl|wget)\b[^|]*\|\s*"
+    r"(?:sudo(?:\s+-\S+)*\s+)?"
+    r"(?:(?:/usr/bin/)?env\s+)?"
+    r"(?:/(?:usr/)?bin/)?"
+    r"(?:sh|bash|python3?)\b"
+)
 # An image a build copies from, pinned to an exact tag and digest.
-_PINNED_FROM = re.compile(r"--from=\S+:[\w.-]+@sha256:[0-9a-f]{64}\s")
+_PINNED_FROM = re.compile(r"--from=\S+:[^\s@]+@sha256:[0-9a-f]{64}(?=\s|$)")
 
 
 def _piped_installers(dockerfile: str) -> list[str]:
@@ -1208,17 +1393,35 @@ def test_the_installer_scan_bites() -> None:
     assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")
     assert _piped_installers("run curl -fsSL https://x.example/install.sh | sh\n")
     assert _piped_installers("Run\twget -qO- https://x.example/i.sh | bash\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | sudo -E bash\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | /bin/sh\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | /usr/bin/env bash\n")
+    assert _piped_installers("RUN curl -fsSL https://x.example/install.sh | python3\n")
     assert not _piped_installers("RUN curl -fsS http://localhost:8031/health | grep ok\n")
+
+
+def test_the_pinned_from_scan_matches_a_digest_at_end_of_instruction() -> None:
+    digest = "a" * 64
+    assert _PINNED_FROM.search(f"COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:{digest}")
+    assert _PINNED_FROM.search(f"COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:{digest} /uv /usr/local/bin/")
+    assert not _PINNED_FROM.search("COPY --from=ghcr.io/astral-sh/uv:0.11.9 /uv /usr/local/bin/")
 
 
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 
 
-def _release_tag_script() -> str:
+def _release_tag_job(text: str) -> str:
+    """The `release-tag` job block, so a `tag` step in another job is not read as this one."""
+    match = re.search(r"^  release-tag:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text, re.M | re.S)
+    assert match, "release.yml has no release-tag job"
+    return match.group("body")
+
+
+def _release_tag_script(text: str | None = None) -> str:
     """The `run` script of release-tag's `tag` step, dedented."""
-    text = RELEASE.read_text()
+    job = _release_tag_job(RELEASE.read_text() if text is None else text)
     match = re.search(
-        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", text, re.M
+        r"^      - id: tag\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\s*\n)+)", job, re.M
     )
     assert match, "release.yml has no release-tag `tag` step with a run script"
     return "\n".join(line[10:] for line in match["body"].splitlines()) + "\n"
@@ -1230,6 +1433,23 @@ def _release_tag_outputs(ref_name: str, tmp_path: Path) -> dict[str, str]:
     env["GITHUB_OUTPUT"] = str(out)
     subprocess.run(["bash", "-e", "-c", _release_tag_script()], env=env, check=True, cwd=tmp_path)
     return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_the_release_tag_script_is_taken_from_the_release_tag_job() -> None:
+    text = (
+        "jobs:\n"
+        "  decoy:\n"
+        "    steps:\n"
+        "      - id: tag\n"
+        "        run: |\n"
+        "          echo decoy\n"
+        "  release-tag:\n"
+        "    steps:\n"
+        "      - id: tag\n"
+        "        run: |\n"
+        "          echo real\n"
+    )
+    assert _release_tag_script(text) == "echo real\n"
 
 
 def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
@@ -1264,6 +1484,20 @@ def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
     }
     assert len(set(blocks.values())) == 1, sorted(blocks)
     assert "_clone_consumer" in next(iter(blocks.values()))
+
+
+def test_every_tts_engine_carries_the_same_clone_consent() -> None:
+    # Engines don't share code, so the consent form check is copied: a fix to one copy must reach them all.
+    blocks = {
+        path: _block(
+            (ENGINES / path).read_text(),
+            "# ── Clone consent: optional record id",
+            "# ── end of the clone consent",
+        )
+        for path in CLONE_GUARDED
+    }
+    assert len(set(blocks.values())) == 1, sorted(blocks)
+    assert "_consent_from_form" in next(iter(blocks.values()))
 
 
 CALLER_GUARDED = (
@@ -1565,13 +1799,41 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         assert _plain_http_key_host_defaults(ok) == [], ok
 
 
+_PYTHON_IMAGE = re.compile(r"^(?:.*/)?python:(\d+\.\d+)(?:$|[.-]|@)")
+
+
 def _python_path_mismatches(dockerfile: str) -> list[str]:
     """Each ``pythonX.Y`` an image names in a path that isn't the ``python:X.Y`` its final stage is built from."""
-    bases = re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE)
-    if not bases:
-        return []
-    body = "\n".join(_instructions(dockerfile))
-    return [v for v in re.findall(r"/python(\d+\.\d+)/", body) if v != bases[-1]]
+    instructions = _instructions(dockerfile)
+    stage_bases: dict[str, str | None] = {}
+    base: str | None = None
+    for instruction in instructions:
+        parts = instruction.split(None, 1)
+        if not parts or parts[0].upper() != "FROM":
+            continue
+        if len(parts) < 2:
+            base = None
+            continue
+        tokens = parts[1].split()
+        while tokens and tokens[0].startswith("--"):
+            tokens.pop(0)
+        if not tokens or (len(tokens) > 1 and not (len(tokens) == 3 and tokens[1].upper() == "AS")):
+            base = None
+            continue
+        image = tokens[0]
+        if image.lower() in stage_bases:
+            base = stage_bases[image.lower()]
+        else:
+            match = _PYTHON_IMAGE.match(image)
+            base = match.group(1) if match else None
+        if len(tokens) == 3:
+            stage_bases[tokens[2].lower()] = base
+    if base is None:
+        raise AssertionError("final stage has no pinned python:X.Y base image")
+    body = "\n".join(_final_stage(instructions))
+    # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
+    # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != base]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1587,6 +1849,81 @@ def test_the_python_path_scan_bites() -> None:
     stale = "FROM python:3.13-slim\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
     assert _python_path_mismatches(stale) == ["3.12"]
     assert _python_path_mismatches(stale.replace("python3.12", "python3.13")) == []
+    # The version only has to end a path segment. A required trailing slash misses the interpreter
+    # itself: /usr/local/bin/python3.11, ENV PYTHON=/usr/bin/python3.11, and a quoted JSON exec form.
+    for bare in (
+        "FROM python:3.13-slim\nCOPY /usr/local/bin/python3.11 /usr/local/bin/\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11\n",
+        'FROM python:3.13-slim\nCMD ["/usr/bin/python3.11"]\n',
+        "FROM python:3.13-slim\nENV PYTHON='/usr/bin/python3.11'\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11",
+    ):
+        assert _python_path_mismatches(bare) == ["3.11"], bare
+        assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
+
+    # FROM flags (--platform=...), stage aliases (AS name), and multi-stage builds are parsed on the final stage.
+    flagged = (
+        "FROM --platform=$BUILDPLATFORM python:3.12-slim\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(flagged) == ["3.11"]
+    assert _python_path_mismatches(flagged.replace("python3.11", "python3.12")) == []
+
+    aliased = (
+        "FROM --platform=linux/amd64 python:3.12-slim AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(aliased) == ["3.11"]
+
+    multistage = (
+        "FROM python:3.12-slim AS builder\n"
+        "RUN echo /usr/local/lib/python3.12/site-packages\n"
+        "FROM --platform=$BUILDPLATFORM python:3.13-slim AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(multistage) == ["3.12"]
+    fixed_multistage = multistage.replace("python3.12/site-packages/nvidia", "python3.13/site-packages/nvidia")
+    assert _python_path_mismatches(fixed_multistage) == []
+
+    inherited = (
+        "FROM python:3.12-slim AS base\n"
+        "FROM --platform=linux/amd64 base AS runtime\n"
+        "ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n"
+    )
+    assert _python_path_mismatches(inherited) == ["3.11"]
+
+    # An unpinned or unrecognised final base must fail loudly rather than passing vacuously.
+    for unpinned in (
+        "FROM python:3\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM python:${PY_VERSION}\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM ubuntu:24.04\nENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib\n",
+        "FROM python:3.12-slim AS builder\nFROM python:${PY_VERSION}\n",
+        "FROM\n",
+        "",
+    ):
+        with pytest.raises(AssertionError, match="no pinned python:X.Y base image"):
+            _python_path_mismatches(unpinned)
+
+
+@pytest.mark.parametrize("broken", ["miso", "wyoming-whisper"])  # the first profile and the last
+def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path, broken: str) -> None:
+    # The step's own script, run as GitHub runs it (`bash -e`), with a docker that rejects one profile.
+    workflow = (ROOT / ".github" / "workflows" / "engines.yml").read_text()
+    step = re.search(r"- name: Every profile resolves\n        run: \|\n((?:          .*\n)+)", workflow)
+    assert step
+    script = tmp_path / "step.sh"
+    script.write_text(textwrap.dedent(step[1]))
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$3" != "$BROKEN_PROFILE" ]\n')  # docker compose --profile <name> config -q
+    docker.chmod(0o755)
+
+    def run(profile: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "BROKEN_PROFILE": profile}
+        return subprocess.run(["bash", "-e", str(script)], env=env, capture_output=True, text=True, check=False)
+
+    ok = run("")
+    assert ok.returncode == 0 and f"{broken} ok" in ok.stdout, ok.stderr
+    assert run(broken).returncode != 0
 
 
 def test_miso_names_one_python_everywhere() -> None:
@@ -1610,3 +1947,105 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
     assert len(publishes) == 2
     for step in publishes:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
+
+
+def _imports(source: str) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def _uncopied_modules(engine: Path) -> set[str]:
+    """The engine's own modules that a file its Dockerfile copies imports, and that the Dockerfile leaves out."""
+    dockerfile = (engine / "Dockerfile").read_text().replace("\\\n", " ")
+    copied = {Path(w).name for line in dockerfile.splitlines() if line.startswith("COPY ") for w in line.split()[1:-1]}
+    local = {p.stem for p in engine.glob("*.py")}
+    shipped = {name for name in local if f"{name}.py" in copied}
+    needed = {name for module in shipped for name in _imports((engine / f"{module}.py").read_text())}
+    return (needed & local) - shipped
+
+
+@pytest.mark.parametrize("engine", sorted(p.parent.name for p in ENGINES.glob("*/Dockerfile")))
+def test_every_image_copies_the_modules_its_server_imports(engine: str) -> None:
+    # The engines' tests run in the source tree, where a module the image lacks is importable.
+    assert _uncopied_modules(ENGINES / engine) == set()
+
+
+def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
+    (tmp_path / "server.py").write_text("import os\nfrom helper import x\n")
+    (tmp_path / "helper.py").write_text("x = 1\n")
+    (tmp_path / "Dockerfile").write_text("COPY requirements.txt \\\n  server.py ./\n")
+    assert _uncopied_modules(tmp_path) == {"helper"}
+    (tmp_path / "Dockerfile").write_text("COPY server.py helper.py ./\n")
+    assert _uncopied_modules(tmp_path) == set()
+
+
+def _vram_shortfalls(manifest: str) -> list[str]:
+    """Residents whose ``vram_mb`` isn't above a ``measured peak N GB`` in the comment before them. The unit is
+    ambiguous there, so N is read as GiB, the larger of the two."""
+    short: list[str] = []
+    peaks: list[float] = []
+    name = ""
+    for line in manifest.splitlines():
+        if line.lstrip().startswith("#"):
+            peaks += [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+        elif match := re.match(r"\s*- name:\s*(\S+)", line):
+            name = match[1]
+        elif match := re.match(r"\s*vram_mb:\s*(\d+)", line):
+            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in peaks if int(match[1]) <= peak]
+            peaks = []
+    return short
+
+
+def test_vram_budgets_are_above_their_measured_peak() -> None:
+    # iris places by vram_mb: a budget at or under what the engine was seen to use over-commits the card.
+    entry = "  # measured peak 18.1 GB of device memory\n  - name: miso\n    vram_mb: {}\n"
+    assert _vram_shortfalls(entry.format(18500)) == ["miso: 18500 MiB <= 18534 MiB"]
+    assert _vram_shortfalls(entry.format(18700)) == []
+    manifest = (ROOT / "gpu-tenant.yaml").read_text()
+    assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
+    assert _vram_shortfalls(manifest) == []
+
+
+def test_the_miso_cpu_idle_docs_keep_the_never_unload_sentinel() -> None:
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
+    assert paragraph, "miso-config.md has no CPU-only idle paragraph"
+    text = paragraph.group(0)
+    assert "-1" in text and "never unloads" in text, text
+
+
+def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> None:
+    doc = (ROOT / "docs" / "miso-api.md").read_text()
+    section = re.search(r"^## POST /clone-voice\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
+    assert section, "miso-api.md has no POST /clone-voice section"
+    status = re.search(r"^Status:.*?(?=\n\n|\Z)", section["body"], re.M | re.S)
+    assert status, "clone-voice has no Status paragraph"
+    assert "reference_text" in status.group(0) and "422" in status.group(0), status.group(0)
+
+
+def test_the_040_changelog_does_not_call_grok_synthesis_unchanged() -> None:
+    text = (ROOT / "CHANGELOG.md").read_text()
+    section = re.search(r"^## \[0\.4\.0\].*?(?=^## |\Z)", text, re.M | re.S)
+    assert section, "CHANGELOG.md has no 0.4.0 section"
+    owner = re.search(r"An owned clone is its owner's.*?(?=\n- |\n### )", section.group(0), re.S)
+    assert owner, "0.4.0 has no owned-clone entry"
+    assert "Grok are unchanged" not in owner.group(0)
+
+
+def test_the_env_example_does_not_treat_a_blank_admin_token_as_valid() -> None:
+    text = (ROOT / ".env.example").read_text()
+    assert "A blank ARGUS_ADMIN_TOKEN= is still forwarded and defines the variable" not in text
+    assert "blank ARGUS_ADMIN_TOKEN" in text
+
+
+def test_miso_requirements_test_pins_the_locked_cortex() -> None:
+    lock = (ENGINES / "miso" / "uv.lock").read_text()
+    match = re.search(r'^name = "argus-cortex"\nversion = "(?P<ver>[^"]+)"', lock, re.M)
+    assert match, "miso uv.lock has no argus-cortex version"
+    req = (ENGINES / "miso" / "requirements-test.txt").read_text()
+    assert f"argus-cortex[server,remote,yaml]=={match.group('ver')}" in req

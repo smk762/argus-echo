@@ -81,8 +81,9 @@ Env vars:
                           0 = skip the CPU stage: drop straight from GPU to
                           unloaded, freeing system RAM (the 8B model holds ~17 GB
                           of RSS on CPU). -1 = keep it on CPU for ever.
-                          With MISO_DEVICE=cpu the model is always on CPU and the
-                          two values add up to its idle time before unloading.
+                          With MISO_DEVICE=cpu the model is always on CPU. If either
+                          keep-alive is -1 it never unloads; otherwise the two values
+                          add up to its idle time before unloading.
   MISO_OOM_RETRY_AFTER_S — Retry-After on a 503 for a CUDA OOM (default 30).
                           A failed load keeps no partial copy in RAM.
 
@@ -1266,16 +1267,18 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
     recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
-    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
+    one with no meta.json. A corrupt one fails closed by raising ``RuntimeError`` (a 500, as on XTTS). Hold ``_clone_write_lock(companion_id)``, so the answer still holds
     when the caller acts on it. A storage failure raises: it is not "no owner"."""
     key = f"voice_clones/{companion_id}/meta.json"
     if not _storage.exists(key):
         return False
     try:
         meta = json.loads(_storage.get(key).decode("utf-8"))
-    except ValueError:
-        return False
-    owner = meta.get("owner") if isinstance(meta, dict) else None
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"clone metadata for {companion_id} must be a JSON object")
+    owner = meta.get("owner")
     return owner is not None and owner != consumer
 
 
@@ -2064,8 +2067,20 @@ def _caller_token_required() -> bool:
     return bool(_caller_token()) or not _caller_bind_is_loopback()
 
 
+def _caller_consumer_tokens_configured() -> bool:
+    clone_tokens = globals().get("_clone_tokens")
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
+
+
+def _caller_matches_consumer(header: str | None) -> bool:
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
+
+
 async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ECHO_API_TOKEN when it is required."""
+    """Hold a write that is not already authenticated to ECHO_API_TOKEN (or a consumer's ECHO_CLONE_TOKENS bearer
+    on engines that define one) when it is required."""
     global _caller_token_open_logged
     if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
         return
@@ -2078,12 +2093,15 @@ async def _require_caller(conn: HTTPConnection) -> None:
             logger.info("caller_token_unset", routes="open because the bind is loopback")
         return
     token = _caller_token()
-    if not token:
+    if not token and not _caller_consumer_tokens_configured():
         raise StarletteHTTPException(
             status_code=503,
             detail=f"{_CALLER_TOKEN_VAR} is not configured, so this route is closed off a loopback bind",
         )
-    if not check_bearer(conn.headers.get("authorization"), token):
+    header = conn.headers.get("authorization")
+    ok_api = bool(token) and check_bearer(header, token)
+    ok_consumer = _caller_matches_consumer(header)
+    if not (ok_api or ok_consumer):
         raise StarletteHTTPException(
             status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
         )
@@ -2408,6 +2426,10 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
         "duration_seconds": round(duration, 3),
         "format": "wav",
         "seed": req.seed,
+        "engine": "miso",
+        "model": MODEL_SOURCE,
+        "clone": req.voice_clone_id or None,
+        "renderer": "local",
     }
 
 
@@ -2491,8 +2513,10 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # the producer returns. It used to be released in body_iter's finally, but a
         # client disconnect cancels body_iter inside an anyio cancel scope that
         # re-cancels every await, so that cleanup could be cut short and leak the
-        # lock for good (#9). The producer always returns: it checks `stop`, a
-        # deadline, and gives up on a client that stops reading.
+        # lock for good (#9). Between chunks the producer checks `stop` and a
+        # deadline, and it gives up on a client that stops reading. A step that hangs
+        # inside the model reaches no check and keeps the lock: _stuck_watchdog()
+        # exits the process for that (MISO_STUCK_EXIT).
         request_id = str(uuid.uuid4())
         if not await _mgr.acquire_gen(request_id, "stream", voice_clone_id=req.voice_clone_id):
             return _busy_response()
@@ -2596,7 +2620,12 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             "X-Sample-Rate": str(SAMPLE_RATE),
             "X-Audio-Format": "pcm_f32le",
             "X-Channels": "1",
+            "X-Echo-Watermark": "none",  # the mark needs the whole clip; only /synthesise has it
             "Cache-Control": "no-store",
+            "X-Echo-Engine": "miso",
+            "X-Echo-Model": quote(MODEL_SOURCE),
+            "X-Echo-Clone": quote(req.voice_clone_id or ""),
+            "X-Echo-Renderer": "local",
         },
     )
 
@@ -2729,6 +2758,7 @@ async def analyze_clips(request: Request):
     too_many = JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
     try:
         # _UploadBodyCap bounds the bytes; these bound how many parts get spooled within them.
+        # nosemgrep: unbounded-read -- _UploadBodyCap (added to the app above) refuses a body over MISO_MAX_CLIPS clips
         form = await request.form(max_files=MAX_CLIPS, max_fields=_MAX_FORM_FIELDS)
     except StarletteHTTPException as exc:
         if "Too many files" in str(exc.detail):
@@ -2843,6 +2873,36 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
 
 # ── end of the clone routes' guard ───────────────────────────────────────────
 
+# ── Clone consent: optional record id, required when ECHO_REQUIRE_CONSENT is set
+# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
+# record's id as the form field `consent_id` and stores it with the clone. Echo does not
+# look the record up. Default off, so existing clients keep working. ECHO_REQUIRE_CONSENT=1
+# (1, true or yes) refuses a clone that names none.
+
+_CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ECHO_REQUIRE_CONSENT is set"
+_CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
+
+
+def _require_consent() -> bool:
+    return os.environ.get("ECHO_REQUIRE_CONSENT", "").strip().lower() in ("1", "true", "yes")
+
+
+def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
+    """``(consent_id, error)``. ``error`` is set when the form is refused."""
+    value = (raw or "").strip()
+    if not value:
+        if _require_consent():
+            return None, _CONSENT_REQUIRED_ERROR
+        return None, None
+    if not _CONSENT_ID_RE.fullmatch(value):
+        return None, _CONSENT_ID_ERROR
+    return value, None
+
+
+# ── end of the clone consent
+
+
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
@@ -2851,6 +2911,7 @@ async def clone_voice(
     companion_id: str = Form(...),
     voice_name: str = Form(""),
     language: str = Form("en"),
+    consent_id: str = Form(""),
     consumer: str | None = Depends(_clone_consumer),
 ):
     """Create a one-shot Miso clone from one or more reference clips.
@@ -2866,6 +2927,10 @@ async def clone_voice(
     stored audio (a clip failed preprocessing, or the cap cut the reference) is
     replaced the same way, or refused with 422 when MISO_STT_URL is unset.
     """
+    consent_id, consent_error = _consent_from_form(consent_id)
+    if consent_error:
+        return JSONResponse(status_code=422, content={"error": consent_error})
+
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
@@ -3008,6 +3073,7 @@ async def clone_voice(
         **({"reference_text_discarded": ref_text_discarded} if ref_text_discarded else {}),
         "engine": "miso",
         "owner": consumer,
+        "consent_id": consent_id,
         "created_at": time.time(),
     }
 
@@ -3281,6 +3347,10 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
     # Refuse them, and complex, instead of casting and guessing the waveform.
     if not ref_audio.is_floating_point():
         raise ValueError(f"ref_audio must be floating-point (got {ref_audio.dtype})")
+    # Checked as stored: a float64 sample past float32's range becomes infinite in the cast.
+    ref_audio = ref_audio.detach().cpu().to(torch.float32)
+    if not torch.isfinite(ref_audio).all():
+        raise ValueError("ref_audio contains NaN or infinite samples")
     speaker = _archive_int(metadata, "speaker", DEFAULT_SPEAKER)
     sample_rate = _archive_int(metadata, "sample_rate", SAMPLE_RATE)
     if sample_rate <= 0:
@@ -3289,7 +3359,7 @@ def _prompt_from_safetensors(data: bytes, fallback_ref_text="") -> dict:
     if ref_text is None:
         ref_text = fallback_ref_text if isinstance(fallback_ref_text, str) else ""
     return {
-        "ref_audio": ref_audio.detach().cpu().to(torch.float32),
+        "ref_audio": ref_audio,
         "ref_text": ref_text,
         "speaker": speaker,
         "sample_rate": sample_rate,

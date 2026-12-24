@@ -136,6 +136,31 @@ def test_malformed_languages_or_honoured_fields_fail(support) -> None:
     assert not _finding(report, "support").ok
 
 
+@pytest.mark.parametrize(
+    ("health", "why"),
+    [
+        (HEALTH, "has no `capabilities`"),
+        ({**HEALTH, "capabilities": []}, "is empty"),
+        ({**HEALTH, "capabilities": "stt"}, "is not a list of strings"),
+        ({**HEALTH, "capabilities": ["stt", 1]}, "is not a list of strings"),
+        ({"status": "ok"}, "could not be read"),
+    ],
+)
+def test_an_engine_that_names_no_capabilities_is_reported_as_a_fallback(health, why) -> None:
+    seen: list[str] = []
+    report = check("http://e", transport=engine(health=health, seen=seen))
+    fallback = _finding(report, "capabilities")
+    assert fallback.ok and fallback.detail.startswith("fallback: ") and why in fallback.detail
+    assert "GET /clones" in seen  # the tts suite still runs
+    assert "capabilities=tts" not in _finding(report, "GET /health").detail
+
+
+def test_an_engine_that_names_tts_is_not_a_fallback() -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, "capabilities": ["tts"]}))
+    assert report.ok and _finding(report, "capabilities") is None
+    assert "capabilities=tts" in _finding(report, "GET /health").detail
+
+
 def test_engine_without_clone_list_is_not_a_failure() -> None:
     report = check("http://e", transport=engine(clones=404))
     assert report.ok
@@ -150,10 +175,21 @@ def test_speak_measures_the_stream() -> None:
 
 
 @pytest.mark.parametrize(
+    ("sent", "reported"),
+    [({}, "unknown"), ({"X-Echo-Watermark": "none"}, "none"), ({"X-Echo-Watermark": "unknown"}, "unknown")],
+)
+def test_speak_reports_the_watermark(sent, reported) -> None:
+    report = check("http://e", speak="Hello.", transport=engine(stream_headers={**STREAM_HEADERS, **sent}))
+    assert report.ok, report.findings
+    assert f"watermark {reported}" in _finding(report, "POST /synthesise/stream").detail
+
+
+@pytest.mark.parametrize(
     ("headers", "pcm", "why"),
     [
         ({"X-Sample-Rate": "24000"}, PCM, "bad stream headers"),
         ({**STREAM_HEADERS, "X-Audio-Format": "opus"}, PCM, "bad stream headers"),
+        ({**STREAM_HEADERS, "X-Echo-Watermark": "yes"}, PCM, "bad stream headers"),
         (STREAM_HEADERS, PCM[:-1], "not a whole number"),
         (STREAM_HEADERS, b"", "no audio"),
     ],
@@ -335,10 +371,43 @@ def test_speak_reports_the_streams_weights() -> None:
     stream = [f for f in report.findings if f.name == "POST /synthesise/stream"][0]
     assert stream.detail.endswith(f"custom_voice forge/run 7 weights {CV_FP}")
     assert stream_identity({"x-echo-weights": CV_FP, "X-Echo-Checkpoint": ""}) == {
+        "engine": None,
         "model": None,
         "checkpoint": None,
         "weights_fingerprint": CV_FP,
+        "clone": None,
+        "renderer": None,
     }
+    assert stream_identity(
+        {
+            "X-Echo-Engine": "xtts-v2",
+            "X-Echo-Model": "forge/caf%C3%A9%207",
+            "X-Echo-Checkpoint": "forge/caf%C3%A9%207",
+            "X-Echo-Weights": CV_FP,
+            "X-Echo-Clone": "voice_clones/alice%201/prompt.pt",
+            "X-Echo-Renderer": "local",
+        }
+    ) == {
+        "engine": "xtts-v2",
+        "model": "forge/café 7",
+        "checkpoint": "forge/café 7",
+        "weights_fingerprint": CV_FP,
+        "clone": "voice_clones/alice 1/prompt.pt",
+        "renderer": "local",
+    }
+    # When X-Echo-Model repeats the checkpoint name (XTTS), check --speak must not print it twice.
+    xtts_headers = {
+        **STREAM_HEADERS,
+        "X-Echo-Engine": "xtts-v2",
+        "X-Echo-Model": "forge/run%207",
+        "X-Echo-Checkpoint": "forge/run%207",
+        "X-Echo-Weights": CV_FP,
+        "X-Echo-Renderer": "local",
+    }
+    xtts_report = check("http://e", speak="Hello.", transport=engine(stream_headers=xtts_headers))
+    assert xtts_report.ok
+    xtts_stream = [f for f in xtts_report.findings if f.name == "POST /synthesise/stream"][0]
+    assert xtts_stream.detail.endswith(f"; forge/run 7 weights {CV_FP}"), xtts_stream.detail
 
 
 def test_synthesise_response_model() -> None:

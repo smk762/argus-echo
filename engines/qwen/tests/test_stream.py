@@ -176,6 +176,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             (out.headers["x-sample-rate"], out.headers["x-audio-format"], out.headers["x-channels"]),
             ("24000", "pcm_f32le", "1"),
         )
+        self.assertEqual(out.headers["x-echo-watermark"], "none")
         self.assertEqual(custom.texts, [S1, S2, S3])
         self.assertEqual([list(set(s.tolist())) for s in out.samples()], [[1.0], [2.0], [3.0]])
         self.assertTrue(out.ended)
@@ -223,7 +224,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         mgr._base_model = base
         with (
             mock.patch.object(tts_server, "_mgr", mgr),
-            mock.patch.object(tts_server, "_get_clone_prompt", side_effect=ValueError("Voice clone not found")),
+            mock.patch.object(tts_server, "_load_clone_for", side_effect=ValueError("Voice clone not found")),
         ):
             out = Collector()
             await _post({"text": TEXT, "voice_clone_id": "voice_clones/nobody/prompt.pt"}, out, asyncio.Event())
@@ -239,12 +240,12 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         mgr._base_model = base
         with (
             mock.patch.object(tts_server, "_mgr", mgr),
-            mock.patch.object(tts_server, "_get_clone_prompt", return_value=prompt) as load,
+            mock.patch.object(tts_server, "_load_clone_for", return_value=prompt) as load,
         ):
             out = Collector()
             await _post({"text": TEXT, "voice_clone_id": "voice_clones/a/prompt.pt"}, out, asyncio.Event())
         self.assertEqual(out.status, 200)
-        load.assert_called_once_with("voice_clones/a/prompt.pt")  # once per stream, not per sentence
+        load.assert_called_once_with("voice_clones/a/prompt.pt", None)  # once per stream, not per sentence
         self.assertEqual([c.args[0] for c in base.generate_voice_clone.call_args_list], [S1, S2, S3])
         self.assertTrue(all(c.kwargs["voice_clone_prompt"] is prompt for c in base.generate_voice_clone.call_args_list))
         self.assertEqual(len(out.chunks), 3)

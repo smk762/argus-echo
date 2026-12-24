@@ -50,8 +50,8 @@ would let that network spend.
 
 | Route | Grok |
 | --- | --- |
-| `POST /synthesise/stream` | xAI's 16-bit PCM at 24 kHz, sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives |
-| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. `{name}` is a uuid4 hex (`uuid.uuid4().hex` plus `.wav`). `GET /media/{name}` takes no token: the name is the capability, so anyone who has `audio_url` can fetch the WAV. There is no directory listing. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES`. That limit is one count for the engine, not one per consumer: fetch the WAV soon after the answer, because another consumer's requests can push it out before `GROK_MEDIA_TTL_S` |
+| `POST /synthesise/stream` | xAI's 16-bit PCM at 24 kHz, sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives. Headers name `engine: grok`, `model` as the voice id, the clone, and `renderer: xai` (a third party rendered the audio) |
+| `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. `{name}` is a uuid4 hex (`uuid.uuid4().hex` plus `.wav`). The JSON names `engine`, `model` (the voice id), `clone` and `renderer: xai`. `GET /media/{name}` takes no token: the name is the capability, so anyone who has `audio_url` can fetch the WAV. There is no directory listing. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES`. That limit is one count for the engine, not one per consumer: fetch the WAV soon after the answer, because another consumer's requests can push it out before `GROK_MEDIA_TTL_S` |
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
 | `POST /clone-voice` | `POST /v1/custom-voices`; see [Custom voices](#custom-voices) |
@@ -71,7 +71,7 @@ the Console, except when the end user's location (from the request IP) is the EU
 request sends `x-watermark: true`. xAI reports the result on its response as `x-watermark`.
 
 This engine's relay does not read a caller's `x-watermark` header, does not send one to xAI, and does not copy
-xAI's `x-watermark` onto `/synthesise` or `/synthesise/stream`. A live check of this team's Console setting was
+xAI's `x-watermark` onto `/synthesise` or `/synthesise/stream`. The stream says `X-Echo-Watermark: unknown`. A live check of this team's Console setting was
 not run: the default above is what the vendor docs state, not a measurement of this deployment.
 
 Echo offers no detection HTTP route for Grok or any other engine. Per-engine marks: [api.md](api.md#security).
@@ -120,10 +120,12 @@ voice's **name**, and the answer's `companion_id` (also `voice_clone_id`) is xAI
 This is where Grok differs from the other engines, whose answer repeats the `companion_id` you sent: the answer
 also carries the id you sent as `requested_companion_id`, so a client that keys its voices by its own id can
 store the pair. Your own id is not a `voice_clone_id`, and `DELETE /clones/{voice_id}` does not take it.
-Form fields: `audio` (exactly one), `companion_id`, and optionally `voice_name`, `language` and `description`.
-`reference_text` is accepted and ignored. Uploads over `GROK_MAX_CLIP_MB` (25) are `413`.
+Form fields: `audio` (exactly one), `companion_id`, and optionally `voice_name`, `language`, `description` and
+`consent_id`. `reference_text` is accepted and ignored. Uploads over `GROK_MAX_CLIP_MB` (25) are `413`.
 
 Cloning a real person's voice needs their consent, as on every engine ([api.md#security](api.md#security)).
+The clip is sent to xAI, which keeps the voice, so that consent must cover sending the voice to a third party.
+Grok keeps no `meta.json`: a named `consent_id` is stored in `GROK_DATA_DIR/consent.json` against xAI's voice id.
 
 ## The key and login
 

@@ -25,8 +25,13 @@ import xtts_server as xs
 
 
 class _Evil:
+    """Unpickled in full, it creates *marker*."""
+
+    def __init__(self, marker):
+        self.marker = marker
+
     def __reduce__(self):
-        return (os.system, ("touch /tmp/xtts_pwned_marker",))
+        return (os.system, (f"touch '{self.marker}'",))
 
 
 def _saved(obj) -> bytes:
@@ -42,14 +47,15 @@ def test_load_prompt_accepts_clone_format():
     assert torch.equal(out["gpt_cond_latent"], prompt["gpt_cond_latent"])
 
 
-def test_load_prompt_refuses_pickle_payload():
-    marker = "/tmp/xtts_pwned_marker"
-    if os.path.exists(marker):
-        os.unlink(marker)
-    blob = _saved({"gpt_cond_latent": _Evil(), "speaker_embedding": torch.zeros(1)})
+def test_load_prompt_refuses_pickle_payload(tmp_path):
+    marker = tmp_path / "pwned"
+    blob = _saved({"gpt_cond_latent": _Evil(marker), "speaker_embedding": torch.zeros(1)})
     with pytest.raises(ValueError):
         xs._load_prompt(blob)
-    assert not os.path.exists(marker)
+    assert not marker.exists()
+    # The payload is live: the full unpickler runs it, so a missing marker above means the loader refused it.
+    torch.load(io.BytesIO(blob), weights_only=False)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- the control: this test's own payload, which only touches a file in tmp_path
+    assert marker.exists()
 
 
 @pytest.mark.parametrize(
@@ -67,8 +73,8 @@ def test_load_prompt_rejects_bad_structure(obj):
         xs._load_prompt(_saved(obj))
 
 
-def test_get_clone_latents_uses_safe_loader(monkeypatch):
-    blob = _saved({"gpt_cond_latent": _Evil(), "speaker_embedding": torch.zeros(1)})
+def test_get_clone_latents_uses_safe_loader(monkeypatch, tmp_path):
+    blob = _saved({"gpt_cond_latent": _Evil(tmp_path / "pwned"), "speaker_embedding": torch.zeros(1)})
 
     class S3:
         def download_fileobj(self, bucket, key, buf):
@@ -263,7 +269,7 @@ def test_force_unload_ignores_leases(mgr):
 
 def _install(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (torch.zeros(1), torch.zeros(1)))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (torch.zeros(1), torch.zeros(1)))
 
 
 def test_stream_slow_consumer_gets_every_chunk(monkeypatch, mgr):
@@ -343,7 +349,7 @@ def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
 def test_stream_bad_clone_is_422_and_releases(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
 
-    def bad(req):
+    def bad(req, consumer=None):
         raise ValueError("Voice clone not found: x")
 
     monkeypatch.setattr(xs, "_resolve_latents", bad)

@@ -82,7 +82,7 @@ def _synthesise_raising(client, monkeypatch, exc):
     def boom(*args):
         raise exc
 
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (None, None))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (None, None))
     monkeypatch.setattr(xs, "_run_inference", boom)
     return client.post("/synthesise", json={"text": "hi", "speaker": "x"})
 
