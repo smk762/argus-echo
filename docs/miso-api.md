@@ -62,7 +62,7 @@ Request (`application/json`):
 | `context` | array | `null` | Previous utterances for continuity, oldest first. See [Context](#context) |
 | `seed` | integer | `null` | `0` to `4294967295`. Seeds the sampler before generation (python, numpy, torch CPU and CUDA). Without a clone it also fixes the otherwise random voice. See [api.md](api.md#reproducibility) |
 | `language` | string | `"en"` | `en`, or a region of it (`en-US`, `en_GB`). Anything else is `422`: Miso speaks English only |
-| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; a stream is stretched chunk by chunk and its concatenation equals `/synthesise`'s audio. `1.0` leaves it untouched |
+| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; the same time-stretch is applied independently to each streamed chunk, but the concatenated stream is not guaranteed to match `/synthesise`'s audio. `1.0` leaves it untouched |
 | `voice_description`, `instruction`, `emotion` | — | — | Accepted for XTTS compatibility and ignored |
 
 Response `200`:
