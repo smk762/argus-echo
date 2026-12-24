@@ -85,7 +85,9 @@ services:
       # upload reference clips without an explicit MISO_STT_URL. Pass through only when the host sets it, so a
       # suite-file MISO_STT_URL can still fill an unset container variable. `off` keeps transcription off.
       MISO_STT_URL:
+      MISO_STT_TOKEN:  # optional override for MISO_STT_URL; falls back to ECHO_API_TOKEN
       MISO_STT_TIMEOUT_S: ${MISO_STT_TIMEOUT_S:-60}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS:  # allow sending tokens to a plain-http broker or MISO_STT_URL (e.g. whisper:8031)
       ARGUS_PEER: miso  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
       # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so

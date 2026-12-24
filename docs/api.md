@@ -656,13 +656,7 @@ At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
 the GPU. Silence alone loads nothing. Nothing is stored.
 
-<<<<<<< HEAD
 `/transcribe`, `/transcriptions` and `/transcribe/stream` take the optional caller bearer `ECHO_API_TOKEN` on the
 same rule as TTS synthesis ([Security](#security)): open on a loopback bind while the token is unset, required
 when the bind is not loopback. `/transcriptions` makes the engine fetch URLs: its SSRF policy keeps it off private
 addresses, but anyone who can reach an open port can make it download from the internet.
-=======
-`/transcribe`, `/transcriptions` and `/transcribe/stream` are unauthenticated: keep the port on
-a trusted network. `/transcriptions` makes the engine fetch URLs: its SSRF policy keeps it off private addresses,
-but anyone who can reach the port can make it download from the internet.
->>>>>>> origin/dev

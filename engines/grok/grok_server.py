@@ -788,7 +788,7 @@ def _caller_bind_is_loopback() -> bool:
     # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
     # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
     # server with no published bind uses UVICORN_HOST (unset counts as every interface).
-    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or os.environ.get("ECHO_BIND") or "").strip()
+    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
     if published:
         return is_loopback_host(published)
     listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"

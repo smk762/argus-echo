@@ -224,7 +224,7 @@ def _configure(*args, **kwargs):
 structlog.configure = _configure
 
 from argus_cortex.auth import admin_bearer, check_bearer
-from argus_cortex.net import is_loopback_host
+from argus_cortex.net import is_loopback_host, plaintext_credential_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
 from stt_opt_in import stt_opt_in, stt_url, suite_whisper_ignored
@@ -1918,6 +1918,28 @@ def _stt_upstream_error(r) -> str:
     return str(body)[:200]
 
 
+_stt_token_refusal_logged = False
+
+
+def _stt_auth_headers() -> dict[str, str]:
+    """Bearer header for MISO_STT_URL when MISO_STT_TOKEN or ECHO_API_TOKEN is set. Never crosses plain http
+    to a host that is neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (argus-cortex's rule)."""
+    global _stt_token_refusal_logged
+    token = (suite_settings.get("MISO_STT_TOKEN") or _caller_token()).strip()
+    if not token:
+        return {}
+    if host := plaintext_credential_host(STT_URL):
+        if not _stt_token_refusal_logged:
+            _stt_token_refusal_logged = True
+            logger.error(
+                "stt_token_refused_plain_http",
+                host=host,
+                hint="use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
+            )
+        return {}
+    return {"Authorization": f"Bearer {token}"}
+
+
 def _transcribe_clips(pieces: list, language: str) -> tuple[str, dict]:
     """Transcribe each clip's stored audio on MISO_STT_URL, in clip order.
 
@@ -1929,11 +1951,12 @@ def _transcribe_clips(pieces: list, language: str) -> tuple[str, dict]:
 
     texts: list[str] = []
     info: dict = {"language": language}
+    headers = _stt_auth_headers()
     try:
         with httpx.Client(base_url=STT_URL, timeout=STT_TIMEOUT_S, transport=_STT_TRANSPORT) as client:
             for i, piece in enumerate(pieces):
                 files = {"audio": (f"clip{i}.wav", _ref_wav_bytes(piece), "audio/wav")}
-                r = client.post("/transcribe", files=files, data={"language": language})
+                r = client.post("/transcribe", files=files, data={"language": language}, headers=headers)
                 if r.status_code == 503:
                     raise STTError(
                         f"Speech-to-text engine busy or loading: {_stt_upstream_error(r)}",
@@ -2056,7 +2079,7 @@ def _caller_bind_is_loopback() -> bool:
     # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
     # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
     # server with no published bind uses UVICORN_HOST (unset counts as every interface).
-    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or os.environ.get("ECHO_BIND") or "").strip()
+    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
     if published:
         return is_loopback_host(published)
     listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
