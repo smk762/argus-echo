@@ -82,6 +82,9 @@
 
 ### Fixed
 
+- **The Miso image starts again.** Its Dockerfile did not copy `stt_opt_in.py`, which the server imports, so an image
+  built since that file was added stopped with `ModuleNotFoundError`. A repo test now checks that every image copies
+  the engine modules its server imports.
 - XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
   and every later request ran on them; now `/health` says `error` and the next request loads the model again.
   A move that dies on a CUDA error other than out-of-memory makes `/health` `503 gpu_error`, as one in synthesis does.
