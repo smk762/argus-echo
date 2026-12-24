@@ -1314,6 +1314,64 @@ class OwnerTests(_Base):
             headers=self.auth(token),
         )
 
+    def speak(self, path, token, clone_id="voice_clones/alice/prompt.pt"):
+        r = self.client.post(path, json={"text": "Hello.", "voice_clone_id": clone_id}, headers=self.auth(token))
+        self.assertEqual(r.status_code, 422, r.text)
+        return r.json()["error"]
+
+    def test_only_the_owner_synthesises_in_an_owned_clones_voice(self):
+        self.own("alice")
+        self.own("bob", "-")
+        base = tts_server._mgr._base_model
+        # Synthesis that gets past the clone stops here, with a text of its own.
+        base.generate_voice_clone.side_effect = tts_server.RequestRefused("reached generation")
+        refused = "Voice clone prompt not found: voice_clones/alice/prompt.pt"
+        for path in ("/synthesise", "/synthesise/stream"):
+            with self.subTest(path=path):
+                tts_server._clone_cache.clear()
+                base.generate_voice_clone.reset_mock()
+                for token in (None, COMPOSER, "not-a-token-0123456789"):
+                    self.assertEqual(self.speak(path, token), refused)
+                missing = "voice_clones/nobody/prompt.pt"
+                self.assertEqual(self.speak(path, None, missing), f"Voice clone prompt not found: {missing}")
+                base.generate_voice_clone.assert_not_called()
+                self.assertEqual(self.speak(path, MASK), "reached generation")
+                # Cached by its owner's request, it is still the owner's alone.
+                self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+                self.assertEqual(self.speak(path, COMPOSER), refused)
+                self.assertEqual(self.speak(path, None, "voice_clones/bob/prompt.pt"), "reached generation")
+
+    def test_only_a_clones_own_key_is_a_voice_clone_id(self):
+        # Any other spelling would be looked up without knowing whose clone it is.
+        self.own("alice")
+        prompt = self.s3.objects["voice_clones/alice/prompt.pt"]
+        for key in (
+            "voice_clones//alice/prompt.pt",
+            "/voice_clones/alice/prompt.pt",
+            "alice",
+            "voice_clones/alice/prompt.pt\n",
+        ):
+            self.s3.objects[key] = prompt
+            for consumer in (None, "argus-mask"):
+                with self.assertRaisesRegex(tts_server.RequestRefused, "not found", msg=repr(key)):
+                    tts_server._load_clone_for(key, consumer)
+
+    def test_the_owner_check_and_the_load_hold_the_clones_lock(self):
+        self.own("alice")
+        lock = tts_server._clone_lock("alice")  # kept referenced: the registry is weak
+        held = []
+        with contextlib.ExitStack() as stack:
+            for name in ("_owned_by_another", "_get_clone_prompt"):
+                real = getattr(tts_server, name)
+
+                def recording(*args, real=real):
+                    held.append(lock.locked())
+                    return real(*args)
+
+                stack.enter_context(mock.patch.object(tts_server, name, recording))
+            tts_server._load_clone_for("voice_clones/alice/prompt.pt", "argus-mask")
+        self.assertEqual(held, [True, True])
+
     def test_another_consumer_gets_404_and_changes_nothing(self):
         self.own("alice")
         before = dict(self.s3.objects)

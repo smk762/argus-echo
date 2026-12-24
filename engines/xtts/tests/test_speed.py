@@ -20,7 +20,7 @@ def test_effective_speed():
 def client(monkeypatch):
     monkeypatch.setattr(xs, "_gpu_fault", None, raising=False)
     monkeypatch.setattr(xs, "_gpu_memory_info", lambda: None)
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (None, None))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (None, None))
     return TestClient(xs.app, raise_server_exceptions=False)
 
 

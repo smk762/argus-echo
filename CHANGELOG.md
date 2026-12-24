@@ -10,6 +10,13 @@
 
 ### Security
 
+- **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
+  `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
+  caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
+  clone's own key, `voice_clones/<id>/prompt.pt`. **Migration:** a client that speaks in its own clones sends its
+  token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
+  `WYOMING_QWEN_TOKEN` and, on a compose network, name the engine in `WYOMING_XTTS_PLAIN_HTTP_HOSTS` (`xtts:8031`),
+  `WYOMING_MISO_PLAIN_HTTP_HOSTS` or `WYOMING_QWEN_PLAIN_HTTP_HOSTS`.
 - **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
   `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
   as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's

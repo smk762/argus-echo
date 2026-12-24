@@ -316,6 +316,8 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
     environment:
       TTS_URL: ${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}
+      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-}  # a consumer's token, to speak in its owned clones (as wyoming-grok's)
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}  # e.g. xtts:8031; empty: https or loopback only
 
   wyoming-miso:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-miso]
@@ -328,6 +330,8 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
     environment:
       TTS_URL: ${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}
+      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-}  # a consumer's token, to speak in its owned clones (as wyoming-grok's)
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}  # e.g. miso:8031; empty: https or loopback only
       WYOMING_TTS_PROGRAM_NAME: miso
       WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
       WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
@@ -348,6 +352,8 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
     environment:
       TTS_URL: ${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}
+      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-}  # a consumer's token, to speak in its owned clones (as wyoming-grok's)
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}  # e.g. qwen:8031; empty: https or loopback only
       XTTS_DEFAULT_SPEAKER: ${WYOMING_QWEN_SPEAKER:-ryan}
       WYOMING_TTS_PROGRAM_NAME: qwen
       WYOMING_TTS_PROGRAM_DESC: Qwen3-TTS (built-in speakers)

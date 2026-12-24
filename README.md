@@ -108,7 +108,7 @@ clones (xAI stores its custom voices) and keeps its WAVs on local disk for a day
 `/admin/*` is closed until `ARGUS_ADMIN_TOKEN` is set (`openssl rand -hex 32`). The clone routes (create, download,
 replace, delete) need a named consumer's token from `ECHO_CLONE_TOKENS` (`argus-mask:<token>,agent-composer:<token>`)
 and are closed until one is configured; the engine logs who called and records them as the clone's `owner`, and
-other consumers get `404` from an owned clone's download, replace and delete. On Grok, synthesis spends your xAI credit, so it needs a consumer's token too. **On the other engines synthesis is always open, and `GET /clones` is on all of them**: keep the ports on a trusted network or behind an authenticating gateway, and reach engines and the
+other consumers get `404` from an owned clone's download, replace and delete, and can't synthesise with it. On Grok, synthesis spends your xAI credit, so it needs a consumer's token too. **On the other engines synthesis is open except in an owned clone's voice, and `GET /clones` is on all of them**: keep the ports on a trusted network or behind an authenticating gateway, and reach engines and the
 broker from other machines over https (`https://<service>.smk.dog`-style), never plain http.
 Generated audio is served without a token too: Miso's local store and Grok answer a `GET` on a generated file's
 URL for anyone who has it. The URL carries a random name, and Miso serves generated audio only, never a clone's files.
