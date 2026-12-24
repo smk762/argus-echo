@@ -90,6 +90,7 @@ services:
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -143,6 +144,7 @@ services:
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -193,6 +195,7 @@ services:
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
       ARGUS_GPU_BROKER_TOKEN: ${ARGUS_GPU_BROKER_TOKEN:-}
@@ -280,6 +283,7 @@ services:
       XAI_API_KEY: ${XAI_API_KEY:-}
       # Neither opt-out (ECHO_CLONE_INSECURE, GROK_SYNTHESIS_INSECURE) is passed: both need a loopback bind.
       ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
+      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
       GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
       GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
       GROK_MAX_CHARS: ${GROK_MAX_CHARS:-5000}

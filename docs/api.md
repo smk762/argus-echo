@@ -73,7 +73,10 @@ is the seed applied, or `null` when unseeded or unsupported — Grok always retu
 the weights that generated this utterance: `checkpoint` (the name loaded with `/admin/load`, or `null` for stock)
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
-`checkpoint` and `weights_fingerprint` are that slot's. Miso reports none of these.
+`checkpoint` and `weights_fingerprint` are that slot's. Every TTS engine also returns `engine`, `model`
+(Qwen's slot, XTTS's checkpoint or `xtts-v2`, Miso's `MISO_MODEL`, Grok's voice id), `clone` (the
+`voice_clone_id`, or `null`) and `renderer` (`local` on Miso, XTTS and Qwen; `xai` on Grok, where a third party
+rendered the audio).
 
 `/synthesise/stream` answers `200` with `Content-Type: application/octet-stream` and the PCM layout in headers:
 
@@ -90,7 +93,10 @@ weights generating the stream, with the other headers, before the first byte:
 | --- | --- | --- |
 | `X-Echo-Checkpoint` | XTTS, Qwen | The checkpoint name, percent-encoded (`forge/run%207`); empty for stock weights |
 | `X-Echo-Weights` | XTTS, Qwen | The [weights fingerprint](#weights-fingerprint) |
-| `X-Echo-Model` | Qwen | `base` or `custom_voice`, as `model` above |
+| `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id. Percent-encoded |
+| `X-Echo-Engine` | every TTS engine | `miso`, `xtts-v2`, `qwen-tts` or `grok` |
+| `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
+| `X-Echo-Renderer` | every TTS engine | `local` on Miso, XTTS and Qwen; `xai` on Grok (a third party rendered the audio) |
 
 These (and the `/synthesise` fields) are read under the request's model lease, which it holds until the last
 byte. `/admin/load` answers `409` while any lease is held, so the weights can't change between the header and the
@@ -203,7 +209,9 @@ Built-in speakers (`GET /speakers` → `{"speakers": [{"id", "name", "language",
 On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 
 `POST /clone-voice` is `multipart/form-data` with one or more `audio` files, `reference_text` (the transcript;
-Miso needs it) and `companion_id` (`^[A-Za-z0-9_-]{1,64}$`). Miso fills an empty `reference_text` from the
+Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
+mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
+voice id). `ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored at
 `voice_clones/<companion_id>/prompt.pt` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns: that full key,
@@ -431,6 +439,13 @@ compare checkpoints fairly clone the reference under each.
   `ARGUS_GPU_BROKER_FALLBACK` (default `lease`); with no broker token, the engine registers without its admin
   token, so the broker can't unload its models. A warning names the variable, never a token.
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
+  (`argus_cortex.consent`). `/clone-voice` accepts that record's id as the form field `consent_id` and
+  stores it in the clone's `meta.json` (Miso, XTTS, Qwen). Echo does not look the record up: the id is
+  the caller's statement that consent exists. Default off, so a client that sends no id still clones.
+  `ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
+  clone lives at xAI, which keeps the voice: the engine stores the id locally in
+  `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
+  voice to that third party. Keep `GROK_DATA_DIR` on a volume, or the records go with the container.
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
 - **Watermarking stays as each engine already does it, and echo offers no detection route.** Miso keeps its
   existing SilentCipher mark on `/synthesise` and does not watermark `/synthesise/stream` (the mark needs the
