@@ -207,9 +207,8 @@ async def _fetch_speakers() -> list[str]:
 def _clone_key(companion_id: str) -> str:
     """Resolve an advertised clone id to the full S3 key XTTS loads it from.
 
-    XTTS treats ``voice_clone_id`` as the literal S3 object key
-    (``voice_clones/<companion_id>/prompt.pt``), not the bare id — passing the
-    bare id yields a 422. Prefer the key learned from ``/clones``; fall back to
+    XTTS up to 0.4.0 takes only that key (``voice_clones/<companion_id>/prompt.pt``)
+    and answers the bare id with a 422; later versions take both. Prefer the key learned from ``/clones``; fall back to
     the well-known layout when we have not listed clones on this connection.
 
     The id comes from the Wyoming client. A full key is taken only if the
