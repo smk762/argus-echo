@@ -126,6 +126,14 @@ def test_an_engine_from_before_languages_is_not_failed_for_it() -> None:
     assert report.ok and _finding(report, "support") is None
 
 
+@pytest.mark.parametrize("support", [{"languages": None}, {"honoured_fields": None}])
+def test_an_explicit_null_languages_or_honoured_fields_fails(support) -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, **support}))
+    assert not report.ok
+    finding = _finding(report, "support")
+    assert not finding.ok and finding.detail == f"{next(iter(support))} is null"
+
+
 @pytest.mark.parametrize(
     "support",
     [{"languages": "en"}, {"languages": []}, {"languages": ["en", ""]}, {"honoured_fields": [1]}],
