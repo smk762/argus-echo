@@ -55,7 +55,7 @@ def verify(root: Path, pinned: dict[str, str]) -> list[str]:
             errors.append(f"{name}: found {len(matches)} times under {root}")
             continue
         actual = sha256_file(matches[0])
-        if actual != digest:
+        if actual.strip().lower() != digest.strip().lower():
             errors.append(f"{name}: sha256 {actual} != pinned {digest}")
     return errors
 
