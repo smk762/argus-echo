@@ -8,7 +8,7 @@ leaves the pickles, for going back to an older version. A clone it can't convert
 the exit status is 1. Running it again is safe.
 
 This is the only place that unpickles a clone. ``weights_only=True`` narrows what a pickle can do but has known
-bypasses (ADR 0013), so run it only on storage that nobody but this engine could write to. Otherwise delete the clones
+bypasses (ADR 0012), so run it only on storage that nobody but this engine could write to. Otherwise delete the clones
 and make them again.
 """
 

@@ -2442,7 +2442,7 @@ async def list_clones():
 # doesn't change that.
 #
 # A stored clone is the same prompt.safetensors, beside its meta.json, so this server has no unpickler to reach
-# (ADR 0013). voice_clones/<id>/prompt.pt is still the clone's public voice_clone_id, but an object at that key is a
+# (ADR 0012). voice_clones/<id>/prompt.pt is still the clone's public voice_clone_id, but an object at that key is a
 # pickle an older version wrote: never read here, only converted by migrate_clones.py.
 _ARCHIVE_PROMPT = "prompt.safetensors"
 _LEGACY_ARCHIVE_PROMPT = "prompt.pt"

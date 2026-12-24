@@ -1039,7 +1039,9 @@ class CloneVoiceMetaTests(_Base):
         self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
         self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
         self.assertIs(tts_server._clone_cache[key], cached)
-        self.assertTrue(tts_server._prompt_from_safetensors(self.s3.objects[tts_server._prompt_object(key)])[0].x_vector_only_mode)
+        self.assertTrue(
+            tts_server._prompt_from_safetensors(self.s3.objects[tts_server._prompt_object(key)])[0].x_vector_only_mode
+        )
 
     def test_meta_write_that_commits_then_fails_is_rolled_back_on_replace(self):
         # A timeout after S3 stored the new meta.json must not leave meta describing a prompt that was never replaced.

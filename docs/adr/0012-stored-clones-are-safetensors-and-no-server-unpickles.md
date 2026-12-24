@@ -7,9 +7,7 @@ superseded-by: []
 tags: [security, cloning, storage]
 ---
 
-# 0013. Stored clones are `prompt.safetensors`, and no engine server unpickles a clone
-
-(0012 is taken by an open PR, #293.)
+# 0012. Stored clones are `prompt.safetensors`, and no engine server unpickles a clone
 
 ## Context and problem
 
