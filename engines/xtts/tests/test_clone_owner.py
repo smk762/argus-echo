@@ -16,6 +16,18 @@ MASK, COMPOSER = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef
 TOKENS = f"argus-mask:{MASK},agent-composer:{COMPOSER}"
 
 
+def test_the_listing_never_names_the_consumer_that_owns_a_clone(env):
+    # GET /clones takes no token, and the clone ids it lists are the lookup keys for the gated download, delete,
+    # replace and synthesis routes: who owns a clone is behind those, not in the listing.
+    _store(env, "alice", "argus-mask")
+    r = env.client.get("/clones")
+    assert r.status_code == 200, r.text
+    (listed,) = r.json()["clones"]
+    assert "owner" not in listed
+    assert "argus-mask" not in r.text
+    assert json.loads(env.s3.objects["voice_clones/alice/meta.json"])["owner"] == "argus-mask"  # stored file intact
+
+
 class _S3:
     """One bucket, the engine's. A call that names any other bucket fails the test: these tests are about who may
     reach a clone, and a read, listing or delete aimed at the wrong bucket must not pass for the right one."""
