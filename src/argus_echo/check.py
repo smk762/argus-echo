@@ -1,7 +1,7 @@
 """Check a running engine against the argus-echo contracts it advertises.
 
-``/health`` names the engine's capabilities (``tts``, ``stt``); one that names none is a ``tts`` engine. Only the
-matching checks run. Read-only by default: ``/health``, ``/speakers`` and ``/clones`` load nothing. ``speak`` also
+``/health`` names the engine's capabilities (``tts``, ``stt``), and only the matching checks run. One that names none is
+checked as ``tts``: a fallback for older and third-party engines, reported as one. Read-only by default: ``/health``, ``/speakers`` and ``/clones`` load nothing. ``speak`` also
 streams one utterance and ``transcribe`` posts one clip, and either loads the model if it is not loaded (that can
 take minutes for Miso 8B).
 """
@@ -74,6 +74,18 @@ def _get_json(client: httpx.Client, report: Report, path: str) -> object | None:
         return None
 
 
+def _named_capabilities(health: dict) -> tuple[tuple[str, ...], str]:
+    """The capabilities *health* names, or ``DEFAULT_CAPABILITIES`` and why ``check`` fell back to them."""
+    if "capabilities" not in health:
+        return DEFAULT_CAPABILITIES, "/health has no `capabilities`"
+    named = health["capabilities"]
+    if not isinstance(named, list) or not all(isinstance(c, str) for c in named):
+        return DEFAULT_CAPABILITIES, "/health `capabilities` is not a list of strings"
+    if not named:
+        return DEFAULT_CAPABILITIES, "/health `capabilities` is empty"
+    return tuple(named), ""
+
+
 def check(
     url: str,
     *,
@@ -95,6 +107,7 @@ def check(
     with httpx.Client(base_url=url, timeout=timeout, transport=transport) as client:
         loaded = False
         capabilities: tuple[str, ...] = DEFAULT_CAPABILITIES
+        fallback = "/health could not be read"
         body = _get_json(client, report, "/health")
         if body is not None:
             try:
@@ -105,19 +118,22 @@ def check(
                 extra = body if isinstance(body, dict) else {}
                 engine = extra.get("engine") or "?"
                 loaded = health.model_state in ("gpu", "cpu")
-                advertised = extra.get("capabilities")
-                if isinstance(advertised, list) and advertised and all(isinstance(c, str) for c in advertised):
-                    capabilities = tuple(advertised)
+                capabilities, fallback = _named_capabilities(extra)
                 report.add(
                     "GET /health",
                     True,
                     f"engine={engine} model={extra.get('model')} model_state={health.model_state} busy={health.busy} "
-                    f"capabilities={','.join(capabilities)}",
+                    f"capabilities={'none named' if fallback else ','.join(capabilities)}",
                 )
                 _check_service(report, extra)
                 _check_support(report, extra)
                 _check_identity(report, extra)
 
+        if fallback:
+            served = ",".join(capabilities)
+            report.add(
+                "capabilities", True, f"fallback: {fallback}, so checking it as {served}, which it may not serve"
+            )
         if "tts" in capabilities:
             _check_tts(
                 client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout, token=token

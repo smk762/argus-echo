@@ -136,6 +136,31 @@ def test_malformed_languages_or_honoured_fields_fail(support) -> None:
     assert not _finding(report, "support").ok
 
 
+@pytest.mark.parametrize(
+    ("health", "why"),
+    [
+        (HEALTH, "has no `capabilities`"),
+        ({**HEALTH, "capabilities": []}, "is empty"),
+        ({**HEALTH, "capabilities": "stt"}, "is not a list of strings"),
+        ({**HEALTH, "capabilities": ["stt", 1]}, "is not a list of strings"),
+        ({"status": "ok"}, "could not be read"),
+    ],
+)
+def test_an_engine_that_names_no_capabilities_is_reported_as_a_fallback(health, why) -> None:
+    seen: list[str] = []
+    report = check("http://e", transport=engine(health=health, seen=seen))
+    fallback = _finding(report, "capabilities")
+    assert fallback.ok and fallback.detail.startswith("fallback: ") and why in fallback.detail
+    assert "GET /clones" in seen  # the tts suite still runs
+    assert "capabilities=tts" not in _finding(report, "GET /health").detail
+
+
+def test_an_engine_that_names_tts_is_not_a_fallback() -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, "capabilities": ["tts"]}))
+    assert report.ok and _finding(report, "capabilities") is None
+    assert "capabilities=tts" in _finding(report, "GET /health").detail
+
+
 def test_engine_without_clone_list_is_not_a_failure() -> None:
     report = check("http://e", transport=engine(clones=404))
     assert report.ok

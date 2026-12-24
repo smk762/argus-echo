@@ -18,6 +18,9 @@
 
 ### Changed
 
+- **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
+  checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
+  `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
 - **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
   `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
   Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
