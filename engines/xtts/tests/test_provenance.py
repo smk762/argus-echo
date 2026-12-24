@@ -10,7 +10,7 @@ from test_cpu_fallback import _CpuMgr, _StreamModel
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (None, None))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (None, None))
     monkeypatch.setattr(xs, "_run_inference", lambda *a: [0.0] * 240)
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key: f"http://s3/{key}")
     monkeypatch.setattr(xs, "_mgr", _CpuMgr(_StreamModel()))

@@ -423,12 +423,11 @@ compare checkpoints fairly clone the reference under each.
   voice in the xAI console, or add `"<voice_id>": "<consumer>"` to `owners.json` to give it to a consumer. Keep
   `GROK_DATA_DIR` on a volume, or the records go with the container.
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
-- **Miso speaks in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
+- **Miso, XTTS and Qwen speak in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
   with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
-  included, gets the `422 Voice clone not found` a missing clone gets ([Clone owners](#clone-owners)).
-- **No other route is authenticated**: synthesis on XTTS and Qwen, Miso synthesis without a clone or with an unowned
-  one, `GET /clones` (a clone's id, name, owner and metadata, which the
-  Wyoming bridge reads) and `/analyze-clips`. Anyone who can reach XTTS or Qwen can synthesise with any clone. `compose.yaml` publishes every port on `ECHO_BIND`, which
+  included, gets the `422` a missing clone gets ([Clone owners](#clone-owners)).
+- **No other route is authenticated**: synthesis on Miso, XTTS and Qwen without a clone or with an unowned one, `GET /clones` (a clone's id, name, owner and metadata, which the
+  Wyoming bridge reads) and `/analyze-clips`. `compose.yaml` publishes every port on `ECHO_BIND`, which
   defaults to `127.0.0.1`, so by default only the host itself reaches them. Widen it only to a trusted network, or
   put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine from
   another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses the
@@ -465,15 +464,17 @@ its download, from `DELETE`, and from anything that would overwrite it:
 not. Nothing is written, and the owner stays. "Another caller" includes an anonymous one under
 `ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
 before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
-importing it records the caller as its owner. The check runs under the clone's write lock, so it holds for the
-write it guards. On Miso, synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs the owner's bearer too;
-anyone else gets `422 Voice clone not found`, as for a missing clone. Grok keeps no clone archive, so it records the
+importing it records the caller as its owner. That is deliberate: such a clone has nobody to ask, so the first
+consumer to re-create it adopts it. The check runs under the clone's write lock, so it holds for the
+write it guards. Synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs
+the owner's bearer too; anyone else gets the `422` of a missing clone. A Wyoming bridge that offers an owned clone needs
+its owner's token (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN` in compose). Grok keeps no clone archive, so it records the
 consumer that made each voice through `/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}`
 answers `404` to every other caller under the same rule. Unlike the other engines' clones, a Grok voice with no
 recorded owner (one made in the xAI console) is not open: no consumer's token deletes it, because xAI's delete
 can't be undone and a lost `owners.json` would otherwise open every voice the team has.
 xAI assigns every new voice its own id, so Grok's `/clone-voice` never overwrites one. Unchanged for now: `GET /clones`
-lists every clone, and XTTS, Qwen and Grok synthesis take any `voice_clone_id`. A per-user login (argus-cortex#327)
+lists every clone, and Grok synthesis takes any `voice_clone_id`. A per-user login (argus-cortex#327)
 revisits these.
 
 ## Speech to text
@@ -634,6 +635,6 @@ At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
 the GPU. Silence alone loads nothing. Nothing is stored.
 
-`/transcribe`, `/transcriptions` and `/transcribe/stream` are unauthenticated, like the TTS routes: keep the port on
+`/transcribe`, `/transcriptions` and `/transcribe/stream` are unauthenticated: keep the port on
 a trusted network. `/transcriptions` makes the engine fetch URLs: its SSRF policy keeps it off private addresses,
 but anyone who can reach the port can make it download from the internet.

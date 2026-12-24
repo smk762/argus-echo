@@ -269,7 +269,7 @@ def test_force_unload_ignores_leases(mgr):
 
 def _install(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (torch.zeros(1), torch.zeros(1)))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (torch.zeros(1), torch.zeros(1)))
 
 
 def test_stream_slow_consumer_gets_every_chunk(monkeypatch, mgr):
@@ -349,7 +349,7 @@ def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
 def test_stream_bad_clone_is_422_and_releases(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
 
-    def bad(req):
+    def bad(req, consumer=None):
         raise ValueError("Voice clone not found: x")
 
     monkeypatch.setattr(xs, "_resolve_latents", bad)

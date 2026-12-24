@@ -1266,16 +1266,18 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
     recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
-    one whose meta.json is missing or unreadable. Hold ``_clone_write_lock(companion_id)``, so the answer still holds
+    one with no meta.json. A corrupt one fails closed by raising ``RuntimeError`` (a 500, as on XTTS). Hold ``_clone_write_lock(companion_id)``, so the answer still holds
     when the caller acts on it. A storage failure raises: it is not "no owner"."""
     key = f"voice_clones/{companion_id}/meta.json"
     if not _storage.exists(key):
         return False
     try:
         meta = json.loads(_storage.get(key).decode("utf-8"))
-    except ValueError:
-        return False
-    owner = meta.get("owner") if isinstance(meta, dict) else None
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"clone metadata for {companion_id} must be a JSON object")
+    owner = meta.get("owner")
     return owner is not None and owner != consumer
 
 

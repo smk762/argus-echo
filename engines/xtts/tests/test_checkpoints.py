@@ -514,6 +514,8 @@ def test_a_stream_leaves_the_gate_when_it_ends(speaking, torch_calls):
 
 def test_a_stream_whose_client_left_while_it_waited_generates_nothing(speaking, mgr, torch_calls):
     class Gone:
+        headers: dict = {}
+
         async def is_disconnected(self):
             return True
 

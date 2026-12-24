@@ -467,7 +467,7 @@ class SynthesiseFileIoTests(unittest.TestCase):
 
             return wrapper
 
-        async def fake_generate(req, identity=None):
+        async def fake_generate(req, identity=None, consumer=None):
             nonlocal generated
             generated = True
             return np.zeros(2400, dtype="<f4"), 24000

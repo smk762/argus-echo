@@ -14,7 +14,7 @@ from test_checkpoints import CheckpointTestCase  # noqa: E402
 class ProvenanceTests(CheckpointTestCase):
     def test_synthesise_names_engine_clone_and_local_renderer(self):
         clone = "voice_clones/x/prompt.pt"
-        with mock.patch.object(tts_server, "_get_clone_prompt", lambda clone_id: ["prompt"]):
+        with mock.patch.object(tts_server, "_load_clone_for", lambda clone_id, consumer: ["prompt"]):
             r = self.client.post("/synthesise", json={"text": "hello there", "voice_clone_id": clone})
         self.assertEqual(r.status_code, 200, r.text)
         out = r.json()
@@ -26,7 +26,7 @@ class ProvenanceTests(CheckpointTestCase):
     def test_stream_headers_name_engine_clone_and_local_renderer(self):
         clone = "voice_clones/x/prompt.pt"
         self.load(None)
-        with mock.patch.object(tts_server, "_get_clone_prompt", lambda clone_id: ["prompt"]):
+        with mock.patch.object(tts_server, "_load_clone_for", lambda clone_id, consumer: ["prompt"]):
             r = self.client.post("/synthesise/stream", json={"text": "hi", "voice_clone_id": clone})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.headers["x-echo-engine"], "qwen-tts")

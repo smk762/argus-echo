@@ -1157,14 +1157,34 @@ def _get_clone_latents(clone_id: str):
     return prompt
 
 
-def _resolve_latents(req) -> tuple:
+_CLONE_KEY_RE = re.compile(r"voice_clones/([A-Za-z0-9_-]{1,64})/prompt\.pt")
+
+
+def _load_clone_for(clone_id: str, consumer: str | None):
+    """A stored clone's prompt for a synthesis caller: the owner check and the load, as one step under the clone's
+    write lock, so the prompt is the one whose owner was checked (cached or not). An owned clone speaks only for its
+    owner; anyone else gets what a missing clone gets, so the answer doesn't say it exists. A clone with no recorded
+    owner stays open to every caller (docs/api.md#clone-owners). ``consumer`` is None for a caller with no valid
+    bearer. Only a clone's own key is accepted: another spelling would name a prompt whose owner wasn't looked up."""
+    match = _CLONE_KEY_RE.fullmatch(clone_id)
+    if match is None:
+        raise ValueError(f"Voice clone not found: {clone_id}")
+    with _clone_write_lock(match[1]):
+        if _owned_by_another(match[1], consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=match[1])
+            raise ValueError(f"Voice clone not found: {clone_id}")
+        return _get_clone_latents(clone_id)
+
+
+def _resolve_latents(req, consumer: str | None = None) -> tuple:
     """Return (gpt_cond_latent, speaker_embedding) on the model's device for a
-    request, from a stored clone, a built-in speaker, or a default fallback."""
+    request, from a stored clone, a built-in speaker, or a default fallback.
+    ``consumer`` is the caller's ECHO_CLONE_TOKENS name: an owned clone needs its owner's."""
     model = _mgr.model
     device = next(model.parameters()).device
 
     if getattr(req, "voice_clone_id", None):
-        prompt = _get_clone_latents(req.voice_clone_id)
+        prompt = _load_clone_for(req.voice_clone_id, consumer)
         gpt = _device_tensor(prompt["gpt_cond_latent"], device)
         spk = _device_tensor(prompt["speaker_embedding"], device)
         return gpt, spk
@@ -1437,12 +1457,13 @@ def _run_inference(text: str, language: str, gpt, spk, speed: float, seed: Optio
 
 
 @app.post("/synthesise")
-async def synthesise(req: SynthesiseRequest):
+async def synthesise(req: SynthesiseRequest, request: Request = None):
     """Generate speech, upload WAV to S3, return the public URL."""
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     t_req = time.monotonic()
+    consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
     # The lease keeps the model where it is (GPU, or CPU for device "cpu" or a
     # fallback) from latent resolution to the end of inference; the idle eviction
     # can't move it mid-synthesis. A promotion with no room raises GpuUnavailable
@@ -1453,9 +1474,11 @@ async def synthesise(req: SynthesiseRequest):
 
         try:
             language = _normalise_language(req.language)
-            gpt, spk = await _thread(_resolve_latents, req)
+            gpt, spk = await _thread(_resolve_latents, req, consumer)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
+        except Exception as exc:
+            return _voice_error_response(exc)
 
         job_id = str(uuid.uuid4())
         speed = _effective_speed(req.speed)
@@ -1544,6 +1567,15 @@ class _PCMStreamResponse(StreamingResponse):
             self._stop.set()
 
 
+def _voice_error_response(exc: Exception) -> JSONResponse:
+    """The answer when a request's voice could not be read (S3 down, a corrupt ``meta.json``): the detail is logged."""
+    refused = _gpu_error_response(exc, "xtts_gpu_oom") if isinstance(exc, RuntimeError) else None
+    if refused is not None:
+        return refused
+    logger.error("xtts_voice_failed", error=str(exc), exc_info=True)
+    return JSONResponse(status_code=500, content={"error": "The requested voice could not be loaded"})
+
+
 @app.post("/synthesise/stream")
 async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream raw 24 kHz mono float32 PCM as it is generated (XTTS
@@ -1557,6 +1589,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
+    consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
     speed = _effective_speed(req.speed)
     loop = asyncio.get_running_loop()
 
@@ -1573,9 +1606,11 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # not a truncated 200 stream.
         try:
             language = _normalise_language(req.language)
-            gpt, spk = await _thread(_resolve_latents, req)
+            gpt, spk = await _thread(_resolve_latents, req, consumer)
         except ValueError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc)})
+        except Exception as exc:
+            return _voice_error_response(exc)
         device = next(_mgr.model.parameters()).device
         gpt, spk = _device_tensor(gpt, device), _device_tensor(spk, device)
 
@@ -2361,6 +2396,16 @@ def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
 
 
 
+def _bearer_consumer(header: str | None) -> str | None:
+    """The ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
+    Every token is compared, so the time taken doesn't say which one matched."""
+    consumer = None
+    for name, token in _clone_tokens():
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    return consumer
+
+
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     audio: list[UploadFile] = File(...),
@@ -2728,6 +2773,8 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
 def _delete_clone(companion_id: str) -> int:
     """Delete every S3 object under ``voice_clones/{companion_id}/``.
 
+    ``meta.json`` goes last, and stays if anything else could not be deleted: it records the owner, and a prompt left
+    without it would be an unowned clone, open to every caller. The next delete finishes the job.
     Returns the number of objects removed and evicts the clone's cached latents.
     Raises ``FileNotFoundError`` when nothing exists under the prefix.
     """
@@ -2751,8 +2798,15 @@ def _delete_clone(companion_id: str) -> int:
     deleted = 0
     failed: list[str] = []
     try:
-        for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
-            batch = keys[i : i + 1000]
+        meta = [k for k in keys if k["Key"] == f"{prefix}meta.json"]
+        rest = [k for k in keys if k not in meta]
+        # S3 delete_objects caps at 1000/call
+        for batch in [*(rest[i : i + 1000] for i in range(0, len(rest), 1000)), meta]:
+            if batch is meta and failed:
+                failed += [f"{k['Key']}: kept, it records the owner" for k in meta]
+                break
+            if not batch:
+                continue
             # A per-key failure is not an exception: it comes back in "Errors".
             resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
             deleted += len(resp.get("Deleted") or [])

@@ -88,7 +88,7 @@ from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import ClientDisconnect, HTTPConnection
+from starlette.requests import ClientDisconnect, HTTPConnection, Request
 
 logger = structlog.get_logger(__name__)
 
@@ -1321,6 +1321,25 @@ def _get_clone_prompt(clone_id: str):
     return prompt
 
 
+_CLONE_KEY_RE = re.compile(r"voice_clones/([A-Za-z0-9_-]{1,64})/prompt\.pt")
+
+
+def _load_clone_for(clone_id: str, consumer: str | None):
+    """A stored clone's prompt for a synthesis caller: the owner check and the load, as one step under the clone's
+    write lock, so the prompt is the one whose owner was checked (cached or not). An owned clone speaks only for its
+    owner; anyone else gets what a missing clone gets, so the answer doesn't say it exists. A clone with no recorded
+    owner stays open to every caller (docs/api.md#clone-owners). ``consumer`` is None for a caller with no valid
+    bearer. Only a clone's own key is accepted: another spelling would name a prompt whose owner wasn't looked up."""
+    match = _CLONE_KEY_RE.fullmatch(clone_id)
+    if match is None:
+        raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
+    with _clone_lock(match[1]):
+        if _owned_by_another(match[1], consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=match[1])
+            raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
+        return _get_clone_prompt(clone_id)
+
+
 def _gpu_memory_info() -> dict | None:
     try:
         import torch
@@ -1472,26 +1491,27 @@ def _max_new_tokens_for(text: str) -> int:
     return max(192, min(est, TTS_MAX_NEW_TOKENS_CEILING))
 
 
-async def _generate_audio(req: SynthesiseRequest, identity: dict | None = None):
+async def _generate_audio(req: SynthesiseRequest, identity: dict | None = None, consumer: str | None = None):
     """Render speech. Returns ``(float32 samples, sample_rate)`` or a JSONResponse error.
 
     Uses Base model if voice_clone_id is provided (voice cloning path).
     Uses CustomVoice model otherwise (predefined speaker + instruction path).
     ``identity``, when given, is filled with the model and weights that render it (see ``_generate_audio_leased``).
+    ``consumer`` is the caller's ECHO_CLONE_TOKENS name: an owned clone needs its owner's.
     """
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     async with _mgr.use():
-        return await _generate_audio_leased(req, identity)
+        return await _generate_audio_leased(req, identity, consumer)
 
 
-async def _generate_audio_leased(req: SynthesiseRequest, identity: dict | None = None):
+async def _generate_audio_leased(req: SynthesiseRequest, identity: dict | None = None, consumer: str | None = None):
     """Body of ``_generate_audio``; the caller holds a ``_mgr.use()`` lease. ``identity``, when given, is filled
     with ``_mgr.identity(slot)`` for the slot the request's path uses, read under that lease: ``/admin/load`` is
     refused while it is held, so these are the weights that generate the audio."""
     request_id = uuid.uuid4().hex[:12]  # ties a client-visible error to its log line
-    render = await _plan_generation(req, request_id)
+    render = await _plan_generation(req, request_id, consumer)
     if isinstance(render, JSONResponse):
         return render
     if identity is not None:
@@ -1556,13 +1576,14 @@ def _instruct_ignored(custom) -> bool:
     return MODEL_SIZE == "0.6b"
 
 
-async def _plan_generation(req: SynthesiseRequest, request_id: str):
+async def _plan_generation(req: SynthesiseRequest, request_id: str, consumer: str | None = None):
     """Validate ``req`` and choose its model, before any audio is rendered.
 
     Returns ``render(text) -> (audio_arrays, sample_rate)``, a blocking call that
     speaks ``text`` in the request's voice, or a JSONResponse for a request that
     can't be served. A clone's prompt is loaded here, so a bad ``voice_clone_id``
-    is an error before ``/synthesise/stream`` sends its 200. The caller holds a lease.
+    is an error before ``/synthesise/stream`` sends its 200, and so is another consumer's clone (``consumer`` is the
+    caller's ECHO_CLONE_TOKENS name, None without one). The caller holds a lease.
 
     Uses the Base model for a ``voice_clone_id`` (voice cloning) and the
     CustomVoice model otherwise (built-in speaker + instruction; a ``voice_description`` steers a speaker the
@@ -1588,7 +1609,7 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str):
                 status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"}
             )
         try:
-            clone_prompt = await _thread(_get_clone_prompt, req.voice_clone_id)
+            clone_prompt = await _thread(_load_clone_for, req.voice_clone_id, consumer)
         except Exception as exc:
             return _generation_error(exc, request_id)
 
@@ -1701,12 +1722,13 @@ def _encode_wav(audio, sample_rate: int) -> tuple[bytes, float]:
 
 
 @app.post("/synthesise")
-async def synthesise(req: SynthesiseRequest):
+async def synthesise(req: SynthesiseRequest, request: Request = None):
     """Generate speech from text and store a WAV. Returns ``{audio_url, duration, ...}``, with the model slot and
     the weights (checkpoint, fingerprint) that rendered it."""
     t_req = time.monotonic()
     identity: dict = {}
-    rendered = await _generate_audio(req, identity)
+    consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
+    rendered = await _generate_audio(req, identity, consumer)
     if isinstance(rendered, JSONResponse):
         return rendered
     audio, sample_rate = rendered
@@ -1897,7 +1919,7 @@ class _PCMStreamResponse(StreamingResponse):
 
 
 @app.post("/synthesise/stream")
-async def synthesise_stream(req: SynthesiseRequest):
+async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream the utterance as raw mono float32 PCM, one sentence at a time.
 
     The text is split into sentences, and each sentence's PCM is sent as soon as
@@ -1916,7 +1938,8 @@ async def synthesise_stream(req: SynthesiseRequest):
     await _mgr.acquire()
     handed_off = False
     try:
-        render = await _plan_generation(req, request_id)
+        consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
+        render = await _plan_generation(req, request_id, consumer)
         if isinstance(render, JSONResponse):
             return render
         # The weights this lease holds, for the slot this path uses: /admin/load is 409 until the stream ends.
@@ -2002,7 +2025,7 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
     recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
-    one whose meta.json is missing or unreadable. Hold ``_clone_lock(companion_id)``, so the answer still holds when
+    one with no meta.json. A corrupt one fails closed by raising ``RuntimeError`` (a 500, as on XTTS). Hold ``_clone_lock(companion_id)``, so the answer still holds when
     the caller acts on it."""
     from botocore.exceptions import ClientError
 
@@ -2015,9 +2038,11 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
         raise  # S3 failing is not "no owner": the route answers 500
     try:
         meta = json.loads(buf.getvalue().decode("utf-8"))
-    except ValueError:
-        return False
-    owner = meta.get("owner") if isinstance(meta, dict) else None
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"clone metadata for {companion_id} must be a JSON object")
+    owner = meta.get("owner")
     return owner is not None and owner != consumer
 
 
@@ -2126,6 +2151,16 @@ def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
 
 
 # ── end of the clone consent
+
+
+def _bearer_consumer(header: str | None) -> str | None:
+    """The ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
+    Every token is compared, so the time taken doesn't say which one matched."""
+    consumer = None
+    for name, token in _clone_tokens():
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    return consumer
 
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
@@ -2633,6 +2668,8 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
 def _delete_clone(companion_id: str) -> int:
     """Delete every S3 object under ``voice_clones/{companion_id}/``.
 
+    ``meta.json`` goes last, and stays if anything else could not be deleted: it records the owner, and a prompt left
+    without it would be an unowned clone, open to every caller. The next delete finishes the job.
     Returns the number of objects removed and evicts the clone's cached prompt.
     Raises ``FileNotFoundError`` when nothing exists under the prefix, and
     ``RuntimeError`` when S3 refuses some of the objects.
@@ -2655,8 +2692,15 @@ def _delete_clone(companion_id: str) -> int:
     deleted = 0
     failed: list[str] = []
     try:
-        for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
-            batch = keys[i : i + 1000]
+        meta = [k for k in keys if k["Key"] == _meta_key(companion_id)]
+        rest = [k for k in keys if k not in meta]
+        # S3 delete_objects caps at 1000/call
+        for batch in [*(rest[i : i + 1000] for i in range(0, len(rest), 1000)), meta]:
+            if batch is meta and failed:
+                failed += [f"{k['Key']}: kept, it records the owner" for k in meta]
+                break
+            if not batch:
+                continue
             # A per-key failure is not an exception: it comes back in "Errors".
             try:
                 resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}

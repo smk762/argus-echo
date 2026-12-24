@@ -21,6 +21,20 @@
 
 ### Security
 
+- **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
+  `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
+  caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
+  clone's own key, `voice_clones/<id>/prompt.pt`. **Migration:** a client that speaks in its own clones sends its
+  token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
+  `WYOMING_QWEN_TOKEN` and, on a compose network, name the engine in `WYOMING_XTTS_PLAIN_HTTP_HOSTS` (`xtts:8031`),
+  `WYOMING_MISO_PLAIN_HTTP_HOSTS` or `WYOMING_QWEN_PLAIN_HTTP_HOSTS`.
+  **Update these first:** argus-mask and argus-scout send no token on synthesis, and agent-composer's rag-chat sends
+  none to XTTS, so their owned clones stop speaking until they do. Synthesis with a clone now reads its `meta.json`
+  from S3 each time, cached or not, so it fails while S3 is down.
+- **A clone's owner can't be lost to a damaged or half-deleted clone.** Miso and Qwen treated a corrupt `meta.json` as
+  "no owner"; they now answer `500`, as XTTS does. XTTS and Qwen delete `meta.json` last, and keep it when S3 refuses
+  another object, as Miso does.
+- **A Wyoming bridge with no token no longer offers owned clones**, which the engine would refuse to speak in.
 - **`/clone-voice` stores an optional consent record id.** The form field `consent_id` is written to the
   clone's `meta.json` on Miso, XTTS and Qwen. Grok keeps no `meta.json`: the id is stored in
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the

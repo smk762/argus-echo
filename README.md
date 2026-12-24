@@ -108,11 +108,12 @@ clones (xAI stores its custom voices) and keeps its WAVs on local disk for a day
 `/admin/*` is closed until `ARGUS_ADMIN_TOKEN` is set (`openssl rand -hex 32`). The clone routes (create, download,
 replace, delete) need a named consumer's token from `ECHO_CLONE_TOKENS` (`argus-mask:<token>,agent-composer:<token>`)
 and are closed until one is configured; the engine logs who called and records them as the clone's `owner`, and
-other consumers get `404` from an owned clone's download, replace and delete. On Grok, synthesis spends your xAI credit, so it needs a consumer's token too. **On the other engines synthesis is always open, and `GET /clones` is on all of them**: keep the ports on a trusted network or behind an authenticating gateway, and reach engines and the
+other consumers get `404` from an owned clone's download, replace and delete, and can't synthesise with it. On Grok, synthesis spends your xAI credit, so it needs a consumer's token too. **On the other engines synthesis is open except in an owned clone's voice, and `GET /clones` is on all of them**: keep the ports on a trusted network or behind an authenticating gateway, and reach engines and the
 broker from other machines over https (`https://<service>.smk.dog`-style), never plain http.
 Generated audio is served without a token too: Miso's local store and Grok answer a `GET` on a generated file's
 URL for anyone who has it. The URL carries a random name, and Miso serves generated audio only, never a clone's files.
-A Wyoming bridge has no authentication either: the Grok one holds a consumer's token, so whoever reaches its port
+A Wyoming bridge has no authentication either: one given a consumer's token (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN`,
+`WYOMING_QWEN_TOKEN`) lets whoever reaches its port speak in that consumer's clones, and the Grok one always holds a consumer's token, so whoever reaches its port
 can spend your xAI credit, up to `GROK_DAILY_CHARS` a day ([docs/grok.md](docs/grok.md)).
 Clone a real person's voice only with their consent. Details: [docs/api.md#security](docs/api.md#security).
 

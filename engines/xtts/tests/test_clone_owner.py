@@ -94,7 +94,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(xs, "_to_array", lambda t: t)
     monkeypatch.setattr(xs, "_from_array", lambda a: a)
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
-    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(data.removeprefix(b"STORED")))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
+    monkeypatch.setattr(xs, "_load_prompt", lambda data: pickle.loads(getattr(data, "getvalue", lambda: data)().removeprefix(b"STORED")))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.save/_load_prompt stub; it loads only what this test wrote
     # /clone-voice without a model: preprocessing and the latents are stand-ins.
     monkeypatch.setattr(xs, "_mgr", _Mgr())
     monkeypatch.setattr(xs, "_gpu_fault", None, raising=False)
@@ -229,3 +229,120 @@ def test_corrupt_or_non_object_meta_fails_closed(env, bad_meta):
     assert _clone(env, COMPOSER).status_code == 500
     assert _delete(env, COMPOSER).status_code == 500
     assert env.s3.objects == before
+
+
+# ── synthesis in an owned clone's voice ──────────────────────────────────────
+
+
+@pytest.fixture
+def spoken(env, monkeypatch):
+    """The prompts that reached the model: the owner check runs for real, and synthesis stops right after it."""
+    prompts = []
+    real = xs._load_clone_for
+
+    def load(clone_id, consumer):
+        prompts.append(real(clone_id, consumer))
+        raise ValueError("reached generation")
+
+    async def acquire(device=None):
+        return "cuda:0"
+
+    monkeypatch.setattr(xs, "_load_clone_for", load)
+    monkeypatch.setattr(xs._mgr, "acquire", acquire, raising=False)
+    monkeypatch.setattr(xs._mgr, "release", lambda: None, raising=False)
+    param = types.SimpleNamespace(device="cpu")
+    monkeypatch.setattr(xs._mgr, "model", types.SimpleNamespace(parameters=lambda: iter([param])), raising=False)
+    return prompts
+
+
+def _speak(env, path, token, clone_id="voice_clones/alice/prompt.pt"):
+    r = env.client.post(path, json={"text": "hello", "voice_clone_id": clone_id}, headers=_auth(token))
+    assert r.status_code == 422, r.text
+    return r.json()["error"]
+
+
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+def test_only_the_owner_synthesises_in_an_owned_clones_voice(env, spoken, path):
+    _store(env, "alice", "argus-mask")
+    _store(env, "bob", "-")
+    refused = "Voice clone not found: voice_clones/alice/prompt.pt"
+    for token in (None, COMPOSER, "not-a-token-0123456789"):
+        assert _speak(env, path, token) == refused
+    assert _speak(env, path, None, "voice_clones/nobody/prompt.pt") == "Voice clone not found: voice_clones/nobody/prompt.pt"
+    assert spoken == []
+    assert _speak(env, path, MASK) == "reached generation"
+    # Cached by its owner's request, it is still the owner's alone.
+    assert "voice_clones/alice/prompt.pt" in xs._clone_cache
+    assert _speak(env, path, COMPOSER) == refused
+    assert _speak(env, path, None, "voice_clones/bob/prompt.pt") == "reached generation"
+    assert len(spoken) == 2
+
+
+def test_only_a_clones_own_key_is_a_voice_clone_id(env):
+    # Any other spelling would be looked up without knowing whose clone it is.
+    _store(env, "alice", "argus-mask")
+    prompt = env.s3.objects["voice_clones/alice/prompt.pt"]
+    for key in ("voice_clones//alice/prompt.pt", "/voice_clones/alice/prompt.pt", "alice", "voice_clones/alice/prompt.pt\n"):
+        env.s3.objects[key] = prompt
+        for consumer in (None, "argus-mask"):
+            with pytest.raises(ValueError, match="Voice clone not found"):
+                xs._load_clone_for(key, consumer)
+
+
+def test_the_owner_check_and_the_load_hold_the_clones_write_lock(env, monkeypatch):
+    _store(env, "alice", "argus-mask")
+    held = []
+    for name in ("_owned_by_another", "_get_clone_latents"):
+        real = getattr(xs, name)
+
+        def recording(*args, real=real):
+            held.append(xs._clone_write_lock("alice").locked())
+            return real(*args)
+
+        monkeypatch.setattr(xs, name, recording)
+    assert set(xs._load_clone_for("voice_clones/alice/prompt.pt", "argus-mask")) == {"gpt_cond_latent", "speaker_embedding"}
+    assert held == [True, True]
+
+
+def test_a_caller_that_names_no_consumer_gets_no_owned_clone(env, spoken):
+    _store(env, "alice", "argus-mask")
+    with pytest.raises(ValueError, match="Voice clone not found"):
+        xs._resolve_latents(xs.SynthesiseRequest(text="hi", voice_clone_id="voice_clones/alice/prompt.pt"))
+
+
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+@pytest.mark.parametrize("broken", ["meta", "s3"])
+def test_a_voice_that_cannot_be_checked_is_a_json_500(env, spoken, monkeypatch, path, broken):
+    _store(env, "alice", "argus-mask")
+    if broken == "meta":
+        env.s3.objects["voice_clones/alice/meta.json"] = b"{truncated"
+    else:
+
+        def down(*args, **kwargs):
+            raise RuntimeError("endpoint http://minio.internal:9000 refused")
+
+        monkeypatch.setattr(env.s3, "download_fileobj", down)
+    r = env.client.post(path, json={"text": "hi", "voice_clone_id": "voice_clones/alice/prompt.pt"})
+    assert r.status_code == 500
+    assert r.json() == {"error": "The requested voice could not be loaded"}
+    assert spoken == []
+
+
+def test_a_half_deleted_clone_keeps_its_owner(env, monkeypatch):
+    _store(env, "alice", "argus-mask")
+    real, asked = env.s3.delete_objects, []
+
+    def refuse_the_prompt(Bucket, Delete):
+        asked.extend(o["Key"] for o in Delete["Objects"])
+        bad = [o for o in Delete["Objects"] if "/prompt." in o["Key"]]
+        reply = real(Bucket, {"Objects": [o for o in Delete["Objects"] if o not in bad]})
+        return {**reply, "Errors": [{"Key": o["Key"], "Code": "AccessDenied"} for o in bad]}
+
+    monkeypatch.setattr(env.s3, "delete_objects", refuse_the_prompt)
+    r = _delete(env, MASK)
+    assert r.status_code == 500 and "records the owner" in r.json()["error"]
+    assert "voice_clones/alice/meta.json" in env.s3.objects
+    assert xs._owned_by_another("alice", None)
+    monkeypatch.setattr(env.s3, "delete_objects", real)
+    assert _delete(env, MASK).status_code == 200  # the owner's next delete finishes it
+    assert not [k for k in env.s3.objects if k.startswith("voice_clones/alice/")]
