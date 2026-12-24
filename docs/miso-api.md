@@ -73,7 +73,11 @@ Response `200`:
   "duration": 2.48,
   "duration_seconds": 2.48,
   "format": "wav",
-  "seed": null
+  "seed": null,
+  "engine": "miso",
+  "model": "MisoLabs/MisoTTS",
+  "clone": null,
+  "renderer": "local"
 }
 ```
 
@@ -98,6 +102,10 @@ Response `200`, `Content-Type: application/octet-stream`, headers:
 | `X-Channels` | `1` |
 | `X-Echo-Watermark` | `none`: the stream is not watermarked, unlike `/synthesise` |
 | `Cache-Control` | `no-store` |
+| `X-Echo-Engine` | `miso` |
+| `X-Echo-Model` | `MISO_MODEL` |
+| `X-Echo-Clone` | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
+| `X-Echo-Renderer` | `local` |
 
 **Format:** little-endian IEEE float32 samples, mono, 24 kHz, no header. Every 4
 bytes is one sample in [-1, 1]. Chunks can be any multiple of 4 bytes; join
@@ -206,6 +214,7 @@ Request: `multipart/form-data`:
 | `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
+| `consent_id` | no | Consent record id mask recorded. Stored in `meta.json`. Required when `ECHO_REQUIRE_CONSENT=1` ([api.md](api.md#security)) |
 
 Response `200`: the clone's metadata, plus `duration` and a per-clip
 preprocessing report:
