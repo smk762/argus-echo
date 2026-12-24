@@ -80,7 +80,9 @@ jobs:
       - name: Every profile resolves
         run: |
           for p in miso xtts qwen whisper grok wyoming-xtts wyoming-miso wyoming-qwen wyoming-grok wyoming-whisper; do
-            docker compose --profile "$p" config -q && echo "$p ok"
+            # Two commands, not `config && echo`: errexit ignores a failure on the left of `&&`.
+            docker compose --profile "$p" config -q
+            echo "$p ok"
           done
 
   gpu-tenant:

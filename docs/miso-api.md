@@ -73,7 +73,11 @@ Response `200`:
   "duration": 2.48,
   "duration_seconds": 2.48,
   "format": "wav",
-  "seed": null
+  "seed": null,
+  "engine": "miso",
+  "model": "MisoLabs/MisoTTS",
+  "clone": null,
+  "renderer": "local"
 }
 ```
 
@@ -97,6 +101,10 @@ Response `200`, `Content-Type: application/octet-stream`, headers:
 | `X-Audio-Format` | `pcm_f32le` |
 | `X-Channels` | `1` |
 | `Cache-Control` | `no-store` |
+| `X-Echo-Engine` | `miso` |
+| `X-Echo-Model` | `MISO_MODEL` |
+| `X-Echo-Clone` | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
+| `X-Echo-Renderer` | `local` |
 
 **Format:** little-endian IEEE float32 samples, mono, 24 kHz, no header. Every 4
 bytes is one sample in [-1, 1]. Chunks can be any multiple of 4 bytes; join

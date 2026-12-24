@@ -52,14 +52,46 @@ def test_admin_fails_closed_without_token(client, monkeypatch, route, token):
         assert r.status_code == 503, (route, headers, r.status_code)
 
 
-def test_admin_insecure_opt_in_opens_only_without_a_token(client, monkeypatch):
+def _loopback(monkeypatch):
+    monkeypatch.setenv("UVICORN_HOST", "127.0.0.1")
+    monkeypatch.setenv("ARGUS_PUBLISHED_BIND", "127.0.0.1")
+
+
+def test_a_configured_admin_token_wins_over_the_insecure_opt_in(client, monkeypatch):
+    _loopback(monkeypatch)
     monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "1")
     monkeypatch.setenv("ARGUS_ADMIN_TOKEN", "s3cret")
     assert client.post("/admin/unload").status_code == 401
 
 
+def test_the_insecure_opt_in_opens_admin_without_a_token_on_loopback_only(client, monkeypatch):
+    unloaded = []
+
+    class _Manager(_Untouchable):
+        active = 0
+        weights = None
+
+        async def unload(self, to_stock=False):
+            unloaded.append(to_stock)
+            return True
+
+    monkeypatch.setattr(xs, "_mgr", _Manager())
+    monkeypatch.setattr(xs, "_resident_gpu", lambda: None)
+    monkeypatch.delenv("ARGUS_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("UVICORN_HOST", raising=False)
+    monkeypatch.delenv("ARGUS_PUBLISHED_BIND", raising=False)
+    monkeypatch.setenv("ARGUS_ADMIN_INSECURE", "1")
+    assert client.post("/admin/unload").status_code == 503  # unset, UVICORN_HOST is every interface
+    assert unloaded == []
+    _loopback(monkeypatch)
+    assert client.post("/admin/unload").status_code == 200
+    assert unloaded == [True]
+    monkeypatch.delenv("ARGUS_ADMIN_INSECURE")  # the flag did it, not the loopback bind
+    assert client.post("/admin/unload").status_code == 503
+
+
 def _fail_open_admin_lines(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    """Lines that assign `_admin_open`, or call ``bearer`` anywhere without it being provably closed."""
     return sorted(
         node.lineno
         for node in ast.walk(ast.parse(source))
@@ -104,10 +136,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    return name == "bearer" and any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+    if name != "bearer":
+        return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
+    return any(
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -136,6 +175,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.

@@ -15,12 +15,13 @@ repo: smk762/argus-echo
 kinds: []
 residents:
   # Miso 8B (bf16, torch 2.9.1): torch reserves 17.7 GB; measured peak 18.1 GB of device memory on an RTX 3090,
-  # CUDA context included, across /synthesise, /clone-voice and /synthesise/stream.
+  # CUDA context included, across /synthesise, /clone-voice and /synthesise/stream. The measurement (#21) doesn't say
+  # whether that is GB or GiB, so vram_mb covers the larger reading (18.1 GiB = 18534 MiB) plus ~165 MiB headroom.
   # /admin/evict parks Miso on CPU (~17 GB of host RAM); MISO_KEEP_ALIVE_GPU still unloads it when idle.
   - name: miso
     adapter: argus-http
     container: argus-echo-miso
-    vram_mb: 18500
+    vram_mb: 18700
     health_path: /health
     unload_path: /admin/unload
     evict_path: /admin/evict
