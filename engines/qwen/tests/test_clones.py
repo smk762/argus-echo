@@ -210,7 +210,7 @@ class FakeS3:
     def head_object(self, Bucket, Key):
         if Key not in self.objects:
             raise self._missing("HeadObject")
-        return {}
+        return {"LastModified": self.modified[Key]}
 
     def get_paginator(self, name):
         s3 = self
@@ -472,6 +472,21 @@ class MigrateTests(_Base):
         self.s3.put_object(None, "voice_clones/old/prompt.safetensors", newer)
         self.assertEqual(migrate_clones.main([]), 0)
         self.assertEqual(self.s3.objects, {"voice_clones/old/prompt.safetensors": newer})
+
+    def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(self):
+        # --keep, back to an older version, the clone made again there, then the upgrade a second time.
+        self.assertEqual(migrate_clones.main(["--keep"]), 0)
+        self.s3.put_object(None, self.KEY, saved([icl_item("made again")]))
+        self.s3.modified[self.KEY] = max(self.s3.modified.values()) + datetime.timedelta(seconds=1)
+        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [icl_item("made again")])
+        self.assertNotIn(self.KEY, self.s3.objects)
+
+    def test_a_run_says_where_it_looked_and_how_many_it_found(self):
+        self.s3.objects.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(migrate_clones.main([]), 0)
+        self.assertIn(f"0 stored pickle(s) in bucket {tts_server.S3_BUCKET_NAME} at ", out.getvalue())
 
     def test_what_cannot_be_converted_is_left_and_fails_the_run(self):
         self.s3.put_object(None, "voice_clones/bad/prompt.pt", saved({"ref_audio": FakeTensor((8,))}))

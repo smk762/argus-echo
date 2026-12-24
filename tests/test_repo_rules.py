@@ -1703,21 +1703,33 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
 
 
-# Every way a stored clone could reach an unpickler: torch.load (weights_only or not), torch.save (which would write the
-# next one), or the pickle module itself.
+# Every way a stored clone could reach an unpickler: torch.load (weights_only or not, under any alias), torch.save (which
+# would write the next one), a pickle module, or numpy with allow_pickle.
+_PICKLERS = {"pickle", "_pickle", "dill", "cloudpickle", "joblib"}
+
+
 def _unpickling(source: str) -> list[str]:
     found = []
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id == "torch" and node.attr in ("load", "save"):
-                found.append(f"{node.lineno}: torch.{node.attr}")
+    tree = ast.parse(source)
+    torches = {"torch", "torch.serialization"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            torches |= {a.asname for a in node.names if a.asname and a.name in ("torch", "torch.serialization")}
+        elif isinstance(node, ast.ImportFrom) and node.module == "torch":
+            torches |= {a.asname or a.name for a in node.names if a.name == "serialization"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in ("load", "save") and ast.unparse(node.value) in torches:
+            found.append(f"{node.lineno}: {ast.unparse(node)}")
+        elif isinstance(node, ast.keyword) and node.arg == "allow_pickle":
+            if not (isinstance(node.value, ast.Constant) and node.value.value is False):
+                found.append(f"{node.value.lineno}: allow_pickle")
         elif isinstance(node, ast.Import):
-            found += [
-                f"{node.lineno}: import {a.name}" for a in node.names if a.name in ("pickle", "dill", "cloudpickle")
-            ]
-        elif isinstance(node, ast.ImportFrom):
+            found += [f"{node.lineno}: import {a.name}" for a in node.names if a.name.split(".")[0] in _PICKLERS]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             names = {a.name for a in node.names}
-            if node.module == "pickle" or (node.module == "torch" and names & {"load", "save"}):
+            if node.module.split(".")[0] in _PICKLERS or (
+                node.module in ("torch", "torch.serialization") and names & {"load", "save"}
+            ):
                 found.append(f"{node.lineno}: from {node.module} import")
     return found
 
@@ -1739,6 +1751,54 @@ def test_the_unpickling_check_catches_each_form() -> None:
         "import pickle",
         "from pickle import loads",
         "from torch import load",
+        "import torch as t\nt.load(b)",
+        "import torch\ntorch.serialization.load(b)",
+        "import torch.serialization as ts\nts.load(b)",
+        "from torch import serialization\nserialization.load(b)",
+        "from torch.serialization import load",
+        "from cloudpickle import loads",
+        "from dill import loads",
+        "np.load(f, allow_pickle=True)",
     ):
         assert _unpickling(source), source
-    assert _unpickling("from safetensors.torch import load\nload(b)\n# torch.load") == []
+    for source in (
+        "from safetensors.torch import load\nload(b)\n# torch.load",
+        "import json\njson.load(f)",
+        "np.load(f, allow_pickle=False)",
+    ):
+        assert _unpickling(source) == [], source
+
+
+def _imports(source: str) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def _uncopied_modules(engine: Path) -> set[str]:
+    """The engine's own modules that a file its Dockerfile copies imports, and that the Dockerfile leaves out."""
+    dockerfile = (engine / "Dockerfile").read_text().replace("\\\n", " ")
+    copied = {Path(w).name for line in dockerfile.splitlines() if line.startswith("COPY ") for w in line.split()[1:-1]}
+    local = {p.stem for p in engine.glob("*.py")}
+    shipped = {name for name in local if f"{name}.py" in copied}
+    needed = {name for module in shipped for name in _imports((engine / f"{module}.py").read_text())}
+    return (needed & local) - shipped
+
+
+@pytest.mark.parametrize("engine", sorted(p.parent.name for p in ENGINES.glob("*/Dockerfile")))
+def test_every_image_copies_the_modules_its_server_imports(engine: str) -> None:
+    # The engines' tests run in the source tree, where a module the image lacks is importable.
+    assert _uncopied_modules(ENGINES / engine) == set()
+
+
+def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
+    (tmp_path / "server.py").write_text("import os\nfrom helper import x\n")
+    (tmp_path / "helper.py").write_text("x = 1\n")
+    (tmp_path / "Dockerfile").write_text("COPY requirements.txt \\\n  server.py ./\n")
+    assert _uncopied_modules(tmp_path) == {"helper"}
+    (tmp_path / "Dockerfile").write_text("COPY server.py helper.py ./\n")
+    assert _uncopied_modules(tmp_path) == set()

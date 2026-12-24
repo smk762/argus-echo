@@ -19,7 +19,7 @@
   owner and sound. An older version can't read a converted clone: use `--keep` if you may go back. The command
   unpickles the old files, so if anyone else could have written to that storage, delete the clones and make them again
   instead. If an XTTS or Qwen engine
-  before 0.3.0, or Miso before 0.2.0, imported an archive you don't trust, code may already have run on it: rebuild it.
+  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it.
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
   `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
@@ -106,6 +106,9 @@
 
 ### Fixed
 
+- **The Miso image starts again.** Its Dockerfile did not copy `stt_opt_in.py`, which the server imports, so an image
+  built since that file was added stopped with `ModuleNotFoundError`. A repo test now checks that every image copies
+  the engine modules its server imports.
 - XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
   and every later request ran on them; now `/health` says `error` and the next request loads the model again.
   A move that dies on a CUDA error other than out-of-memory makes `/health` `503 gpu_error`, as one in synthesis does.

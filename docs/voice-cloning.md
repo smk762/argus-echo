@@ -89,12 +89,20 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
 - Each `prompt.pt` is deleted only after its `prompt.safetensors` has been written and read back. A clone that can't be
   converted is reported and left alone, and the command exits `1`. It is safe to run again.
 - **An older version can't read a converted clone.** Pass `--keep` to leave the pickles in place while you might go
-  back, and run it again without `--keep` afterwards. The same goes for anything else that reads the engine's bucket
-  directly.
+  back, and run it again without `--keep` afterwards. If you do go back, run the command again when you next upgrade:
+  a clone made again on the older version is then the newer of the two files, and the command keeps the newer one. It
+  goes by the dates in storage, so don't copy the storage somewhere that resets them in between. Anything else that
+  reads the engine's bucket directly can't use a converted clone either.
+- The command's first line names the storage it looked in and how many pickles it found. `0` where you expected clones
+  means it looked in the wrong place.
+- Cloning again with `replace` over a clone that isn't converted works, but the old `prompt.pt` stays in storage until you
+  run the command.
+- A Qwen clone from before Qwen wrote `meta.json` is listed with its file's date, so it shows the migration's date
+  afterwards.
 - The command unpickles the stored files, which is the risk the engines no longer take. Run it only if nobody but the
   engine could have written to that storage. If you aren't sure, don't run it: delete the clones and make them again.
-- XTTS and Qwen up to 0.2, and Miso in 0.1, also unpickled the archives they imported. A hostile archive could have run code then, though it
-  left no pickle of its own in storage. If one of those engines imported an archive you don't trust, the migration
+- XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, though
+  it left no pickle of its own in storage. If one of those engines imported an archive you don't trust, the migration
   doesn't undo that: rebuild that host and replace its credentials.
 
 ## Home Assistant

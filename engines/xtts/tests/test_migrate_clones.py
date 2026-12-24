@@ -1,5 +1,6 @@
 """migrate_clones.py with real torch: stored pickles become prompt.safetensors, and nothing is lost when one can't."""
 
+import datetime
 import io
 import json
 import os
@@ -28,6 +29,10 @@ def _pickled(obj) -> bytes:
 class _S3:
     def __init__(self, objects):
         self.objects, self.refuse_delete = objects, False
+        self.modified = {key: self._now(0) for key in objects}
+
+    def _now(self, second):
+        return datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC) + datetime.timedelta(seconds=second)
 
     def _get(self, key):
         if key not in self.objects:
@@ -36,12 +41,14 @@ class _S3:
 
     def head_object(self, Bucket, Key):
         self._get(Key)
+        return {"LastModified": self.modified[Key]}
 
     def download_fileobj(self, Bucket, Key, buf):
         buf.write(self._get(Key))
 
     def put_object(self, Bucket, Key, Body, ContentType=None):
         self.objects[Key] = Body
+        self.modified[Key] = self._now(len(self.modified))
 
     def get_paginator(self, name):
         return self
@@ -93,10 +100,25 @@ def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(s3):
 
 def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(s3):
     newer = xs._prompt_to_safetensors({"gpt_cond_latent": GPT * 2, "speaker_embedding": SPK})
-    s3.objects["voice_clones/old/prompt.safetensors"] = newer
+    s3.put_object(None, "voice_clones/old/prompt.safetensors", newer)
     assert migrate_clones.main([]) == 0
     assert s3.objects["voice_clones/old/prompt.safetensors"] == newer
     assert KEY not in s3.objects
+
+
+def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(s3):
+    # --keep, back to an older version, the clone made again there, then the upgrade a second time.
+    assert migrate_clones.main(["--keep"]) == 0
+    s3.put_object(None, KEY, _pickled({"gpt_cond_latent": GPT * 2, "speaker_embedding": SPK}))
+    assert migrate_clones.main([]) == 0
+    assert torch.equal(xs._load_clone_for(KEY, "argus-mask")["gpt_cond_latent"], GPT * 2)
+    assert KEY not in s3.objects
+
+
+def test_a_run_says_where_it_looked_and_how_many_it_found(s3, capsys):
+    s3.objects.clear()
+    assert migrate_clones.main([]) == 0
+    assert f"0 stored pickle(s) in bucket {xs.S3_BUCKET_NAME} at " in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -115,7 +137,8 @@ def test_what_cannot_be_converted_is_left_and_fails_the_run(s3, monkeypatch, sto
     ran = []
     monkeypatch.setattr(os, "system", ran.append)
     bad = "voice_clones/bad/prompt.pt"
-    s3.objects[bad] = blob = _pickled(stored)
+    blob = _pickled(stored)
+    s3.put_object(None, bad, blob)
     assert migrate_clones.main([]) == 1
     assert ran == []
     assert s3.objects[bad] == blob and "voice_clones/bad/prompt.safetensors" not in s3.objects

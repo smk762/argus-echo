@@ -5,7 +5,8 @@
 Stop the engine first: this takes none of its locks. For each ``voice_clones/<id>/prompt.pt`` it writes
 ``prompt.safetensors``, reads that back, and only then deletes the pickle. ``--dry-run`` changes nothing; ``--keep``
 leaves the pickles, for going back to an older version. A clone it can't convert is reported and left as it was, and
-the exit status is 1. Running it again is safe.
+the exit status is 1. Running it again is safe. Where both files exist, the one written last is the clone: a pickle is
+the newer one after ``--keep``, a return to an older version, and the clone being made again there.
 
 This is the only place that unpickles a clone. ``weights_only=True`` narrows what a pickle can do but has known
 bypasses (ADR 0012), so run it only on storage that nobody but this engine could write to. Otherwise delete the clones
@@ -42,6 +43,15 @@ def delete(key: str) -> None:
         raise RuntimeError(f"converted, but the pickle was not deleted: {reply['Errors']}")
 
 
+def modified(key: str):
+    """When storage last wrote this object."""
+    return server._get_s3_client().head_object(Bucket=server.S3_BUCKET_NAME, Key=key)["LastModified"]
+
+
+def where() -> str:
+    return f"bucket {server.S3_BUCKET_NAME} at {server.S3_ENDPOINT_URL}"
+
+
 def load_pickle(data: bytes) -> list:
     """A stored Qwen clone: a one-item list of qwen-tts's ``VoiceClonePromptItem``, the one class allowed here."""
     import torch
@@ -60,12 +70,14 @@ def load_pickle(data: bytes) -> list:
 def migrate(*, dry_run: bool = False, keep: bool = False) -> int:
     """Convert every stored pickle; returns how many could not be converted."""
     failed = 0
-    for key in sorted(k for k in list_keys() if server._CLONE_KEY_RE.fullmatch(k)):
+    keys = sorted(k for k in list_keys() if server._CLONE_KEY_RE.fullmatch(k))
+    print(f"{len(keys)} stored pickle(s) in {where()}")
+    for key in keys:
         target = server._prompt_object(key)
         try:
             data = read(target)
-            converted = data is None  # an existing prompt.safetensors is newer than the pickle: never overwritten
-            if data is None:
+            converted = data is None or modified(key) > modified(target)
+            if converted:
                 data = server._prompt_to_safetensors(load_pickle(read(key)))
             server._prompt_from_safetensors(data)  # what the server will do with it; raises if it can't use it
             if not dry_run:

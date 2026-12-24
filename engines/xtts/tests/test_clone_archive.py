@@ -208,6 +208,33 @@ def test_a_stored_prompt_that_is_not_an_xtts_clone_is_refused(env):
     assert xs._clone_cache == {}
 
 
+@pytest.mark.parametrize(
+    "prompt, needle",
+    [
+        (b"\x05\x00", "truncated"),
+        (struct.pack("<Q", 10**6) + b"{}", "malformed header"),
+        (struct.pack("<Q", 2) + b"[]", "malformed header"),
+        (_prompt(metadata={"engine": "miso"}), "'miso' clone"),
+        (_prompt(arrays={"ref_audio": np.zeros(16000, np.float32)}, metadata={"engine": "xtts"}), "gpt_cond_latent"),
+        (_prompt(arrays={"gpt_cond_latent": GPT}), "gpt_cond_latent"),
+        (_prompt(arrays={"gpt_cond_latent": GPT.astype(np.int32), "speaker_embedding": SPK}), "float"),
+        (_prompt(arrays={"gpt_cond_latent": np.zeros((0,), np.float32), "speaker_embedding": SPK}), "non-empty"),
+        (_prompt(arrays={"gpt_cond_latent": np.full((2,), np.nan, np.float32), "speaker_embedding": SPK}), "finite"),
+        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": SPK.reshape(512)}), "speaker_embedding"),
+        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": np.ones((1, 256, 1), np.float32)}), "(1, 512, 1)"),
+        (_prompt(arrays={"gpt_cond_latent": GPT[0], "speaker_embedding": SPK}), "gpt_cond_latent"),
+        (_prompt(arrays={"gpt_cond_latent": GPT[..., :512].copy(), "speaker_embedding": SPK}), "(1, T, 1024)"),
+        (_prompt(arrays={"gpt_cond_latent": np.ones((2, 32, 1024), np.float32), "speaker_embedding": SPK}), "(1, T"),
+        (_prompt(arrays={"gpt_cond_latent": np.ones((1, 1025, 1024), np.float32), "speaker_embedding": SPK}), "at most"),
+    ],
+)
+def test_bad_prompts_are_422_and_store_nothing(env, prompt, needle):
+    r = _import(env, _zip({"prompt.safetensors": prompt}))
+    assert r.status_code == 422, r.text
+    assert needle in r.json()["error"]
+    assert env.s3.objects == {}
+
+
 def test_a_replaced_clone_is_the_newest_in_the_cache(env, monkeypatch):
     monkeypatch.setattr(xs, "_CLONE_CACHE_MAX", 2)
     archive = _zip({"prompt.safetensors": _prompt()})

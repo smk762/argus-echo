@@ -1,5 +1,7 @@
 """migrate_clones.py: stored pickles become prompt.safetensors, and nothing is lost when one can't."""
 
+import contextlib
+import datetime
 import io
 import json
 import os
@@ -71,6 +73,32 @@ class MigrateTest(unittest.TestCase):
             self.assertEqual(migrate_clones.main([]), 0)
         self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
         self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(self):
+        # --keep, back to an older version, the clone made again there, then the upgrade a second time.
+        self.assertEqual(migrate_clones.main(["--keep"]), 0)
+        self.storage.put("voice_clones/old/prompt.pt", _pickled({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0}))
+        os.utime(self.storage._path("voice_clones/old/prompt.safetensors"), (1, 1))  # not the same clock tick
+        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(srv._load_clone("voice_clones/old/prompt.pt")["ref_text"], "new")
+        self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_s3_storage_compares_the_objects_dates(self):
+        env = {"S3_ENDPOINT_URL": "http://minio:9000", "S3_ACCESS_KEY_ID": "id", "S3_SECRET_ACCESS_KEY": "s", "S3_BUCKET_NAME": "v"}
+        with mock.patch.dict(os.environ, env):
+            store = srv.S3Storage()
+        store._client = mock.Mock()
+        store._client.head_object.return_value = {"LastModified": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)}
+        with mock.patch.object(srv, "_storage", store):
+            self.assertEqual(migrate_clones.modified("voice_clones/old/prompt.pt"), 1767225600.0)
+            self.assertEqual(migrate_clones.where(), "bucket v at http://minio:9000")
+        store._client.head_object.assert_called_once_with(Bucket="v", Key="voice_clones/old/prompt.pt")
+
+    def test_a_run_says_where_it_looked_and_how_many_it_found(self):
+        self.storage.delete("voice_clones/old/prompt.pt")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(migrate_clones.main([]), 0)
+        self.assertIn(f"0 stored pickle(s) in {self.storage.root}", out.getvalue())
 
     def test_what_cannot_be_converted_is_left_and_fails_the_run(self):
         evil = pickle.dumps({"ref_audio": _Boom()})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it does not run

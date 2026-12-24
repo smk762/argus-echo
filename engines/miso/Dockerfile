@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         boto3 silero-vad pyloudnorm noisereduce httpx
 
 # App code (generator.py carries the low-RAM meta-load + ungated-tokenizer patch).
-COPY generator.py models.py moshi_compat.py watermarking.py miso_server.py migrate_clones.py ./
+COPY generator.py models.py moshi_compat.py watermarking.py stt_opt_in.py miso_server.py migrate_clones.py ./
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \
