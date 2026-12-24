@@ -2019,7 +2019,7 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
     recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
-    one whose meta.json is missing or unreadable. Hold ``_clone_lock(companion_id)``, so the answer still holds when
+    one with no meta.json. A corrupt one fails closed by raising ``RuntimeError`` (a 500, as on XTTS). Hold ``_clone_lock(companion_id)``, so the answer still holds when
     the caller acts on it."""
     from botocore.exceptions import ClientError
 
@@ -2032,9 +2032,11 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
         raise  # S3 failing is not "no owner": the route answers 500
     try:
         meta = json.loads(buf.getvalue().decode("utf-8"))
-    except ValueError:
-        return False
-    owner = meta.get("owner") if isinstance(meta, dict) else None
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"clone metadata for {companion_id} must be a JSON object")
+    owner = meta.get("owner")
     return owner is not None and owner != consumer
 
 
@@ -2614,6 +2616,8 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
 def _delete_clone(companion_id: str) -> int:
     """Delete every S3 object under ``voice_clones/{companion_id}/``.
 
+    ``meta.json`` goes last, and stays if anything else could not be deleted: it records the owner, and a prompt left
+    without it would be an unowned clone, open to every caller. The next delete finishes the job.
     Returns the number of objects removed and evicts the clone's cached prompt.
     Raises ``FileNotFoundError`` when nothing exists under the prefix, and
     ``RuntimeError`` when S3 refuses some of the objects.
@@ -2636,8 +2640,15 @@ def _delete_clone(companion_id: str) -> int:
     deleted = 0
     failed: list[str] = []
     try:
-        for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
-            batch = keys[i : i + 1000]
+        meta = [k for k in keys if k["Key"] == _meta_key(companion_id)]
+        rest = [k for k in keys if k not in meta]
+        # S3 delete_objects caps at 1000/call
+        for batch in [*(rest[i : i + 1000] for i in range(0, len(rest), 1000)), meta]:
+            if batch is meta and failed:
+                failed += [f"{k['Key']}: kept, it records the owner" for k in meta]
+                break
+            if not batch:
+                continue
             # A per-key failure is not an exception: it comes back in "Errors".
             try:
                 resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}

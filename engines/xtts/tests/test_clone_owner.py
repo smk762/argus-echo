@@ -308,3 +308,41 @@ def test_a_caller_that_names_no_consumer_gets_no_owned_clone(env, spoken):
     _store(env, "alice", "argus-mask")
     with pytest.raises(ValueError, match="Voice clone not found"):
         xs._resolve_latents(xs.SynthesiseRequest(text="hi", voice_clone_id="voice_clones/alice/prompt.pt"))
+
+
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+@pytest.mark.parametrize("broken", ["meta", "s3"])
+def test_a_voice_that_cannot_be_checked_is_a_json_500(env, spoken, monkeypatch, path, broken):
+    _store(env, "alice", "argus-mask")
+    if broken == "meta":
+        env.s3.objects["voice_clones/alice/meta.json"] = b"{truncated"
+    else:
+
+        def down(*args, **kwargs):
+            raise RuntimeError("endpoint http://minio.internal:9000 refused")
+
+        monkeypatch.setattr(env.s3, "download_fileobj", down)
+    r = env.client.post(path, json={"text": "hi", "voice_clone_id": "voice_clones/alice/prompt.pt"})
+    assert r.status_code == 500
+    assert r.json() == {"error": "The requested voice could not be loaded"}
+    assert spoken == []
+
+
+def test_a_half_deleted_clone_keeps_its_owner(env, monkeypatch):
+    _store(env, "alice", "argus-mask")
+    real, asked = env.s3.delete_objects, []
+
+    def refuse_the_prompt(Bucket, Delete):
+        asked.extend(o["Key"] for o in Delete["Objects"])
+        bad = [o for o in Delete["Objects"] if "/prompt." in o["Key"]]
+        reply = real(Bucket, {"Objects": [o for o in Delete["Objects"] if o not in bad]})
+        return {**reply, "Errors": [{"Key": o["Key"], "Code": "AccessDenied"} for o in bad]}
+
+    monkeypatch.setattr(env.s3, "delete_objects", refuse_the_prompt)
+    r = _delete(env, MASK)
+    assert r.status_code == 500 and "records the owner" in r.json()["error"]
+    assert "voice_clones/alice/meta.json" in env.s3.objects
+    assert xs._owned_by_another("alice", None)
+    monkeypatch.setattr(env.s3, "delete_objects", real)
+    assert _delete(env, MASK).status_code == 200  # the owner's next delete finishes it
+    assert not [k for k in env.s3.objects if k.startswith("voice_clones/alice/")]

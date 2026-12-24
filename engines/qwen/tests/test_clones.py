@@ -1341,6 +1341,23 @@ class OwnerTests(_Base):
                 self.assertEqual(self.speak(path, COMPOSER), refused)
                 self.assertEqual(self.speak(path, None, "voice_clones/bob/prompt.pt"), "reached generation")
 
+    def test_corrupt_meta_is_not_read_as_no_owner(self):
+        self.own("alice")
+        for bad in (b"{truncated", b"\xff\xfe", b"[]", b"null"):
+            self.s3.objects["voice_clones/alice/meta.json"] = bad
+            with self.subTest(meta=bad), self.assertRaises(RuntimeError):
+                tts_server._load_clone_for("voice_clones/alice/prompt.pt", None)
+
+    def test_a_half_deleted_clone_keeps_its_owner(self):
+        self.own("alice")
+        prompt = next(k for k in self.s3.objects if k.startswith("voice_clones/alice/prompt."))
+        self.s3.refuse_delete.add(prompt)
+        with self.assertRaisesRegex(RuntimeError, "records the owner"):
+            tts_server._delete_clone("alice")
+        self.assertTrue(tts_server._owned_by_another("alice", None))
+        self.s3.refuse_delete.clear()
+        self.assertEqual(tts_server._delete_clone("alice"), 2)
+
     def test_only_a_clones_own_key_is_a_voice_clone_id(self):
         # Any other spelling would be looked up without knowing whose clone it is.
         self.own("alice")

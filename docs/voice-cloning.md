@@ -84,10 +84,11 @@ address and the port:
 | `wyoming-qwen` | `10242` | text to speech (`tts`) | Qwen `POST /synthesise/stream` |
 | `wyoming-whisper` | `10243` | speech to text (`asr`) | Whisper `POST /transcribe` |
 
-- **Text to speech** advertises the engine's default speaker and, on XTTS and Miso, each stored clone as
-  `clone:<companion_id>`. Audio is streamed at the engine's `X-Sample-Rate`.
+- **Text to speech** advertises the engine's default speaker and each stored clone as
+  `clone:<companion_id>`. A clone with an owner is offered only when the bridge holds a token
+  (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN`, and that token's consumer must be the owner). Audio is streamed at the engine's `X-Sample-Rate`.
 - **Qwen sends its audio as one chunk at the end**: it renders the whole clip first, so the first audio arrives
-  only when the utterance is done, where XTTS and Miso start within a sentence. Qwen has no `GET /clones`, so the
+  only when the utterance is done, where XTTS and Miso start within a sentence. The
   bridge offers one built-in speaker, `WYOMING_QWEN_SPEAKER` (default `ryan`).
 - **Speech to text** buffers each utterance from `AudioStart` to `AudioStop` (Home Assistant does the endpointing),
   converts it to 16 kHz mono 16-bit, and posts one WAV to `/transcribe` with the language from the pipeline
