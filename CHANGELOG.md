@@ -4,6 +4,9 @@
 
 ### Changed
 
+- **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
+  checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
+  `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
 - **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
   `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
   still uses a private temporary file that is deleted afterwards.

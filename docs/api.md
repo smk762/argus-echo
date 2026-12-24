@@ -225,7 +225,10 @@ itself; XTTS checks the prompt metadata. See [qwen.md](qwen.md#clones). See
 `loading`, `cpu`, `gpu`, `error`), `busy`, `idle_s`, and a `gpu` memory block, plus `engine`, `model`,
 `device` and `capabilities`. `engine` is exactly one of `miso`, `xtts-v2`, `qwen-tts` or `whisper`, and clients
 may key on it. `capabilities` lists the contracts the engine serves (`["tts"]` or `["stt"]`; `argus-echo check`
-runs only those suites, and treats an engine that names none as `tts`).
+runs only those suites). Every echo engine names its capabilities. For one that doesn't (an older or third-party
+engine: the key is missing, empty or not a list of strings, or `/health` can't be read), `check` **falls back** to
+the `tts` checks and reports a `capabilities` line saying it did and why. That line is not a claim that the engine
+serves `tts`.
 
 Beside `capabilities`, two lists say what the engine supports, so a client needn't keep a per-engine table
 (`EngineSupport` in [contract/tts.py](../src/argus_echo/contract/tts.py); `argus-echo check` reports them):
@@ -465,8 +468,8 @@ revisits these.
 
 The `stt` contract, served by the **whisper** engine (published on `8144`). Its Python statement is
 [src/argus_echo/contract/stt.py](../src/argus_echo/contract/stt.py). An engine names what it serves in
-`GET /health` as `capabilities` (`["stt"]` here); an engine that names nothing is a TTS engine, and
-`argus-echo check` runs only the matching checks. Model choice and settings: [whisper.md](whisper.md). A Wyoming
+`GET /health` as `capabilities` (`["stt"]` here); `argus-echo check` runs only the
+matching checks, falling back to `tts` for an engine that names none ([Health](#health-and-lifecycle)). Model choice and settings: [whisper.md](whisper.md). A Wyoming
 client (Home Assistant) reaches it through the `wyoming-whisper` bridge, which posts each utterance to
 `/transcribe` ([voice-cloning.md#home-assistant](voice-cloning.md#home-assistant)).
 
