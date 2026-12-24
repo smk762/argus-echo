@@ -2056,14 +2056,19 @@ def _vram_shortfalls(manifest: str) -> list[str]:
     short: list[str] = []
     peaks: list[float] = []
     name = ""
+    open_block = False
     for line in manifest.splitlines():
         if line.lstrip().startswith("#"):
             peaks += [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
         elif match := re.match(r"\s*- name:\s*(\S+)", line):
+            if open_block:  # the block just closed had no vram_mb line: its peaks belong to nobody else
+                peaks = []
             name = match[1]
+            open_block = True
         elif match := re.match(r"\s*vram_mb:\s*(\d+)", line):
             short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in peaks if int(match[1]) <= peak]
             peaks = []
+            open_block = False
     return short
 
 
@@ -2074,6 +2079,18 @@ def test_vram_budgets_are_above_their_measured_peak() -> None:
     assert _vram_shortfalls(entry.format(18700)) == []
     manifest = (ROOT / "gpu-tenant.yaml").read_text()
     assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
+    assert _vram_shortfalls(manifest) == []
+
+
+def test_a_peak_comment_only_applies_to_the_resident_it_precedes() -> None:
+    # A resident with a measured peak but no vram_mb line must not hand that peak to the next resident.
+    manifest = (
+        "  # measured peak 18.1 GB of device memory\n"
+        "  - name: first\n"
+        "    cpu: 100m\n"
+        "  - name: second\n"
+        "    vram_mb: 18500\n"
+    )
     assert _vram_shortfalls(manifest) == []
 
 
