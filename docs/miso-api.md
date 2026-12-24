@@ -100,6 +100,7 @@ Response `200`, `Content-Type: application/octet-stream`, headers:
 | `X-Sample-Rate` | `24000` |
 | `X-Audio-Format` | `pcm_f32le` |
 | `X-Channels` | `1` |
+| `X-Echo-Watermark` | `none`: the stream is not watermarked, unlike `/synthesise` |
 | `Cache-Control` | `no-store` |
 | `X-Echo-Engine` | `miso` |
 | `X-Echo-Model` | `MISO_MODEL` |
@@ -112,6 +113,8 @@ them in order. The joined stream gets the same edge fades and length budget as
 `/synthesise`, but it is a separate sampling run (so not the same audio), and
 streamed audio is **not watermarked**: the
 watermark needs the whole clip, which would cost the low first-byte latency.
+That is a deliberate exception, and `X-Echo-Watermark: none` states it on each
+response so a client can label the audio.
 (The server holds back the last `MISO_FADE_OUT_MS` of each chunk until it knows
 whether more follows, so the fades match.)
 
@@ -240,8 +243,9 @@ when its answer names them. `num_clips` counts the clips in the clone: not one t
 failed preprocessing, nor one that starts past `MISO_REF_MAX_SECONDS`.
 
 Status: `422` with no clips, more than `MISO_MAX_CLIPS` (10), no usable audio after
-preprocessing, or under 2 s of speech (6 s or more is recommended); `503` while
-the model is loading. When the transcript comes from `MISO_STT_URL` and that fails, the
+preprocessing, under 2 s of speech (6 s or more is recommended), or a
+`reference_text` that no longer matches the stored audio when `MISO_STT_URL` is
+unset; `503` while the model is loading. When the transcript comes from `MISO_STT_URL` and that fails, the
 clone is refused and nothing is stored: `503` (STT busy, loading or unreachable;
 `Retry-After` passed on, else 5), `504` (no answer within `MISO_STT_TIMEOUT_S` for a
 clip) or `502` (any other STT error, an answer without `text`, or an empty transcript

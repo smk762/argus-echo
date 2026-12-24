@@ -1020,6 +1020,7 @@ async def synthesise_stream(req: SynthesiseRequest):
         "X-Sample-Rate": str(SAMPLE_RATE),
         "X-Audio-Format": "pcm_f32le",
         "X-Channels": "1",
+        "X-Echo-Watermark": "unknown",  # xAI documents a mark by default; this relay doesn't check for it
         "X-Echo-Engine": "grok",
         "X-Echo-Model": quote(body["voice_id"]),
         "X-Echo-Clone": quote(req.voice_clone_id or ""),

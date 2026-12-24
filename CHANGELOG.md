@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`X-Echo-Watermark` on every `/synthesise/stream`** says whether the audio carries an AI-generated-audio watermark:
+  `none` on Miso (whose `/synthesise` is marked), XTTS and Qwen; `unknown` on Grok, whose audio xAI documents as marked
+  by default but the relay doesn't check. `argus-echo check --speak` reports it.
+
 ### Fixed
 
 - Miso's `/clones/import` refuses a clone whose `ref_audio` holds NaN or infinite samples (`422`). It was stored and
@@ -12,6 +18,9 @@
 
 ### Changed
 
+- **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
+  checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
+  `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
 - **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
   `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
   Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
@@ -140,7 +149,8 @@
   under its id and `/clones/import` onto it (`replace=true` included): another consumer could overwrite a clone and
   take it over. The check runs under the clone's write lock (Miso gains one). A clone with no recorded owner (made
   before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller; an anonymous
-  `ECHO_CLONE_INSECURE` caller is nobody's owner. `GET /clones`, synthesis and Grok are unchanged.
+  `ECHO_CLONE_INSECURE` caller is nobody's owner. `GET /clones` and synthesis on Miso, XTTS and Qwen
+  are unchanged for ownership; Grok's synthesis token rule is the later entry in this section.
   **Migration:** a consumer that downloaded, replaced or deleted another consumer's clones now gets `404`; the
   owner has to do it.
 - The Qwen image no longer installs orjson (code execution and altered JSON, CVE-2026-111182 and others, no fix
