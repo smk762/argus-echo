@@ -3447,7 +3447,7 @@ async def admin_unload():
 
 class LoadRequest(BaseModel):
     # A directory name under TTS_CHECKPOINT_ROOT (may be nested: "forge/run-7"); null loads the stock models.
-    checkpoint: str | None = Field(...)
+    checkpoint: str | None = Field(default=None)
 
 
 def _image() -> dict:
