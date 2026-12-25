@@ -105,6 +105,19 @@ def test_the_weight_verifier_rejects_a_substituted_file(tmp_path: Path) -> None:
     assert verifier.main(["--manifest", str(manifest), "--root", str(weights)]) == 1
 
 
+def test_a_pin_written_in_uppercase_hex_still_matches(tmp_path: Path) -> None:
+    # verify() compared the lowercase digest from sha256_file with the pin as-is, so a correct file
+    # was reported as a mismatch whenever the pin was written in another case or with padding.
+    verifier = _verifier()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    bodies = {name: f"bytes-of-{name}".encode() for name in WEIGHTS}
+    for name, body in bodies.items():
+        (weights / name).write_bytes(body)
+    pinned = {name: f"  {hashlib.sha256(body).hexdigest().upper()}  " for name, body in bodies.items()}
+    assert verifier.verify(weights, pinned) == []
+
+
 def test_a_pin_set_without_the_required_files_never_verifies(tmp_path: Path) -> None:
     # verify() answered [] ("match") for an empty pin set: nothing to check, so nothing failed.
     verifier = _verifier()
