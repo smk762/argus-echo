@@ -8,7 +8,11 @@ with every route and status code, is ``docs/api.md``.
   plus ``engine``, ``model``, ``clone`` and ``renderer`` so a client can label the utterance (:class:`SynthesiseResponse`).
 - ``POST /synthesise/stream`` takes the same body and streams raw PCM. The format is in the response headers
   (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. The same provenance is in
-  ``X-Echo-Engine``, ``X-Echo-Model``, ``X-Echo-Clone`` and ``X-Echo-Renderer``. Both synthesis routes are open
+  ``X-Echo-Engine``, ``X-Echo-Model``, ``X-Echo-Clone`` and ``X-Echo-Renderer``, and ``X-Echo-Watermark``
+  (:func:`stream_watermark`) says whether that stream carries an AI-generated-audio watermark. **Watermarking is a
+  per route property, not per engine**: Miso marks its ``/synthesise`` clip with SilentCipher and leaves
+  ``/synthesise/stream`` unmarked, so the header describes the stream route only and never the engine. A client that
+  treats an engine as watermarked and plays its stream gets unmarked audio. Both synthesis routes are open
   on Miso, XTTS and Qwen while ``ECHO_API_TOKEN`` is unset and the bind is loopback, except that an owned clone
   speaks only for its owner's consumer token; a set ``ECHO_API_TOKEN``, or a bind that is not loopback, requires
   ``Authorization: Bearer`` with ``ECHO_API_TOKEN`` or a consumer's ``ECHO_CLONE_TOKENS`` token. On Grok, where
@@ -47,11 +51,15 @@ WEIGHTS_HEADER = "X-Echo-Weights"
 #: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``. Other engines send the model name,
 #: percent-encoded.
 MODEL_HEADER = "X-Echo-Model"
-#: On every engine's stream: whether the audio carries an AI-generated-audio watermark, one of :data:`WATERMARKS`.
+#: On every engine's ``/synthesise/stream`` response only: whether the streamed audio carries an AI-generated-audio
+#: watermark, one of :data:`WATERMARKS`. It describes that route, not the engine: Miso's ``/synthesise`` is marked and
+#: its stream says ``none`` (watermarking is a per route property, not per engine).
 WATERMARK_HEADER = "X-Echo-Watermark"
 
 #: ``none``: the stream is not watermarked, so a client that must disclose AI audio labels it itself. ``unknown``: a
 #: third party rendered it and the engine can't say. An engine from before the header sends nothing: also unknown.
+#: Either value describes ``/synthesise/stream`` alone: Miso's ``/synthesise`` marks the stored clip while its stream
+#: is unmarked, so "the engine is watermarked" does not make a stream marked.
 WATERMARKS = ("none", "unknown")
 #: On every TTS stream: the engine that served it (``miso``, ``xtts-v2``, ``qwen-tts``, ``grok``).
 ENGINE_HEADER = "X-Echo-Engine"
@@ -100,6 +108,15 @@ class SynthesiseRequest(BaseModel):
             "their output (pitch kept). 1.0 leaves the audio untouched."
         ),
     )
+
+    @field_validator("speed")
+    @classmethod
+    def _finite_speed(cls, value: float | None) -> float | None:
+        # JSON can carry NaN/Infinity; the description says those become 1.0, so drop them here.
+        if value is not None and not math.isfinite(value):
+            return None
+        return value
+
     device: Literal["cpu"] | None = Field(
         None,
         description=(
@@ -216,7 +233,10 @@ def stream_identity(headers: Mapping[str, str]) -> dict[str, str | None]:
 
 def stream_watermark(headers: Mapping[str, str]) -> str:
     """A ``/synthesise/stream`` response's ``X-Echo-Watermark``; ``unknown`` if it is absent. Raises ``ValueError`` for
-    a value outside :data:`WATERMARKS`."""
+    a value outside :data:`WATERMARKS`.
+
+    The value describes this stream, not the engine: ``none`` means the streamed audio is unmarked even where the
+    engine marks its ``/synthesise`` clip (Miso), so a caller that must disclose AI audio labels the audio itself."""
     value = {k.lower(): v for k, v in headers.items()}.get(WATERMARK_HEADER.lower(), "unknown")
     if value not in WATERMARKS:
         raise ValueError(f"unknown {WATERMARK_HEADER} {value!r}; expected one of: {', '.join(WATERMARKS)}")

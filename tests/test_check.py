@@ -289,6 +289,8 @@ def test_speed_range_is_groks_and_clamped() -> None:
     for value, want in ((None, 1.0), (0, 1.0), (-1, 1.0), (float("nan"), 1.0), (1.2, 1.2), (0.1, 0.7), (9, 1.5)):
         assert effective_speed(value) == want, value
     assert SynthesiseRequest(text="hi", speed=3).speed == 3  # accepted; the engine clamps it
+    assert SynthesiseRequest(text="hi", speed=float("nan")).speed is None
+    assert SynthesiseRequest(text="hi", speed=float("inf")).speed is None
 
 
 def test_load_and_weights_models() -> None:

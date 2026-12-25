@@ -123,8 +123,10 @@ The next request reloads (or promotes) it, which adds the load time to that requ
 | `MISO_OOM_RETRY_AFTER_S` | `30` | `Retry-After` on a 503 caused by a CUDA OOM. A failed load keeps no partial copy in memory, so a retry starts clean |
 
 With `MISO_DEVICE=cpu` the model is always on CPU. If either keep-alive is `-1`,
-it never unloads. Otherwise its idle time before unloading is the two values
-added together.
+or any other negative value, it never unloads: a negative value is never added to
+the other. With both at `0` or more its idle time before unloading is the two
+values added together, so `MISO_KEEP_ALIVE_CPU=0` unloads it `MISO_KEEP_ALIVE_GPU`
+seconds after the last request, with no separate CPU stage.
 
 ## GPU lock and watchdog
 
