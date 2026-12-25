@@ -13,16 +13,16 @@ with every route and status code, is ``docs/api.md``.
   per route property, not per engine**: Miso marks its ``/synthesise`` clip with SilentCipher and leaves
   ``/synthesise/stream`` unmarked, so the header describes the stream route only and never the engine. A client that
   treats an engine as watermarked and plays its stream gets unmarked audio. Both synthesis routes are open
-  on Miso, XTTS and Qwen while ``ECHO_API_TOKEN`` is unset and the bind is loopback, except that an owned clone
-  speaks only for its owner's consumer token; a set ``ECHO_API_TOKEN``, or a bind that is not loopback, requires
-  ``Authorization: Bearer`` with ``ECHO_API_TOKEN`` or a consumer's ``ECHO_CLONE_TOKENS`` token. On Grok, where
+  on Miso, XTTS and Qwen while ``ARGUS_ECHO_API_TOKEN`` is unset and the bind is loopback, except that an owned clone
+  speaks only for its owner's consumer token; a set ``ARGUS_ECHO_API_TOKEN``, or a bind that is not loopback, requires
+  ``Authorization: Bearer`` with ``ARGUS_ECHO_API_TOKEN`` or a consumer's ``ARGUS_ECHO_CLONE_TOKENS`` token. On Grok, where
   each utterance is billed, they take the clone routes' consumer token.
 - ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. ``POST /clone-voice``,
   ``POST /clones/import``, ``GET /clones/{id}/download`` and ``DELETE /clones/{id}`` take ``Authorization: Bearer``
-  with a named consumer's token from ``ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
-  ``ECHO_CLONE_INSECURE=1`` on a loopback bind); the consumer is the clone's ``owner`` in its metadata.
+  with a named consumer's token from ``ARGUS_ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
+  ``ARGUS_ECHO_CLONE_INSECURE=1`` on a loopback bind); the consumer is the clone's ``owner`` in its metadata.
   ``POST /clone-voice`` also takes optional ``consent_id`` (the consent record id); it is stored with the clone.
-  ``ECHO_REQUIRE_CONSENT=1`` refuses a clone that names none.
+  ``ARGUS_ECHO_REQUIRE_CONSENT=1`` refuses a clone that names none.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
   (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
   as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines

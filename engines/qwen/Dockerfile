@@ -55,7 +55,7 @@ revs={'0.6B':('5d83992436eae1d760afd27aff78a71d676296fc','85e237c12c027371202489
 Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-Base', revision=revs[0]); \
 Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-CustomVoice', revision=revs[1])"
 
-COPY tts_server.py migrate_clones.py ./
+COPY declared.py tts_server.py migrate_clones.py ./
 
 # The image's identity, reported in /health as `image` (null when unset, e.g. a local build). release.yml passes the
 # release tag and commit; a container can't read its own digest. Last, so a new revision rebuilds only this layer.

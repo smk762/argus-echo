@@ -30,7 +30,7 @@
 - Miso `DELETE /clones/{id}` returns a generic 500 message and a `request_id`; the detail stays in the log.
 - GPU memory stats on Miso, XTTS and Qwen read allocated, reserved and total from the current device.
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
-- Wyoming bridges publish on `WYOMING_BIND` (default loopback) and no longer default their engine token to `ECHO_API_TOKEN`.
+- Wyoming bridges publish on `WYOMING_BIND` (default loopback) and no longer default their engine token to `ARGUS_ECHO_API_TOKEN`.
 - The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
 - `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
   the clip's full length, as if all of it were speech. **Migration:** a client should treat `null` as unmeasured.
@@ -50,6 +50,18 @@
 
 ### Changed
 
+- **Echo's access settings are named `ARGUS_ECHO_*`** (argus-cortex ADR-0010): `ARGUS_ECHO_API_TOKEN`,
+  `ARGUS_ECHO_CLONE_TOKENS`, `ARGUS_ECHO_CLONE_INSECURE`, `ARGUS_ECHO_REQUIRE_CONSENT` and
+  `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`. The old names (`ECHO_*`, `GROK_SYNTHESIS_INSECURE`) still work and log a
+  deprecation once; the new name wins when both are set. Error messages name the new ones. **Migration:** rename them in
+  `.env` when it suits. In the suite file, keep `ECHO_API_TOKEN` while argus-mask or agent-composer reads it. An image
+  built before this ignores the new names: this compose file passes both, a stack of your own must too.
+- `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
+  tokens. A change there took a restart.
+- The Wyoming bridges read `ARGUS_ECHO_API_TOKEN` from the suite file too, when they can see one (compose doesn't mount
+  it). They read only the environment.
+- `.env.example` is generated from `argus_echo.settings`, every line commented out, and adds `GROK_API_BASE`,
+  `MISO_STT_TOKEN` and `ARGUS_PLAIN_HTTP_KEY_HOSTS`, which compose already read.
 - **Miso's CPU-only idle docs say how a negative keep-alive combines.** They gave the idle time before
   unloading as the two keep-alives added together, so an operator on a `MISO_DEVICE=cpu` host read
   `MISO_KEEP_ALIVE_GPU=-1` with `MISO_KEEP_ALIVE_CPU=300` as a real 299 s idle timeout instead of never

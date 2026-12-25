@@ -1,0 +1,142 @@
+"""``argus_echo.settings`` against what it describes: ``.env.example``, compose.yaml and each engine's own list."""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+from pathlib import Path
+
+import pytest
+from argus_cortex.settings import Setting, render_env_example
+
+from argus_echo.settings import SETTINGS
+
+ROOT = Path(__file__).resolve().parents[1]
+DECLARED = sorted((ROOT / "engines").glob("*/declared.py"))
+BY_NAME = {setting.name: setting for setting in SETTINGS}
+RENAMED = {
+    "ARGUS_ECHO_API_TOKEN": "ECHO_API_TOKEN",
+    "ARGUS_ECHO_CLONE_TOKENS": "ECHO_CLONE_TOKENS",
+    "ARGUS_ECHO_CLONE_INSECURE": "ECHO_CLONE_INSECURE",
+    "ARGUS_ECHO_REQUIRE_CONSENT": "ECHO_REQUIRE_CONSENT",
+    "ARGUS_ECHO_GROK_SYNTHESIS_INSECURE": "GROK_SYNTHESIS_INSECURE",
+}
+# Read by the docker compose command or compose.suite.yaml, or only by a server started by hand.
+NOT_IN_COMPOSE = {
+    "COMPOSE_FILE",
+    "COMPOSE_PROFILES",
+    "ARGUS_SUITE_DIR",
+    "ARGUS_ECHO_CLONE_INSECURE",
+    "ARGUS_ECHO_GROK_SYNTHESIS_INSECURE",
+}
+# Suite-wide peer URLs, documented by the WYOMING_*_ENGINE_URL settings that fall back to them.
+PEER_URLS = {"ARGUS_XTTS_URL", "ARGUS_MISO_URL", "ARGUS_TTS_URL", "ARGUS_GROK_URL", "ARGUS_WHISPER_URL"}
+
+
+def _load(path: Path) -> tuple[Setting, ...]:
+    # By path: every engine calls its list `declared`, and none is on this environment's path.
+    spec = importlib.util.spec_from_file_location(f"declared_{path.parent.name}", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    settings: tuple[Setting, ...] = module.SETTINGS
+    return settings
+
+
+def _host_variables(compose: str) -> dict[str, set[str | None]]:
+    """Every variable compose takes from the host, with the defaults it gives it (None: passed only when set)."""
+    code = "\n".join(re.split(r"(?:^|\s)#", line, maxsplit=1)[0] for line in compose.splitlines())
+    found: dict[str, set[str | None]] = {}
+
+    def scan(text: str) -> None:
+        start = 0
+        while (at := text.find("${", start)) >= 0:
+            depth, end = 1, at + 2
+            while depth:
+                depth += {"{": 1, "}": -1}.get(text[end], 0)
+                end += 1
+            name, sep, default = text[at + 2 : end - 1].partition(":-")
+            found.setdefault(name, set()).add(default if sep else None)
+            scan(default)
+            start = end
+
+    scan(code)
+    for name in re.findall(r"^      ([A-Z][A-Z0-9_]*):\s*$", code, re.M):
+        found.setdefault(name, set()).add(None)
+    return found
+
+
+COMPOSE = _host_variables((ROOT / "compose.yaml").read_text())
+
+
+def test_env_example_is_the_one_the_settings_render() -> None:
+    command = "python -m argus_cortex.settings --env-example argus_echo.settings:SETTINGS"
+    assert (ROOT / ".env.example").read_text() == render_env_example(SETTINGS, command=command)
+
+
+def test_every_host_variable_of_compose_is_declared() -> None:
+    assert set(COMPOSE) - set(BY_NAME) - set(RENAMED.values()) == PEER_URLS
+    assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
+
+
+def test_a_declared_default_is_the_one_compose_uses() -> None:
+    wrong = {
+        setting.name: (setting.default, COMPOSE[setting.name])
+        for setting in SETTINGS
+        if setting.default is not None and COMPOSE.get(setting.name) != {setting.default}
+    }
+    assert wrong == {}
+
+
+def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
+    compose = "    environment:\n      A: ${X:-${Y:-1}}  # ${NOT_THIS}\n      B:  # passed through\n      C: fixed\n"
+    assert _host_variables(compose) == {"X": {"${Y:-1}"}, "Y": {"1"}, "B": {None}}
+
+
+def test_the_renamed_settings_keep_their_old_names() -> None:
+    assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {new: (old,) for new, old in RENAMED.items()}
+
+
+@pytest.mark.parametrize("path", DECLARED, ids=lambda path: path.parent.name)
+def test_an_engines_own_copy_matches(path: Path) -> None:
+    # Engines don't share code, so each declares what it reads: a name, alias or default changed in one must reach all.
+    for setting in _load(path):
+        ours = BY_NAME[setting.name]
+        assert (setting.aliases, setting.default, setting.secret) == (ours.aliases, ours.default, ours.secret), setting
+
+
+def test_every_engine_declares_its_access_settings() -> None:
+    clone = {"ARGUS_ECHO_CLONE_TOKENS", "ARGUS_ECHO_CLONE_INSECURE", "ARGUS_ECHO_REQUIRE_CONSENT"}
+    caller = {"ARGUS_ECHO_API_TOKEN"}
+    assert {path.parent.name: {s.name for s in _load(path)} for path in DECLARED} == {
+        "miso": caller | clone,
+        "xtts": caller | clone,
+        "qwen": caller | clone,
+        "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"},
+        "whisper": caller,
+        "wyoming": caller,
+    }
+
+
+def test_compose_hands_every_engine_an_access_setting_under_both_names() -> None:
+    # An image built before the rename ignores the new name, which would switch a check off without a word.
+    compose = (ROOT / "compose.yaml").read_text()
+    for new, old in RENAMED.items():
+        if new in NOT_IN_COMPOSE:
+            continue
+        passed = len(re.findall(rf"^      {new}:(?:\s+#.*)?$", compose, re.M))
+        mirrored = len(re.findall(rf"^      {old}: \$\{{{new}:-\$\{{{old}:-\}}\}}", compose, re.M))
+        assert passed == mirrored > 0, new
+
+
+def test_no_engine_reads_an_access_setting_past_its_declaration() -> None:
+    # os.environ.get("ECHO_REQUIRE_CONSENT") would miss the new name, and leave the check off.
+    names = "|".join((*RENAMED, *RENAMED.values()))
+    read = re.compile(rf"""(?:getenv|environ\.get|environ\[|settings\.get(?:_int)?)\(?\s*["'](?:{names})["']""")
+    offenders = [
+        str(path.relative_to(ROOT))
+        for path in (ROOT / "engines").glob("*/*.py")
+        if not path.name.startswith(("test_", "conftest")) and read.search(path.read_text())
+    ]
+    assert offenders == []
+    assert read.search('os.environ.get("ECHO_REQUIRE_CONSENT", "")') and read.search('getenv("ARGUS_ECHO_API_TOKEN")')

@@ -30,6 +30,7 @@ from functools import partial
 
 import httpx
 from argus_cortex.net import plaintext_credential_host
+from declared import API_TOKEN
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
 from wyoming.event import Event
@@ -39,8 +40,8 @@ from wyoming.server import AsyncEventHandler, AsyncServer
 _LOGGER = logging.getLogger("wyoming_asr")
 
 STT_URL = (os.getenv("STT_URL") or "http://whisper:8031").rstrip("/")
-# Bearer token for the whisper engine when ECHO_API_TOKEN is set (or STT_TOKEN). Unset: no header is sent.
-STT_TOKEN = (os.getenv("STT_TOKEN") or os.getenv("ECHO_API_TOKEN") or "").strip()
+# Bearer token for the whisper engine when ARGUS_ECHO_API_TOKEN is set (or STT_TOKEN). Unset: no header is sent.
+STT_TOKEN = (os.getenv("STT_TOKEN") or API_TOKEN.get() or "").strip()
 DEFAULT_LANGUAGE = os.getenv("WYOMING_ASR_LANGUAGE", "").strip() or None
 PROGRAM_NAME = os.getenv("WYOMING_ASR_PROGRAM_NAME", "whisper").strip() or "whisper"
 PROGRAM_DESC = os.getenv("WYOMING_ASR_PROGRAM_DESC", "Whisper large-v3-turbo (faster-whisper) on argus-echo")

@@ -9,10 +9,10 @@
 #
 # Engine ports are published as ${ECHO_BIND}:<port>. ECHO_BIND defaults to loopback; set it to
 # 0.0.0.0 or a LAN address to serve other machines. Wyoming bridges publish on WYOMING_BIND
-# (also loopback by default) and never inherit ECHO_API_TOKEN. /admin/* is closed until
-# ARGUS_ADMIN_TOKEN is set; the clone routes are closed until ECHO_CLONE_TOKENS names a
+# (also loopback by default) and never inherit ARGUS_ECHO_API_TOKEN. /admin/* is closed until
+# ARGUS_ADMIN_TOKEN is set; the clone routes are closed until ARGUS_ECHO_CLONE_TOKENS names a
 # consumer; synthesis (except in an owned clone's voice) on a loopback bind stays open unless
-# ECHO_API_TOKEN is set, and needs ECHO_API_TOKEN (or a consumer token on TTS engines) when
+# ARGUS_ECHO_API_TOKEN is set, and needs ARGUS_ECHO_API_TOKEN (or a consumer token on TTS engines) when
 # ECHO_BIND is not loopback; GET /clones stays open (docs/api.md#security). Settings: .env.example; reference: docs/.
 #
 # Each engine container is labelled argus.peer, the name callers ask for (ARGUS_<PEER>_URL in argus_cortex.peers):
@@ -20,6 +20,11 @@
 # Each engine mounts /etc/argus read-only, for the suite settings file /etc/argus/suite.env (argus_cortex.settings;
 # root-owned, group argus = gid 8120, mode 640), and joins gid 8120 so it can read it. A host without the directory
 # still starts. compose.suite.yaml (optional) mounts a directory from elsewhere instead.
+#
+# ARGUS_ECHO_* settings were ECHO_*. An old name in .env still works, and each engine is given the value under both
+# names: an image built before the rename ignores the new one, which would switch ARGUS_ECHO_REQUIRE_CONSENT or
+# ARGUS_ECHO_API_TOKEN off without a word. An engine that has the new name logs once that the old one is ignored.
+# Drop the "old name" lines once no image that old is run. A blank counts as unset: the suite file still supplies it.
 
 x-gpu: &gpu
   deploy:
@@ -87,7 +92,7 @@ services:
       # upload reference clips without an explicit MISO_STT_URL. Pass through only when the host sets it, so a
       # suite-file MISO_STT_URL can still fill an unset container variable. `off` keeps transcription off.
       MISO_STT_URL:
-      MISO_STT_TOKEN:  # optional override for MISO_STT_URL; falls back to ECHO_API_TOKEN
+      MISO_STT_TOKEN:  # optional override for MISO_STT_URL; falls back to ARGUS_ECHO_API_TOKEN
       MISO_STT_TIMEOUT_S: ${MISO_STT_TIMEOUT_S:-60}
       ARGUS_PLAIN_HTTP_KEY_HOSTS:  # allow sending tokens to a plain-http broker or MISO_STT_URL (e.g. whisper:8031)
       ARGUS_PEER: miso  # the argus.peer label above, which a process cannot read; /health repeats it
@@ -95,9 +100,12 @@ services:
       # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
-      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
-      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
-      ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
+      ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
@@ -151,9 +159,12 @@ services:
       # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
-      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
-      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
-      ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
+      ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
@@ -204,9 +215,12 @@ services:
       # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
-      ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
-      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
-      ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
+      ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
+      ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
@@ -261,7 +275,8 @@ services:
       # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
       # argus_cortex.settings.apply() can still fill the suite file; a non-empty host value wins.
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
-      ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
       # argus-iris GPU broker: set the URL (and its token) and the engine registers gpu-tenant.yaml at startup.
       ARGUS_GPU_BROKER_URL: ${ARGUS_GPU_BROKER_URL:-}
@@ -295,10 +310,13 @@ services:
       - "${ECHO_BIND:-127.0.0.1}:${GROK_PORT:-8145}:8031"
     environment:
       XAI_API_KEY: ${XAI_API_KEY:-}
-      # Neither opt-out (ECHO_CLONE_INSECURE, GROK_SYNTHESIS_INSECURE) is passed: both need a loopback bind.
-      ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
-      ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
-      ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      # Neither opt-out (ARGUS_ECHO_CLONE_INSECURE, ARGUS_ECHO_GROK_SYNTHESIS_INSECURE) is passed: both need a loopback bind.
+      ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
+      ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
+      ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
+      ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
       GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
       GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
@@ -336,7 +354,7 @@ services:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
     environment:
       TTS_URL: ${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}
-      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-}  # a consumer's token; never falls back to ECHO_API_TOKEN
+      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}  # e.g. xtts:8031; empty: https or loopback only
 
   wyoming-miso:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
@@ -350,7 +368,7 @@ services:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
     environment:
       TTS_URL: ${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}
-      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-}  # a consumer's token; never falls back to ECHO_API_TOKEN
+      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}  # e.g. miso:8031; empty: https or loopback only
       WYOMING_TTS_PROGRAM_NAME: miso
       WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
@@ -372,7 +390,7 @@ services:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
     environment:
       TTS_URL: ${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}
-      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-}  # a consumer's token; never falls back to ECHO_API_TOKEN
+      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}  # e.g. qwen:8031; empty: https or loopback only
       XTTS_DEFAULT_SPEAKER: ${WYOMING_QWEN_SPEAKER:-ryan}
       WYOMING_TTS_PROGRAM_NAME: qwen
@@ -395,7 +413,7 @@ services:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
     environment:
       TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
-      # Grok's synthesis needs a consumer's token: give the bridge one of ECHO_CLONE_TOKENS' (e.g. the token of a
+      # Grok's synthesis needs a consumer's token: give the bridge one of ARGUS_ECHO_CLONE_TOKENS' (e.g. the token of a
       # `wyoming:<token>` pair). It is not sent over plain http to a host this list doesn't name. The list is the
       # bridge's own (not the host's ARGUS_PLAIN_HTTP_KEY_HOSTS, which names other services' hosts and would
       # drop this one): empty by default so plain-http transmission is an explicit opt-in (e.g. grok:8031 on an
@@ -424,7 +442,7 @@ services:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_WHISPER_PORT:-10243}:10300"
     environment:
       STT_URL: ${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}
-      STT_TOKEN: ${WYOMING_WHISPER_TOKEN:-}  # never falls back to ECHO_API_TOKEN
+      STT_TOKEN: ${WYOMING_WHISPER_TOKEN:-}  # never falls back to ARGUS_ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-}  # e.g. whisper:8031; empty: https or loopback only
       # Blank: the language Home Assistant sends, else detect.
       WYOMING_ASR_LANGUAGE: ${WYOMING_WHISPER_LANGUAGE:-}
