@@ -2437,28 +2437,34 @@ def _read_s3_bytes(key: str) -> bytes | None:
     return buf.getvalue()
 
 
-def _rollback_meta(companion_id: str, meta_key: str, prev_meta: bytes | None) -> None:
-    """Restore ``meta.json`` to *prev_meta*, or delete it when there was none. A PUT that timed out may still
-    have committed, so a failed ``_put_meta`` is rolled back the same way as a failed prompt."""
+def _rollback_s3_object(companion_id: str, key: str, prev_bytes: bytes | None, content_type: str, event: str) -> None:
+    """Restore *key* to *prev_bytes*, or delete it when there were none. A PUT that timed out may still
+    have committed, so a failed upload is rolled back whether or not the client saw 200."""
     try:
-        if prev_meta is not None:
-            _upload_to_s3(prev_meta, meta_key, "application/json")
+        if prev_bytes is not None:
+            _upload_to_s3(prev_bytes, key, content_type)
         else:
-            resp = _get_s3_client().delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]}) or {}
+            resp = _get_s3_client().delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": key}]}) or {}
             if resp.get("Errors"):
                 logger.warning(
-                    "clone_meta_rollback_failed",
+                    event,
                     companion_id=companion_id,
-                    key=meta_key,
+                    key=key,
                     errors=resp["Errors"],
                 )
     except Exception as rollback_exc:
         logger.warning(
-            "clone_meta_rollback_failed",
+            event,
             companion_id=companion_id,
-            key=meta_key,
+            key=key,
             error=str(rollback_exc),
         )
+
+
+def _rollback_meta(companion_id: str, meta_key: str, prev_meta: bytes | None) -> None:
+    """Restore ``meta.json`` to *prev_meta*, or delete it when there was none. A PUT that timed out may still
+    have committed, so a failed ``_put_meta`` is rolled back the same way as a failed prompt."""
+    _rollback_s3_object(companion_id, meta_key, prev_meta, "application/json", "clone_meta_rollback_failed")
 
 
 def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
@@ -2467,11 +2473,14 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
     ``meta.json`` is uploaded before the prompt, which is the commit point (``GET /clones`` and
     existence checks key on it). If ``meta.json`` fails, it is restored to its previous bytes (or
     deleted when there were none): the PUT may have committed before the error. The prompt and
-    ``_clone_cache`` stay as they were. If the prompt fails, ``meta.json`` is restored the same way and
-    ``_clone_cache`` is evicted so it cannot hold a stale prompt.
+    ``_clone_cache`` stay as they were. If the prompt fails, both the prompt and ``meta.json`` are
+    restored the same way (in case the prompt PUT committed before raising) and ``_clone_cache`` is
+    evicted so it cannot hold a stale prompt.
     """
     meta_key = _meta_key(companion_id)
+    prompt_key = _prompt_object(s3_key)
     prev_meta = _read_s3_bytes(meta_key)
+    prev_prompt = _read_s3_bytes(prompt_key)
 
     try:
         _put_meta(companion_id, meta)
@@ -2479,10 +2488,13 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
         _rollback_meta(companion_id, meta_key, prev_meta)
         raise
     try:
-        _upload_to_s3(prompt_bytes, _prompt_object(s3_key), "application/octet-stream")
+        _upload_to_s3(prompt_bytes, prompt_key, "application/octet-stream")
     except Exception:
         with _clone_cache_lock:
             _clone_cache.pop(s3_key, None)
+        _rollback_s3_object(
+            companion_id, prompt_key, prev_prompt, "application/octet-stream", "clone_prompt_rollback_failed"
+        )
         _rollback_meta(companion_id, meta_key, prev_meta)
         raise
 
