@@ -168,8 +168,8 @@ def _check_service(report: Report, health: dict) -> None:
 
 def _check_support(report: Report, health: dict) -> None:
     """Report the languages and honoured request fields ``/health`` lists (:class:`EngineSupport`). An engine from
-    before they were added sends neither and is not failed for that. A list that isn't strings, an empty string, or
-    no languages at all fails."""
+    before they were added sends neither and is not failed for that. A list that isn't strings, an empty string, an
+    explicit null for a field the engine did send, or no languages at all fails."""
     if "languages" not in health and "honoured_fields" not in health:
         return
     try:
@@ -182,13 +182,16 @@ def _check_support(report: Report, health: dict) -> None:
     parts, ok = [], True
     for name, values in (("languages", support.languages), ("honoured_fields", support.honoured_fields)):
         if values is None:
+            if name in health:  # the key is there but explicitly null, so nothing was named: that fails
+                ok = False
+                parts.append(f"{name} is null")
             continue
         if (name == "languages" and not values) or not all(v.strip() for v in values):
             ok = False
             parts.append(f"{name} is empty or names an empty value")
         else:
             parts.append(f"{name}={','.join(values)}")
-    report.add("support", ok, "; ".join(parts))
+    report.add("support", ok, "; ".join(parts) or "neither languages nor honoured_fields was named")
 
 
 def _check_identity(report: Report, health: dict) -> None:
