@@ -2702,7 +2702,7 @@ def _quick_clip_metrics(path: str) -> dict:
         ts = get_speech_timestamps(s16, _get_vad_model(), sampling_rate=16000, return_seconds=True)
         if not ts:
             m["flags"].append("vad_no_speech")
-            m["speech_seconds"] = 0.0  # known, unlike the vad_failed fallback above
+            m["speech_seconds"] = 0.0  # measured, unlike the None of vad_failed below
             return m
         total = s16.shape[-1]
         inset = int(0.05 * 16000)
@@ -2731,6 +2731,7 @@ def _quick_clip_metrics(path: str) -> dict:
                     if srms > 0:
                         m["snr_db"] = round(20.0 * math.log10((srms + 1e-9) / (nrms + 1e-9)), 1)
     except Exception as exc:
+        m["speech_seconds"] = None  # unmeasured: the clip's length says nothing about how much of it is speech
         m["flags"].append(f"vad_failed:{exc}")
     return m
 
@@ -3568,7 +3569,7 @@ def _import_clone(
         return value.encode("utf-8", "ignore").decode("utf-8").strip() if isinstance(value, str) else ""
 
     num_clips = src_meta.get("num_clips")
-    if isinstance(num_clips, bool) or not isinstance(num_clips, int) or not 0 <= num_clips <= 1000:
+    if isinstance(num_clips, bool) or not isinstance(num_clips, (int, float)) or not 0 <= num_clips <= 1000:
         num_clips = 0
 
     companion_id = (companion_override or "").strip() or _meta_str("companion_id")
@@ -3583,7 +3584,7 @@ def _import_clone(
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
         "name": name_override or _meta_str("name") or companion_id,
-        "num_clips": num_clips,
+        "num_clips": int(num_clips) if num_clips == int(num_clips) else 0,
         # From the validated prompt, never the sidecar; the clone's own rate, which need not be this server's.
         "total_seconds": round(prompt["ref_audio"].shape[-1] / sample_rate, 2),
         "imported": True,

@@ -190,7 +190,7 @@ Response `200`:
 - `flags` can include `clipping`, `noisy`, `very_short`, `vad_no_speech`,
   `vad_failed:…`, `unreadable:…`.
 - `speech_seconds` is `0` with `vad_no_speech`. With `vad_failed:…` it is
-  unknown and falls back to `raw_seconds`.
+  unknown and is `null`.
 - `order` lists clip indexes best first; `rank` is each clip's position in it.
 - `consistency` is always `null`: Miso has no speaker embedding to compare clips with.
 - `gpt_cond_len` is `MISO_REF_MAX_SECONDS`, kept under the XTTS key name.

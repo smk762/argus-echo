@@ -14,6 +14,11 @@
 - XTTS's `503 GPU OOM` no longer carries `detail` or `gpu`, and its clone download and import `500`s (and Miso's
   import `500`) no longer carry the exception text. All give a `request_id` that names the log line. **Migration:**
   read the cause from the engine's log.
+- `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
+  the clip's full length, as if all of it were speech. **Migration:** a client should treat `null` as unmeasured.
+- XTTS's loudness report gives `gain_db` when it falls back to peak normalisation, and drops the loudness figures of a
+  LUFS pass that failed partway.
+- XTTS and Miso keep a whole-number float `num_clips` (`5.0`) from an imported clone's sidecar. They stored `0`.
 - XTTS and Qwen take a clone's bare `companion_id` as `voice_clone_id`, as Miso does. They answered `422` to anything
   but the full key, so a client that sends the bare id (argus-mask does) couldn't speak in a clone on them. The owner
   check is the same for both forms.

@@ -180,9 +180,25 @@ def test_unmeasurable_loudness_falls_back_to_peak_normalisation(monkeypatch):
     out = xs._normalise_loudness(np.full(1000, 0.0002, dtype=np.float32), 24000, report)
     assert float(np.max(np.abs(out))) == pytest.approx(0.97, abs=1e-4)
     assert (report["applied"], report["warnings"]) == (["peak_norm"], ["lufs_unmeasurable"])
+    # The gain applied to 0.0002 to reach 0.97.
+    assert report["gain_db"] == pytest.approx(73.7, abs=0.05)
     silent = {"applied": [], "warnings": []}
     assert not xs._normalise_loudness(np.zeros(1000, dtype=np.float32), 24000, silent).any()
     assert silent["applied"] == []  # nothing to scale
+
+
+def test_loudness_failing_partway_leaves_no_stale_measurement(monkeypatch):
+    _fake_pyloudnorm(monkeypatch, loud_in=-26.0)
+
+    def broken(*args):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(sys.modules["pyloudnorm"].normalize, "loudness", broken)
+    report = {"applied": [], "warnings": []}
+    xs._normalise_loudness(np.full(1000, 0.1, dtype=np.float32), 24000, report)
+    assert report["applied"] == ["peak_norm"]
+    assert "lufs_in" not in report and "lufs_out" not in report
+    assert report["gain_db"] == pytest.approx(19.7, abs=0.05)
 
 
 # ── 3d8723b629: no speech in any clip is under the minimum, not "unknown" ─────

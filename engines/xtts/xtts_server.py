@@ -1934,10 +1934,14 @@ def _normalise_loudness(audio_np, sr: int, report: dict):
         # -inf: every block is under pyloudnorm's -70 LUFS gate (a very quiet clip)
         report["warnings"].append("lufs_unmeasurable")
     except Exception as exc:
+        # What was measured or half-written above describes a signal that is not the one returned.
+        for key in ("lufs_in", "lufs_out", "gain_db"):
+            report.pop(key, None)
         report["warnings"].append(f"lufs_failed:{exc}")
     peak = float(np.max(np.abs(audio_np))) if audio_np.size else 0.0
     if peak > 0:
         audio_np = (audio_np * (0.97 / peak)).astype(np.float32)
+        report["gain_db"] = round(20.0 * math.log10(0.97 / peak), 1)
         report["applied"].append("peak_norm")
     return audio_np
 
@@ -2122,8 +2126,7 @@ def _quick_clip_metrics(path: str) -> dict:
 
         ts = get_speech_timestamps(s16, _get_vad_model(), sampling_rate=16000, return_seconds=True)
         if not ts:
-            # VAD ran and found no speech: none of the clip is usable. (The
-            # raw_seconds fallback above stands only when VAD fails to run.)
+            # VAD ran and found no speech: none of the clip is usable.
             m["speech_seconds"] = 0.0
             m["flags"].append("vad_no_speech")
             return m
@@ -2156,6 +2159,7 @@ def _quick_clip_metrics(path: str) -> dict:
                     if srms > 0:
                         m["snr_db"] = round(20.0 * math.log10((srms + 1e-9) / (nrms + 1e-9)), 1)
     except Exception as exc:
+        m["speech_seconds"] = None  # unmeasured: the clip's length says nothing about how much of it is speech
         m["flags"].append(f"vad_failed:{exc}")
     return m
 
@@ -3110,7 +3114,7 @@ def _import_clone(
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
         "name": _text(name_override) or _text(src_meta.get("name")) or companion_id,
-        "num_clips": num_clips if isinstance(num_clips, int) else 0,
+        "num_clips": int(num_clips) if num_clips == int(num_clips) else 0,
         "total_seconds": float(_number(src_meta.get("total_seconds"), 86400)),
         "imported": True,
         "owner": owner,
