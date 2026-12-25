@@ -320,7 +320,9 @@ def test_only_a_clones_own_key_or_id_is_a_voice_clone_id(env):
         " alice",
         "a" * 65,
     ):
-        env.s3.objects[key] = env.s3.objects[xs._prompt_object(key)] = prompt
+        env.s3.objects[key] = prompt
+        with contextlib.suppress(ValueError):
+            env.s3.objects[xs._prompt_object(key)] = prompt
         for consumer in (None, "argus-mask"):
             with pytest.raises(ValueError, match="Voice clone not found"):
                 xs._load_clone_for(key, consumer)
@@ -408,3 +410,15 @@ def test_transient_s3_client_errors_are_not_reported_as_clone_not_found(env, spo
     assert r.status_code == 500, r.text
     assert r.json() == {"error": "The requested voice could not be loaded"}
     assert spoken == []
+
+
+def test_prompt_object_maps_bare_voice_clone_id_and_refuses_mangled_keys(env):
+    _store(env, "alice", "argus-mask")
+    assert xs._prompt_object("voice_clones/alice/prompt.pt") == "voice_clones/alice/prompt.safetensors"
+    assert xs._prompt_object("alice") == "voice_clones/alice/prompt.safetensors"
+    assert xs._clone_stored("alice") is True
+    assert set(xs._get_clone_latents("alice")) == {"gpt_cond_latent", "speaker_embedding"}
+    for bad in ("voice_clones/alice", "alice/prompt.pt", "../alice", "voice_clones/alice/meta.json", ""):
+        with pytest.raises(ValueError, match="Voice clone not found"):
+            xs._prompt_object(bad)
+
