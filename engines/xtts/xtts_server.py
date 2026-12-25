@@ -1306,12 +1306,13 @@ def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]
     """The response for a RuntimeError out of the model, or None if it is not a GPU error.
 
     Only a real out-of-memory is the retryable 503 "GPU OOM". Any other CUDA
-    error is a 500 without the exception text, and marks the worker unhealthy."""
+    error is a 500 that marks the worker unhealthy. Neither body carries the
+    exception text or the GPU's memory figures: those go to the log."""
     global _gpu_fault
     if _is_oom(exc):
-        gpu_info = _gpu_memory_info()
-        logger.error(event, error=str(exc), gpu=gpu_info)
-        return JSONResponse(status_code=503, content={"error": "GPU OOM", "detail": str(exc), "gpu": gpu_info})
+        request_id = uuid.uuid4().hex[:12]  # ties the client's error to this log line
+        logger.error(event, request_id=request_id, error=str(exc), gpu=_gpu_memory_info())
+        return JSONResponse(status_code=503, content={"error": "GPU OOM", "request_id": request_id})
     if _is_gpu_error(exc):
         _gpu_fault = str(exc)
         logger.error("xtts_gpu_fault", error=str(exc), exc_info=True)
@@ -2913,8 +2914,9 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
     except CloneNotMigratedError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
-        logger.error("clone_download_error", companion_id=companion_id, error=str(exc))
-        return JSONResponse(status_code=500, content={"error": f"Failed to bundle clone: {exc}"})
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("clone_download_error", request_id=request_id, companion_id=companion_id, error=str(exc))
+        return JSONResponse(status_code=500, content={"error": "Failed to bundle clone", "request_id": request_id})
 
     headers = {"Content-Disposition": f'attachment; filename="{companion_id}.zip"'}
     return Response(content=data, media_type="application/zip", headers=headers)
@@ -3155,8 +3157,9 @@ async def import_clone(
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
-        logger.error("clone_import_error", error=str(exc))
-        return JSONResponse(status_code=500, content={"error": f"Failed to import voice: {exc}"})
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("clone_import_error", request_id=request_id, error=str(exc))
+        return JSONResponse(status_code=500, content={"error": "Failed to import voice", "request_id": request_id})
     return meta
 
 

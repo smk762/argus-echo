@@ -275,6 +275,24 @@ def test_valid_sidecar_fields_are_kept(env):
     assert (r.json()["name"], r.json()["num_clips"], r.json()["duration"]) == ("Bob", 3, 7.0)
 
 
+@pytest.mark.parametrize(
+    ("failing", "call", "error"),
+    [
+        ("_import_clone", lambda env: _import(env, b"zip"), "Failed to import voice"),
+        ("_build_clone_zip", lambda env: env.client.get("/clones/bob/download"), "Failed to bundle clone"),
+    ],
+)
+def test_an_unexpected_failure_keeps_its_text_out_of_the_response(env, monkeypatch, failing, call, error):
+    def broken(*args, **kwargs):
+        raise OSError("/srv/clones/secret-path: permission denied")
+
+    monkeypatch.setattr(xs, failing, broken)
+    r = call(env)
+    assert r.status_code == 500
+    assert "secret-path" not in r.text
+    assert r.json()["error"] == error and r.json()["request_id"]
+
+
 def test_a_whole_float_clip_count_is_kept(env):
     r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"num_clips": 5.0})}), companion_id="bob")
     assert r.status_code == 200, r.text
