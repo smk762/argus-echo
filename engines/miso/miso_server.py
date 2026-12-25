@@ -911,6 +911,7 @@ class MisoModelManager:
                     mod.to(torch.device(device))
                 except Exception:
                     logger.warning("aux_module_move_failed", module=attr, device=device, exc_info=True)
+                    raise
         gen.device = torch.device(device)
         if device == "cpu":
             _empty_cuda_cache()
