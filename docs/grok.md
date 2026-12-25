@@ -89,7 +89,7 @@ Echo offers no detection HTTP route for Grok or any other engine. Per-engine mar
 | `seed` | Accepted and ignored (`/synthesise` always returns `seed: null`): xAI offers no seed, so the output isn't reproducible |
 | `text_normalization` | Grok only: speak numbers and abbreviations as words (default `GROK_TEXT_NORMALIZATION`) |
 | `replace` | Grok only: pronunciations, `{"phrase": "respelling or IPA"}` (xAI allows up to 200 entries) |
-| `optimize_streaming_latency` | Grok only, streams only: `0` best quality, `2` fastest first audio (default `GROK_STREAM_LATENCY`, 1) |
+| `optimize_streaming_latency` | Grok only, streams only: `0` best quality, `2` fastest first audio (clamped to `0`–`2`, not refused; default `GROK_STREAM_LATENCY`, 1) |
 
 The other engines' fields (`voice_description`, `instruction`, `emotion`, `device`, Miso's sampling fields) are
 accepted and ignored.

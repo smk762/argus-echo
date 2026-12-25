@@ -126,7 +126,7 @@ KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
 CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
 QUEUE_TIMEOUT_S = _env_float("GROK_QUEUE_TIMEOUT_S", 30)
 TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
-STREAM_LATENCY = min(2, max(0, suite_settings.get_int("GROK_STREAM_LATENCY", 1)))
+STREAM_LATENCY = min(2, max(0, suite_settings.get_int("GROK_STREAM_LATENCY", 1)))  # in xAI's range, 0-2
 VOICES_TTL_S = _env_float("GROK_VOICES_TTL_S", 3600)
 MAX_CLIP_BYTES = int(_env_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
 DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"))).resolve()
@@ -141,6 +141,7 @@ SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing
 # /synthesise holds the whole reply in memory to write a WAV: bound it (int16 mono), as CONCURRENCY multiplies it.
 MAX_PCM_BYTES = int(_env_float("GROK_MAX_AUDIO_S", 1800) * SAMPLE_RATE * 2)
 SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range, and the tts contract's
+STREAM_LATENCY_MIN, STREAM_LATENCY_MAX = 0, 2  # xAI's range: 0 best quality, 2 fastest first audio
 CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)
 
 # xAI's languages (docs.x.ai, Text to Speech), keyed by lowercase code. A bare code xAI only knows by region maps to
@@ -228,7 +229,9 @@ class SynthesiseRequest(BaseModel):
     seed: int | None = Field(None, ge=0, le=2**32 - 1)
     text_normalization: bool | None = None
     replace: dict[str, str] | None = None
-    optimize_streaming_latency: int | None = Field(None, ge=0, le=2)
+    # Clamped, not refused, as on every engine (see _stream_latency); no ge/le here, so a value outside xAI's range is
+    # clamped rather than a 422.
+    optimize_streaming_latency: int | None = None
 
 
 # ── xAI client ────────────────────────────────────────────────────────────────
@@ -506,6 +509,14 @@ def _voice(req: SynthesiseRequest) -> str:
     return voice
 
 
+def _stream_latency(latency: int | None) -> int:
+    """xAI's ``optimize_streaming_latency`` for a request: clamped to xAI's range [:data:`STREAM_LATENCY_MIN`,
+    :data:`STREAM_LATENCY_MAX`], not refused, as ``speed`` is, and :data:`STREAM_LATENCY` when unset."""
+    if latency is None:
+        return STREAM_LATENCY
+    return min(STREAM_LATENCY_MAX, max(STREAM_LATENCY_MIN, latency))
+
+
 def _tts_body(req: SynthesiseRequest, *, stream: bool) -> dict[str, Any]:
     if len(req.text) > MAX_CHARS:
         raise ApiError(413, f"text is {len(req.text)} characters; this engine accepts at most {MAX_CHARS}")
@@ -527,8 +538,7 @@ def _tts_body(req: SynthesiseRequest, *, stream: bool) -> dict[str, Any]:
     if req.replace:
         body["replace"] = req.replace
     if stream:
-        latency = req.optimize_streaming_latency
-        body["optimize_streaming_latency"] = STREAM_LATENCY if latency is None else latency
+        body["optimize_streaming_latency"] = _stream_latency(req.optimize_streaming_latency)
     return body
 
 

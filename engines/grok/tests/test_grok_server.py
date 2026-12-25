@@ -180,6 +180,16 @@ def test_speed_is_clamped_to_xais_range_and_other_engines_fields_are_ignored(xai
     assert second["speed"] == 0.7 and second["replace"] == {"Argus": "AR-gus"}
 
 
+def test_stream_latency_is_clamped_to_xais_range_not_refused(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    # Out of xAI's 0-2: clamped, as `speed` is, rather than a 422 or a value xAI would refuse.
+    for latency in (9, -1, 0):
+        body = {"text": "a", "optimize_streaming_latency": latency}
+        assert client.post("/synthesise/stream", json=body).status_code == 200
+    client.post("/synthesise/stream", json={"text": "a"})
+    assert [b["optimize_streaming_latency"] for b in xai.bodies("/v1/tts")] == [2, 0, 0, gs.STREAM_LATENCY]
+
+
 def test_unset_or_non_positive_speed_is_not_sent(xai, client):
     xai.routes[("POST", "/v1/tts")] = _tts_ok()
     for speed in (None, 0, -1.0):
