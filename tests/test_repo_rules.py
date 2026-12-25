@@ -78,6 +78,16 @@ def _language_codes(value: ast.AST) -> set[str]:
                 codes.add(arg.value)
             else:
                 codes |= _language_codes(arg)
+        # ``dict(en="English", fr="French")`` names its codes in the keywords, not in args.
+        is_dict_call = (isinstance(func, ast.Name) and func.id == "dict") or (
+            isinstance(func, ast.Attribute) and func.attr == "dict"
+        )
+        if is_dict_call:
+            for kw in value.keywords:
+                if kw.arg is None:
+                    codes |= _language_codes(kw.value)
+                else:
+                    codes.add(kw.arg)
         return codes
     if isinstance(value, ast.List | ast.Tuple | ast.Set):
         codes = set()
@@ -135,6 +145,19 @@ def test_the_language_list_scan_takes_dict_keys_and_splits_only_a_code_string() 
     assert _assigned_languages(flat) == {"en", "fr", "zh"}
     listed = 'LANGUAGES = ["en", "Mandarin Chinese"]\n'
     assert _assigned_languages(listed) == {"en"}
+
+
+def test_the_language_list_scan_reads_keyword_form_dict_calls() -> None:
+    # ``dict(en="English")`` carries its codes as keyword names; reading only args would yield an empty set and
+    # every comparison against it would pass vacuously.
+    keyword_form = 'LANGUAGES = dict(en="English", zh="Mandarin Chinese")\n'
+    assert _assigned_languages(keyword_form) == {"en", "zh"}
+    mixed = 'LANGUAGES = dict({"en": "English"}, fr="French")\n'
+    assert _assigned_languages(mixed) == {"en", "fr"}
+    expanded = 'LANGUAGES = dict(**{"en": "English", "fr": "French"})\n'
+    assert _assigned_languages(expanded) == {"en", "fr"}
+    # The keyword names are codes, so a differing keyword-form list is caught, not silently accepted.
+    assert _assigned_languages('LANGUAGES = dict(en="English")\n') != _assigned_languages(keyword_form)
 
 
 def _is_stt_url_name(name: str) -> bool:
