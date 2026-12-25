@@ -534,15 +534,33 @@ class LifecycleTest(EngineTest):
             m.keep_alive_gpu = m.keep_alive_cpu = -1
             await m.ensure_loaded()
             broken = self.backend
-            await m.unload()
+            self.assertFalse(await m.unload())
             self.assertIsNone(m.backend)
-            self.assertNotIn(m.state, (stt_server.ModelState.GPU, stt_server.ModelState.CPU))
+            self.assertEqual(m.state, stt_server.ModelState.ERROR)
             async with m.lease() as backend:
                 self.assertIsNot(backend, broken)
             self.assertEqual(len(FakeBackend.instances), 2)
 
         with mock.patch.object(stt_server, "backend_factory", BadFree):
             asyncio.run(go())
+
+    def test_admin_unload_reports_error_when_free_fails(self):
+        class BadFree(FakeBackend):
+            def free(self):
+                super().free()
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+        with (
+            mock.patch.object(stt_server, "backend_factory", BadFree),
+            mock.patch.dict(os.environ, {"ARGUS_ADMIN_TOKEN": "test-admin-token"}),
+        ):
+            asyncio.run(stt_server.mgr.ensure_loaded())
+            r = self.client.post("/admin/unload", headers={"Authorization": "Bearer test-admin-token"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["status"], "error")
+        self.assertFalse(body["unloaded"])
+        self.assertEqual(body["model_state"], "error")
 
     def test_a_failed_move_to_ram_frees_the_backend_and_the_eviction_loop_ends_cleanly(self):
         class BadMove(FakeBackend):

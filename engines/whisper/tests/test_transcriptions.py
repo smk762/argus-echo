@@ -129,11 +129,14 @@ class Base64Test(TranscriptionsTest):
         self.assert_nothing_loaded()
 
     def test_base64_over_the_cap_is_413_before_decoding(self):
-        with mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 1000), mock.patch("base64.b64decode") as decode:
+        with mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 1000):
             r = self.tx(audio_base64="data:audio/wav;base64," + b64(b"z" * 10_000))
         self.assertEqual(r.status_code, 413)
-        decode.assert_not_called()
         self.assert_nothing_loaded()
+        # The cap lives in decode_base64: a legal clip must go through the function the server actually calls.
+        with mock.patch.object(stt_server, "decode_base64", wraps=stt_server.decode_base64) as decode:
+            self.tx(audio_base64=b64(wav()))
+        decode.assert_called()
 
     def test_base64_decoding_past_the_cap_is_413(self):
         with mock.patch.object(stt_server, "MAX_UPLOAD_BYTES", 1000):
@@ -148,6 +151,13 @@ class Base64Test(TranscriptionsTest):
             r = self.tx(audio_base64="A" * 200_000)
         self.assertEqual(r.status_code, 413)
         parse.assert_not_called()
+        with mock.patch.object(
+            stt_server.TranscriptionsRequest,
+            "model_validate_json",
+            wraps=stt_server.TranscriptionsRequest.model_validate_json,
+        ) as parse:
+            self.tx(audio_base64=b64(wav()))
+        parse.assert_called()
 
     def test_audio_over_the_duration_cap_is_413(self):
         with mock.patch.object(stt_server, "MAX_SECONDS", 0.5):

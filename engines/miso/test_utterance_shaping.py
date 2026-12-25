@@ -254,6 +254,12 @@ class RequestContextTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._prepare([{"text": "a", "audio": _pcm_b64(np.zeros(FRAME))}], gen=gen)
 
+    def test_zero_sample_decoded_context_audio_is_rejected(self):
+        req = srv.SynthesiseRequest(text="the next sentence", context=[{"text": "a", "audio": _pcm_b64(np.zeros(FRAME))}])
+        with mock.patch.object(srv, "_decode_context_audio", return_value=np.zeros(0, dtype=np.float32)):
+            with self.assertRaisesRegex(ValueError, r"context\[0\]\.audio is empty"):
+                srv._request_context_segments(req, 0)
+
     def test_bad_context_is_a_value_error(self):
         ok = _pcm_b64(np.zeros(FRAME))
         too_long = _pcm_b64(np.zeros(int(srv.CONTEXT_MAX_SECONDS * 24000) + 1))

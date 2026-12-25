@@ -30,7 +30,7 @@ def _bake_checks_weights(run: str) -> bool:
     if not invoked:
         return False
     after = run[invoked.end() :]
-    if re.search(r"\|\|\s*(?:true|:)\b", after):
+    if "||" in after:
         return False
     return "xtts_v2.sha256" in run and "XTTS_WEIGHTS_DIR" in run
 
@@ -73,8 +73,14 @@ def test_the_weight_pin_check_requires_the_verifier_to_run_and_fail_the_build() 
     assert _bake_checks_weights(good)
     mentioned = "RUN echo verify_xtts_weights.py xtts_v2.sha256 XTTS_WEIGHTS_DIR && snapshot_download(repo)"
     assert not _bake_checks_weights(mentioned)
-    ignored = good + " || true"
-    assert not _bake_checks_weights(ignored)
+    for masked in (
+        good + " || true",
+        good + " || :",
+        good + " || exit 0",
+        good + ' || echo "warning"',
+        good + " || :;",
+    ):
+        assert not _bake_checks_weights(masked), masked
     before = (
         'RUN python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}" '
         '&& python -c "snapshot_download(repo, revision=rev, local_dir=dir)"'
@@ -146,3 +152,16 @@ def test_conflicting_duplicate_manifest_pins_are_rejected(tmp_path: Path) -> Non
         code = verifier.main(["--manifest", str(manifest), "--root", str(weights)])
     assert code == 1
     assert "repeats model.pth" in captured.getvalue()
+
+
+def test_the_weight_verifier_normalizes_uppercase_and_whitespace_digests(tmp_path: Path) -> None:
+    verifier = _verifier()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    bodies = {name: f"bytes-of-{name}".encode() for name in WEIGHTS}
+    for name, body in bodies.items():
+        (weights / name).write_bytes(body)
+    upper_padded = {name: f"  {hashlib.sha256(body).hexdigest().upper()}\n" for name, body in bodies.items()}
+    assert verifier.verify(weights, upper_padded) == []
+    manifest_text = "".join(f"{hashlib.sha256(body).hexdigest().upper()}  {name}\n" for name, body in bodies.items())
+    assert verifier.verify(weights, verifier.parse_manifest(manifest_text)) == []
