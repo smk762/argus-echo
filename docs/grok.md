@@ -43,8 +43,8 @@ sends the token over https, to loopback, or over plain http only to a host expli
 
 **The bridge's port is a way to spend that token without holding it.** Wyoming has no authentication, so anything
 that can reach `10244` can synthesise through the bridge, billed to your xAI team, up to `GROK_DAILY_CHARS` a day.
-The port is published on `ECHO_BIND` (`127.0.0.1` by default). Home Assistant on another machine needs it on a
-LAN address: before you widen `ECHO_BIND`, firewall `10244` to that machine, give the bridge its own consumer
+The port is published on `WYOMING_BIND` (`127.0.0.1` by default). Home Assistant on another machine needs it on a
+LAN address: before you widen `WYOMING_BIND`, firewall `10244` to that machine, give the bridge its own consumer
 (`wyoming:<token>`) so its calls are told apart in the engine's log, and size `GROK_DAILY_CHARS` to what you
 would let that network spend.
 

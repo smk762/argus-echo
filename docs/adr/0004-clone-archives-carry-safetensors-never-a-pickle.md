@@ -9,6 +9,10 @@ tags: [security, cloning, api]
 
 # 0004. Clone archives carry `prompt.safetensors`; an uploaded pickle is refused unread
 
+This record is **proposed**: a person has not accepted it yet (`docs/adr/README.md`). The Decision below describes
+the import path that shipped on Miso, XTTS and Qwen. Stored clones are covered by
+[ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md), which is also **proposed**.
+
 ## Context and problem
 
 `GET /clones/{id}/download` and `POST /clones/import` move a voice clone between engines of the same kind as a zip. The

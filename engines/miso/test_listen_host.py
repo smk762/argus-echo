@@ -42,6 +42,22 @@ class ListenHostTest(unittest.TestCase):
                 with mock.patch.object(srv.socket, "gethostbyname", return_value="192.0.2.7"):
                     self.assertEqual(srv._default_public_url(), f"http://{host}:{srv.PORT}")
 
+    def test_a_specific_non_loopback_bind_is_the_public_host(self):
+        with mock.patch.dict(os.environ):
+            for name in ("MISO_PUBLIC_URL", "MISO_PUBLIC_HOST"):
+                os.environ.pop(name, None)
+            os.environ["UVICORN_HOST"] = "192.168.1.50"
+            with mock.patch.object(srv.socket, "gethostbyname", return_value="127.0.1.1"):
+                self.assertEqual(srv._default_public_url(), f"http://192.168.1.50:{srv.PORT}")
+
+    def test_a_wildcard_bind_skips_a_loopback_hostname_result(self):
+        with mock.patch.dict(os.environ):
+            for name in ("MISO_PUBLIC_URL", "MISO_PUBLIC_HOST"):
+                os.environ.pop(name, None)
+            os.environ["UVICORN_HOST"] = "0.0.0.0"
+            with mock.patch.object(srv.socket, "gethostbyname", return_value="127.0.1.1"):
+                self.assertEqual(srv._default_public_url(), f"http://127.0.0.1:{srv.PORT}")
+
     def test_the_admin_gate_still_takes_unset_for_every_interface(self):
         # The gate opens its development opt-out only for a loopback bind someone asked for.
         with mock.patch.dict(os.environ):
