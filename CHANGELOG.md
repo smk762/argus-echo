@@ -11,6 +11,11 @@
 
 ### Fixed
 
+- XTTS no longer rewrites its stock `model.pth`. coqui-tts saves that legacy file back over itself the first time it
+  loads, so a new container's first request failed (`500`, "checkpoint files changed while they were being loaded")
+  and every later one ran on a file other than the one checked at build. A legacy fine-tuned `model.pth` now loads
+  from the read-only checkpoint root too. **Migration:** the stock model's `weights_fingerprint` changes to that of
+  the pinned file; update a client that pins the old one.
 - The Wyoming ASR bridge answers an utterance over its audio cap with an empty transcript. It transcribed the first
   part and returned it as the whole utterance.
 - `migrate_clones.py --dry-run` (XTTS, Miso, Qwen) says a pickle `would be deleted`, not `deleted`.

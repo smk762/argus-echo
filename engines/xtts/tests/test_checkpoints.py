@@ -5,6 +5,7 @@ Torch and coqui-tts are faked per test (as in test_cpu_fallback.py); the manager
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import sys
@@ -678,6 +679,46 @@ def test_load_refuses_checkpoint_files_that_change_while_they_are_read(mgr, coqu
     with pytest.raises(RuntimeError, match="changed while"):
         mgr._load_to_cpu()
     assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
+
+
+def test_a_load_does_not_rewrite_a_legacy_model_file(mgr, coqui, monkeypatch):
+    """coqui-tts's own reader saves a legacy model.pth (the stock one) back over itself on the first load, which
+    failed that load and left the container on weights other than the pinned ones."""
+    original = (coqui.stock / "model.pth").read_bytes()
+    allowed, reads = [], []
+
+    def rewriting_reader(self, model_path):  # what coqui-tts 0.28 does
+        with open(model_path, "wb") as fh:
+            fh.write(b"converted")
+        return {}
+
+    def load_checkpoint(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
+        self.state = self._load_checkpoint(checkpoint_path or f"{checkpoint_dir}/model.pth")
+
+    @contextlib.contextmanager
+    def legacy_safe_globals():
+        allowed.append(True)
+        yield
+        allowed.pop()
+
+    def torch_load(path, map_location=None, weights_only=None):
+        reads.append((bool(allowed), weights_only))
+        return {"model": {"gpt.weight": 1}, "config": object()}
+
+    monkeypatch.setattr(_FakeXtts, "_load_checkpoint", rewriting_reader, raising=False)
+    monkeypatch.setattr(_FakeXtts, "load_checkpoint", load_checkpoint)
+    coqui_xtts = types.SimpleNamespace(Xtts=_FakeXtts, _legacy_safe_globals=legacy_safe_globals)
+    monkeypatch.setitem(sys.modules, "TTS.tts.models.xtts", coqui_xtts)
+    monkeypatch.setattr(sys.modules["TTS.tts.models"], "xtts", coqui_xtts, raising=False)
+    monkeypatch.setattr(sys.modules["torch"], "load", torch_load, raising=False)
+
+    mgr._load_to_cpu()
+
+    assert (coqui.stock / "model.pth").read_bytes() == original
+    assert mgr._model.state == {"gpt.weight": 1}
+    assert reads == [(True, True)]  # the legacy names allowed, and still weights_only
+    files = {f["name"]: f["sha256"] for f in mgr.weights["files"]}
+    assert files["model.pth"] == hashlib.sha256(original).hexdigest()
 
 
 def test_fingerprint_matches_the_documented_example():

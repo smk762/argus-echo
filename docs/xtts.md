@@ -92,8 +92,9 @@ A checkpoint directory holds what `Xtts.load_checkpoint` reads:
 | `vocab.json` | yes | The tokenizer, copied from the base model the fine-tune started from (the trainer's `tokenizer_file` would point at a path on the training machine) |
 | `speakers_xtts.pth` | no | Built-in speakers. Without it the checkpoint has none, so a request needs a `voice_clone_id` |
 
-Other files (training logs, other `checkpoint_*.pth`) are ignored and not hashed. The root is mounted read-only, so
-a legacy `model.pth` that pickles its `XttsConfig` object (coqui rewrites such a file in place on load) fails: load it once somewhere writable first.
+Other files (training logs, other `checkpoint_*.pth`) are ignored and not hashed. The root is mounted read-only. A
+legacy `model.pth` that pickles its `XttsConfig` object loads as it is: the engine reads it without coqui's in-place
+rewrite.
 
 `/health` `weights.files` lists the sha256 of `config.json`, `model.pth`, `vocab.json` and `speakers_xtts.pth` (when
 present) as the load read them. The stock model is hashed the same way on its first load (about 1.8 GB, a few
