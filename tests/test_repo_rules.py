@@ -2105,7 +2105,7 @@ def _uncopied_modules(engine: Path) -> set[str]:
                 shipped |= local
             elif any(ch in src for ch in "*?["):
                 shipped |= {p.stem for p in engine.glob(src) if p.parent == engine and p.suffix == ".py"}
-            elif Path(src).name.endswith(".py"):
+            elif Path(src).name.endswith(".py") and (engine / src).resolve().parent == engine.resolve():
                 stem = Path(src).stem
                 if stem in local:
                     shipped.add(stem)
@@ -2137,6 +2137,10 @@ def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
     assert _uncopied_modules(tmp_path) == set()
     (tmp_path / "Dockerfile").write_text("COPY data/ /app/data/\n")
     assert _uncopied_modules(tmp_path) == {"server", "helper"}
+    (tmp_path / "Dockerfile").write_text("COPY server.py tools/helper.py /app/\n")
+    assert _uncopied_modules(tmp_path) == {"helper"}
+    (tmp_path / "Dockerfile").write_text("COPY ./server.py ./helper.py /app/\n")
+    assert _uncopied_modules(tmp_path) == set()
 
 
 def _vram_shortfalls(manifest: str) -> list[str]:
@@ -2213,19 +2217,36 @@ def test_the_miso_cpu_idle_docs_keep_the_never_unload_sentinel() -> None:
     assert "-1" in text and "never unloads" in text, text
 
 
+def _miso_cpu_idle_qualifies_sum(doc: str) -> bool:
+    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## |\Z)", doc, re.S)
+    if not paragraph:
+        return False
+    flat = " ".join(paragraph.group(0).split())
+    if not re.search(r"[^.]*negative[^.]*never unloads[^.]*", flat):
+        return False
+    if not re.search(r"[^.]*negative[^.]*never added[^.]*", flat):
+        return False
+    sum_sentence = re.search(r"[^.]*added together[^.]*", flat)
+    if not sum_sentence:
+        return False
+    sent = sum_sentence.group(0)
+    if "-1" in sent:
+        return False
+    return bool(re.search(r"(`0` or more|\b0 or more\b|non-negative|not negative)", sent, re.I))
+
+
 def test_the_miso_cpu_idle_docs_qualify_the_added_together_sum() -> None:
     """-1 (any negative) means never: plain addition read GPU=-1 with CPU=300 as a real 299 s idle
     timeout, so an operator on a CPU-only host could not get the never-unload behaviour it asks for."""
     doc = (ROOT / "docs" / "miso-config.md").read_text()
-    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
-    assert paragraph, "miso-config.md has no CPU-only idle paragraph"
-    text = paragraph.group(0)
-    assert "negative" in text, text
-    assert re.search(r"[^.\n]*never unloads[^.\n]*", text), text
-    # The sum is stated only for values that are not negative, so -1 can't be read as part of it.
-    sum_sentence = re.search(r"[^.\n]*added together[^.\n]*", text)
-    assert sum_sentence, text
-    assert "0" in sum_sentence.group(0), sum_sentence.group(0)
+    assert _miso_cpu_idle_qualifies_sum(doc), doc
+    assert not _miso_cpu_idle_qualifies_sum(
+        "With `MISO_DEVICE=cpu` a negative value never unloads. -1 + 300 = 299 s added together.\n## Next"
+    )
+    assert not _miso_cpu_idle_qualifies_sum(
+        "With `MISO_DEVICE=cpu` a negative value never unloads: a negative value is never added. "
+        "Its timeout is 300 s added together.\n## Next"
+    )
 
 
 def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> None:
