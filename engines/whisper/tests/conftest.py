@@ -7,3 +7,4 @@ os.environ["ARGUS_ENV_FILE"] = "off"
 # Caller auth stays open on a loopback bind while ECHO_API_TOKEN is unset, as a developer runs the server.
 os.environ["UVICORN_HOST"] = "127.0.0.1"
 os.environ["ARGUS_PUBLISHED_BIND"] = "127.0.0.1"
+os.environ.pop("ARGUS_ECHO_API_TOKEN", None)  # a developer's shell may export it

@@ -55,7 +55,7 @@ Request (`application/json`):
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `text` | string | required | English only |
-| `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id`. An owned clone speaks only for its owner: send `Authorization: Bearer <token>` with the owner's `ECHO_CLONE_TOKENS` token. Anyone else gets the `422 Voice clone not found` a missing clone gets ([owners](api.md#clone-owners)); a clone with no recorded owner is open to every caller |
+| `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id`. An owned clone speaks only for its owner: send `Authorization: Bearer <token>` with the owner's `ARGUS_ECHO_CLONE_TOKENS` token. Anyone else gets the `422 Voice clone not found` a missing clone gets ([owners](api.md#clone-owners)); a clone with no recorded owner is open to every caller |
 | `speaker` | string | `null` | Integer speaker id as a string (`"0"`, `"1"`). Ignored when `voice_clone_id` is set. Default `MISO_DEFAULT_SPEAKER` |
 | `temperature` | number | `null` | Clamped to 0.1–1.5. Order of precedence: request, then the clone's `meta.json`, then `MISO_TEMPERATURE` |
 | `topk` | integer | `null` | At least 1 (0 or negative is 422). Above 200 is clamped to 200; the sampler also clamps to the codebook size. Same precedence, falling back to `MISO_TOPK` |
@@ -214,7 +214,7 @@ Request: `multipart/form-data`:
 | `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
-| `consent_id` | no | Consent record id mask recorded. Stored in `meta.json`. Required when `ECHO_REQUIRE_CONSENT=1` ([api.md](api.md#security)) |
+| `consent_id` | no | Consent record id mask recorded. Stored in `meta.json`. Required when `ARGUS_ECHO_REQUIRE_CONSENT=1` ([api.md](api.md#security)) |
 
 Response `200`: the clone's metadata, plus `duration` and a per-clip
 preprocessing report:
@@ -278,8 +278,8 @@ Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref
 
 ## GET /clones/{companion_id}/download
 
-Requires `Authorization: Bearer` with a named consumer's token from `ECHO_CLONE_TOKENS` (`401` without one;
-`503` while no clone tokens are configured, unless `ECHO_CLONE_INSECURE=1` on a loopback bind; see
+Requires `Authorization: Bearer` with a named consumer's token from `ARGUS_ECHO_CLONE_TOKENS` (`401` without one;
+`503` while no clone tokens are configured, unless `ARGUS_ECHO_CLONE_INSECURE=1` on a loopback bind; see
 [Admin](#admin)). Only a clone's recorded owner may download it ([owners](api.md#clone-owners)).
 
 Response `200`: `application/zip` named `<companion_id>.zip`, holding
@@ -416,7 +416,7 @@ These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
 opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The clone routes
 (`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
 `DELETE /clones/{companion_id}`) need a named consumer's token from
-`ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
+`ARGUS_ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
 (`/synthesise`, `/synthesise/stream`) in an owned clone's voice needs its owner's token
 ([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
 That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the

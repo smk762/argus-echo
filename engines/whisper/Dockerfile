@@ -36,7 +36,7 @@ ENV STT_MODEL=${STT_MODEL} STT_MODEL_REVISION=${STT_MODEL_REVISION} STT_MODEL_PA
 # (bin_growth,min_bin,max_bin,max_cached_bytes), so the footprint stays near the working set.
 ENV CT2_CUDA_ALLOCATOR=cub_caching CT2_CUDA_CACHING_ALLOCATOR_CONFIG=4,3,12,209715200
 
-COPY stt_server.py .
+COPY declared.py stt_server.py ./
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \

@@ -15,7 +15,7 @@ COPY requirements.txt .
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
-COPY grok_server.py .
+COPY declared.py grok_server.py ./
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \

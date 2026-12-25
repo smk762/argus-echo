@@ -54,7 +54,7 @@ size='${TTS_MODEL_SIZE}'.upper(); \
 Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-Base'); \
 Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-CustomVoice')"
 
-COPY tts_server.py migrate_clones.py ./
+COPY declared.py tts_server.py migrate_clones.py ./
 
 # The image's identity, reported in /health as `image` (null when unset, e.g. a local build). release.yml passes the
 # release tag and commit; a container can't read its own digest. Last, so a new revision rebuilds only this layer.
