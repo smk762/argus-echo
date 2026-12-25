@@ -36,5 +36,6 @@ and in its front matter. Later records are written with the change that makes th
 | [0011](0011-groks-synthesis-has-its-own-development-opt-out.md) | Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE` | proposed | 2026-12-17 |
 | [0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md) | Stored clones are `prompt.safetensors`, and no engine server unpickles a clone | proposed | 2026-12-24 |
 | [0013](0013-optional-caller-bearer-required-off-loopback.md) | An optional caller bearer, required when the bind is not loopback | proposed | 2026-12-23 |
+| [0014](0014-wyoming-bridges-publish-on-wyoming-bind.md) | Publish Wyoming bridges on `WYOMING_BIND`, and do not inherit the operator bearer | proposed | 2026-12-25 |
 
 `0000-template.md` is cortex's template, not a decision; its link to ADR-0001 points at cortex's record.
