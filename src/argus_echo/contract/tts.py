@@ -100,6 +100,15 @@ class SynthesiseRequest(BaseModel):
             "their output (pitch kept). 1.0 leaves the audio untouched."
         ),
     )
+
+    @field_validator("speed")
+    @classmethod
+    def _finite_speed(cls, value: float | None) -> float | None:
+        # JSON can carry NaN/Infinity; the description says those become 1.0, so drop them here.
+        if value is not None and not math.isfinite(value):
+            return None
+        return value
+
     device: Literal["cpu"] | None = Field(
         None,
         description=(

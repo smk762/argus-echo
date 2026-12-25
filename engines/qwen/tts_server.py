@@ -511,6 +511,8 @@ async def _in_generation_thread(fn, *args):
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
     generator and every CUDA device's)."""
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0 or seed > SEED_MAX:
+        raise ValueError(f"seed must be an integer in 0..{SEED_MAX}")
     random.seed(seed)
     with contextlib.suppress(ImportError):
         import numpy as np
@@ -2120,13 +2122,15 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     the caller acts on it."""
     from botocore.exceptions import ClientError
 
-    buf = io.BytesIO()
+    buf = _CappedBuffer(_MAX_META_BYTES, "meta.json")
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
     except ClientError as exc:
         if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
             return False
         raise  # S3 failing is not "no owner": the route answers 500
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
     try:
         meta = json.loads(buf.getvalue().decode("utf-8"))
     except ValueError as exc:
@@ -2357,7 +2361,7 @@ async def _clone_voice_leased(
         )
     except RuntimeError as exc:
         err_str = str(exc).lower()
-        if "out of memory" in err_str or "cuda" in err_str:
+        if "out of memory" in err_str:
             gpu_info = _gpu_memory_info()
             logger.error("tts_clone_gpu_oom", error=str(exc), gpu=gpu_info)
             return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})
@@ -3174,7 +3178,7 @@ def _analyze_clips(blobs: list[bytes], names: list[str], base) -> dict:
                 emb = _unit_vector(prompt[0].ref_spk_embedding)
             except RuntimeError as exc:
                 err = str(exc).lower()
-                if "out of memory" in err or "cuda" in err:
+                if "out of memory" in err:
                     raise  # the route answers 503
                 item["flags"].append(f"embed_failed:{str(exc)[:200]}")
             except Exception as exc:
@@ -3243,7 +3247,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
             return await _thread(_analyze_clips, blobs, names, base)
         except RuntimeError as exc:
             err = str(exc).lower()
-            if "out of memory" in err or "cuda" in err:
+            if "out of memory" in err:
                 gpu_info = _gpu_memory_info()
                 logger.error("tts_analyze_gpu_oom", error=str(exc), gpu=gpu_info)
                 return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})

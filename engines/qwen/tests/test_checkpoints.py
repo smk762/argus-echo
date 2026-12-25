@@ -377,6 +377,18 @@ class SeedTests(CheckpointTestCase):
             ],
         )
 
+    def test_seed_rngs_refuses_an_out_of_range_seed_before_mutating_python_rng(self):
+        import random
+
+        random.seed(1)
+        before = random.getstate()
+        with self.assertRaises(ValueError):
+            tts_server._seed_rngs(-1)
+        self.assertEqual(random.getstate(), before)
+        with self.assertRaises(ValueError):
+            tts_server._seed_rngs(tts_server.SEED_MAX + 1)
+        self.assertEqual(random.getstate(), before)
+
     def test_out_of_range_seeds_are_refused(self):
         for seed in (-1, 2**32, "x", 1.5):
             self.assertEqual(self.client.post("/synthesise", json={"text": "hi", "seed": seed}).status_code, 422)

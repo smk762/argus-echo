@@ -65,6 +65,13 @@ class SamplingParamsTest(unittest.TestCase):
         self.assertEqual(temperature, srv._coerce_temperature(srv.TEMPERATURE))
         self.assertEqual(topk, srv._coerce_topk(srv.TOPK))
 
+    def test_non_object_meta_is_ignored(self):
+        req = srv.SynthesiseRequest(text="hello")
+        for meta in (["temperature", 0.2], "hot", 3):
+            temperature, topk = srv._sampling_params(req, meta)
+            self.assertEqual(temperature, srv._coerce_temperature(srv.TEMPERATURE), meta)
+            self.assertEqual(topk, srv._coerce_topk(srv.TOPK), meta)
+
     def test_string_form_fields_coerce(self):
         req = srv.SynthesiseRequest(text="hello", temperature="0.4", topk="40")
         self.assertEqual(req.temperature, 0.4)
@@ -123,6 +130,21 @@ class SamplingParamsTest(unittest.TestCase):
         temperature, topk = srv._sampling_params(req, meta)
         self.assertEqual(temperature, 0.4)
         self.assertEqual(topk, 30)
+
+    def test_resolve_context_refuses_a_fractional_clone_speaker(self):
+        import torch
+
+        prompt = {
+            "ref_audio": torch.zeros(8),
+            "ref_text": "reference",
+            "speaker": 3.7,
+        }
+        req = srv.SynthesiseRequest(text="hello", voice_clone_id="inara")
+        with mock.patch.object(srv, "_load_clone", return_value=prompt), mock.patch.object(
+            srv, "_load_clone_meta", return_value={}
+        ):
+            with self.assertRaisesRegex(ValueError, "prompt speaker must be an integer"):
+                srv._resolve_context(req)
 
     def test_generate_paths_forward_resolved_sampling(self):
         gen = _Generator()
