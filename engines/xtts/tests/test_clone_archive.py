@@ -275,6 +275,12 @@ def test_valid_sidecar_fields_are_kept(env):
     assert (r.json()["name"], r.json()["num_clips"], r.json()["duration"]) == ("Bob", 3, 7.0)
 
 
+def test_a_whole_float_clip_count_is_kept(env):
+    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"num_clips": 5.0})}), companion_id="bob")
+    assert r.status_code == 200, r.text
+    assert (r.json()["num_clips"], type(r.json()["num_clips"])) == (5, int)
+
+
 def test_deeply_nested_json_is_not_a_server_error(env):
     nested = b"[" * 50_000
     r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": nested}), companion_id="bob")

@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import os
+import sys
 import threading
 import types
 
@@ -676,6 +677,18 @@ def test_clip_with_no_speech_reports_no_speech_seconds(monkeypatch):
     assert "vad_no_speech" in m["flags"]
     assert m["raw_seconds"] == 5.0
     assert m["speech_seconds"] == 0.0
+
+
+def test_clip_whose_vad_failed_reports_no_measured_speech(monkeypatch):
+    _fake_audio_stack(monkeypatch, torch.rand(1, 16000 * 5) * 0.01, 16000, [])
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("vad broke")
+
+    monkeypatch.setattr(sys.modules["silero_vad"], "get_speech_timestamps", broken)
+    m = xs._quick_clip_metrics("clip.wav")
+    assert m["speech_seconds"] is None
+    assert m["raw_seconds"] == 5.0
 
 
 def test_padded_vad_segments_do_not_repeat_audio(monkeypatch):
