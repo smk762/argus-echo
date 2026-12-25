@@ -1421,6 +1421,17 @@ class OwnerTests(_Base):
         self.assertEqual(r.status_code, 422, r.text)
         return r.json()["error"]
 
+    def test_the_listing_never_names_the_consumer_that_owns_a_clone(self):
+        # GET /clones takes no token, and the clone ids it lists are the lookup keys for the gated download,
+        # delete, replace and synthesis routes: who owns a clone is behind those, not in the listing.
+        self.own("alice")
+        r = self.client.get("/clones")
+        self.assertEqual(r.status_code, 200, r.text)
+        (listed,) = r.json()["clones"]
+        self.assertNotIn("owner", listed)
+        self.assertNotIn("argus-mask", r.text)
+        self.assertEqual(self.meta()["owner"], "argus-mask")  # the stored file is untouched
+
     def test_only_the_owner_synthesises_in_an_owned_clones_voice(self):
         self.own("alice")
         self.own("bob", "-")

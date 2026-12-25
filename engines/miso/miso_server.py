@@ -3139,8 +3139,9 @@ async def clone_voice(
 # ── GET /clones, download, import ─────────────────────────────────────────────
 
 
-# What a clone was made to say: never part of the unauthenticated listing.
-_UNLISTED_META_FIELDS = frozenset({"ref_text", "reference_text"})
+# What a clone was made to say, and who made it: never part of the unauthenticated listing. `owner` names the
+# consumer whose token owns the clone, and GET /clones takes no token.
+_UNLISTED_META_FIELDS = frozenset({"ref_text", "reference_text", "owner"})
 
 
 def _list_clones() -> list[dict]:
@@ -3152,8 +3153,8 @@ def _list_clones() -> list[dict]:
             meta = json.loads(_storage.get(key).decode("utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError("meta.json is not an object")
-            # The listing takes no token. This server keeps a clone's transcript in its prompt, which only its owner
-            # reads, but a meta.json written by something older (or by hand) may carry one.
+            # The listing takes no token. This server keeps a clone's transcript in its prompt and its consumer in
+            # its owner record, both of which only its owner reads, but a meta.json may carry either.
             clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
         except Exception as exc:
             logger.warning("clone_meta_unreadable", key=key, error=str(exc))

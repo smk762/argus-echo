@@ -2527,6 +2527,10 @@ def _read_meta(client, companion_id: str) -> dict | None:
 
 # ── GET /clones ───────────────────────────────────────────────────────────────
 
+# GET /clones takes no token, so the consumer that owns a clone is not listed with it: its id is the lookup key
+# for the gated download, delete, replace and synthesis routes.
+_UNLISTED_META_FIELDS = frozenset({"owner"})
+
 
 def _list_clones() -> list[dict]:
     """Every stored clone, newest first.
@@ -2558,7 +2562,7 @@ def _list_clones() -> list[dict]:
             meta.setdefault("voice_clone_id", _clone_key(companion_id))
             meta.setdefault("companion_id", companion_id)
             meta.setdefault("engine", _ENGINE)
-        clones.append(meta)
+        clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
 
     def _created(c: dict) -> float:
         # One type for the sort key: a string or missing created_at sorts last.

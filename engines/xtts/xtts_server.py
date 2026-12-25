@@ -2690,6 +2690,11 @@ async def clone_voice(
 # ── GET /clones ───────────────────────────────────────────────────────────────
 
 
+# GET /clones takes no token, so the consumer that owns a clone is not listed with it: its id is the lookup key
+# for the gated download, delete, replace and synthesis routes.
+_UNLISTED_META_FIELDS = frozenset({"owner"})
+
+
 def _list_clones() -> list[dict]:
     """Enumerate stored clones from S3 by reading their meta.json sidecars."""
     from botocore.exceptions import ClientError
@@ -2709,7 +2714,7 @@ def _list_clones() -> list[dict]:
                     meta = json.loads(buf.getvalue().decode("utf-8"))
                     if not isinstance(meta, dict):
                         raise ValueError("meta.json is not an object")
-                    clones.append(meta)
+                    clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
                 except (ClientError, ValueError, json.JSONDecodeError) as exc:
                     logger.warning("clone_meta_unreadable", key=key, error=str(exc))
     except ClientError as exc:
