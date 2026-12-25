@@ -319,6 +319,16 @@ class AdminLoadTests(CheckpointTestCase):
             image = self.client.get("/health").json()["image"]
         self.assertEqual((image["version"], image["revision"]), ("0.2.0", "abc"))
 
+    def test_an_unlabelled_build_reports_a_null_image_identity(self):
+        """The image's ``ARG ECHO_VERSION=`` defaults to empty and its ``ENV`` sets that "" in the container, so an
+        unlabelled local build reaches the server as empty strings: /health must report null, not ""."""
+        with (
+            mock.patch.object(tts_server, "ECHO_VERSION", ""),
+            mock.patch.object(tts_server, "ECHO_REVISION", ""),
+        ):
+            image = self.client.get("/health").json()["image"]
+        self.assertEqual((image["version"], image["revision"]), (None, None))
+
     def test_health_reports_the_runtime_libraries(self):
         """#32: the library versions that shape the audio, so a revision isn't mistaken for a fixed stack."""
         import importlib.metadata
