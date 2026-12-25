@@ -1258,11 +1258,33 @@ def _is_oom(exc: BaseException) -> bool:
     return "out of memory" in str(exc).lower()
 
 
+# What a CUDA-stack failure says when it does not say "cuda": a cuBLAS/cuDNN/cuFFT/cuRAND status code, an NCCL
+# error, an NVML report, or the driver's own wording for a dead context. Each of these leaves the process's GPU
+# context unusable, exactly like the "cuda" errors do.
+_GPU_ERROR_MARKERS = (
+    "cuda",
+    "cublas",
+    "cudnn",
+    "cufft",
+    "curand",
+    "nccl",
+    "nvml",
+    "device-side assert",
+    "illegal memory access",
+)
+
+
+def _is_gpu_error(exc: BaseException) -> bool:
+    """True if *exc*'s message names a GPU-stack failure. Out-of-memory is separate: see ``_is_oom``."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _GPU_ERROR_MARKERS)
+
+
 def _note_gpu_fault(exc: Optional[BaseException]) -> None:
     """Mark the worker as needing a restart (``/health`` 503 ``gpu_error``) if a move died on a CUDA error that is not
     an out-of-memory. A move runs in a lease or on the idle timer, where no route turns its error into that answer."""
     global _gpu_fault
-    if exc is not None and not isinstance(exc, GpuUnavailable) and not _is_oom(exc) and "cuda" in str(exc).lower():
+    if exc is not None and not isinstance(exc, GpuUnavailable) and not _is_oom(exc) and _is_gpu_error(exc):
         _gpu_fault = str(exc)
         logger.error("xtts_gpu_fault", error=_gpu_fault)
 
@@ -1277,7 +1299,7 @@ def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]
         gpu_info = _gpu_memory_info()
         logger.error(event, error=str(exc), gpu=gpu_info)
         return JSONResponse(status_code=503, content={"error": "GPU OOM", "detail": str(exc), "gpu": gpu_info})
-    if "cuda" in str(exc).lower():
+    if _is_gpu_error(exc):
         _gpu_fault = str(exc)
         logger.error("xtts_gpu_fault", error=str(exc), exc_info=True)
         return JSONResponse(status_code=500, content={"error": "GPU error; this worker needs a restart"})
@@ -1789,7 +1811,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             except Exception as exc:  # surface as stream termination
                 aborted = f"generation failed: {exc}"
                 logger.error("xtts_stream_failed", error=str(exc), exc_info=True)
-                if isinstance(exc, RuntimeError) and not _is_oom(exc) and "cuda" in str(exc).lower():
+                if isinstance(exc, RuntimeError) and not _is_oom(exc) and _is_gpu_error(exc):
                     global _gpu_fault
                     _gpu_fault = str(exc)  # /health reports it; see _gpu_error_response
             finally:
