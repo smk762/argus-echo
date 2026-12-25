@@ -23,6 +23,10 @@ beside them.
 
 ## Decision drivers
 
+- Issue #7: an optional bearer for non-admin routes, off by default for local use, required when the bind is
+  not loopback.
+- Loopback compose defaults and the Wyoming bridges must keep working with no extra setup.
+- Shared auth lives in argus-cortex (`check_bearer`); engines do not share code (ADR 0001).
 - One `Authorization` header: routes that already take a consumer or admin token keep that check.
 
 ## Considered options
