@@ -163,6 +163,25 @@ def test_the_pickle_stays_when_the_copy_does_not_read_back(s3, monkeypatch):
     assert "voice_clones/old/prompt.safetensors" not in s3.objects
 
 
+def test_readback_failure_restores_preexisting_unusable_target(s3, monkeypatch):
+    s3.put_object(None, "voice_clones/old/prompt.safetensors", b"corrupt-preexisting")
+    real = xs._read_s3_bytes
+    reads = 0
+
+    def flaky_read(key):
+        nonlocal reads
+        if key.endswith(".safetensors"):
+            reads += 1
+            if reads == 2:
+                return b"short"
+        return real(key)
+
+    monkeypatch.setattr(xs, "_read_s3_bytes", flaky_read)
+    assert migrate_clones.main([]) == 1
+    assert KEY in s3.objects
+    assert s3.objects["voice_clones/old/prompt.safetensors"] == b"corrupt-preexisting"
+
+
 def test_an_unloadable_prompt_object_is_rebuilt_from_the_pickle(s3):
     # A failed earlier write or corrupted object with a newer timestamp must not block recovery from the pickle.
     s3.put_object(None, "voice_clones/old/prompt.safetensors", b"corrupt-safetensors")

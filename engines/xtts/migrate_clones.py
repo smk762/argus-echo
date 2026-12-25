@@ -81,7 +81,7 @@ def migrate(*, dry_run: bool = False, keep: bool = False) -> int:
                     usable = True
                 except Exception:
                     usable = False
-            prev_target = data if usable else None
+            prev_target = data
             converted = not usable or modified(key) > modified(target)
             if converted:
                 data = server._prompt_to_safetensors(load_pickle(read(key)))
