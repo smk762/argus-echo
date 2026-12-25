@@ -371,3 +371,28 @@ def test_a_half_deleted_clone_keeps_its_owner(env, monkeypatch):
     monkeypatch.setattr(env.s3, "delete_objects", real)
     assert _delete(env, MASK).status_code == 200  # the owner's next delete finishes it
     assert not [k for k in env.s3.objects if k.startswith("voice_clones/alice/")]
+
+
+@pytest.mark.parametrize("code", ["SlowDown", "InternalError", "AccessDenied", "500"])
+def test_transient_s3_client_errors_are_not_reported_as_clone_not_found(env, spoken, monkeypatch, code):
+    from botocore.exceptions import ClientError
+
+    _store(env, "alice", "argus-mask")
+    real = env.s3.download_fileobj
+
+    def fail_prompt(bucket, key, buf):
+        if key.endswith("prompt.safetensors"):
+            raise ClientError({"Error": {"Code": code}}, "GetObject")
+        return real(bucket, key, buf)
+
+    monkeypatch.setattr(env.s3, "download_fileobj", fail_prompt)
+    with pytest.raises(ClientError):
+        xs._get_clone_latents("voice_clones/alice/prompt.pt")
+    r = env.client.post(
+        "/synthesise",
+        json={"text": "hi", "voice_clone_id": "voice_clones/alice/prompt.pt"},
+        headers=_auth(MASK),
+    )
+    assert r.status_code == 500, r.text
+    assert r.json() == {"error": "The requested voice could not be loaded"}
+    assert spoken == []

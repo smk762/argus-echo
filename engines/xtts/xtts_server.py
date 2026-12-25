@@ -1142,10 +1142,12 @@ def _get_clone_latents(clone_id: str):
     try:
         client.download_fileobj(S3_BUCKET_NAME, _prompt_object(clone_id), buf)
     except ClientError as exc:
-        error_code = exc.response.get("Error", {}).get("Code", "Unknown")
+        error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
         _refuse_unmigrated(clone_id, exc)
         logger.error("clone_latent_s3_error", clone_id=clone_id, error_code=error_code)
-        raise ValueError(f"Voice clone not found: {clone_id}") from exc
+        if error_code in ("404", "NoSuchKey", "NotFound"):
+            raise ValueError(f"Voice clone not found: {clone_id}") from exc
+        raise
     try:
         prompt = _prompt_from_safetensors(buf.getvalue())
     except ValueError as exc:
