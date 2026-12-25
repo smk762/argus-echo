@@ -1446,15 +1446,39 @@ class OwnerTests(_Base):
         self.s3.refuse_delete.clear()
         self.assertEqual(tts_server._delete_clone("alice"), 2)
 
-    def test_only_a_clones_own_key_is_a_voice_clone_id(self):
+    def test_a_bare_companion_id_is_the_same_clone_with_the_same_owner(self):
+        self.own("alice")
+        base = tts_server._mgr._base_model
+        base.generate_voice_clone.side_effect = tts_server.RequestRefused("reached generation")
+        refused = "Voice clone prompt not found: voice_clones/{}/prompt.pt"
+        for path in ("/synthesise", "/synthesise/stream"):
+            with self.subTest(path=path):
+                tts_server._clone_cache.clear()
+                base.generate_voice_clone.reset_mock()
+                for token in (None, COMPOSER, "not-a-token-0123456789"):
+                    # The same words as for a clone that isn't there, so a refusal doesn't say this one exists.
+                    self.assertEqual(self.speak(path, token, "alice"), refused.format("alice"))
+                    self.assertEqual(self.speak(path, token, "nobody"), refused.format("nobody"))
+                base.generate_voice_clone.assert_not_called()
+                self.assertEqual(self.speak(path, MASK, "alice"), "reached generation")
+                # Cached under the clone's key only: a replace or delete evicts that one.
+                self.assertEqual(list(tts_server._clone_cache), ["voice_clones/alice/prompt.pt"])
+                self.assertEqual(self.speak(path, COMPOSER, "alice"), refused.format("alice"))
+
+    def test_only_a_clones_own_key_or_id_is_a_voice_clone_id(self):
         # Any other spelling would be looked up without knowing whose clone it is.
         self.own("alice")
         prompt = self.s3.objects["voice_clones/alice/prompt.safetensors"]
         for key in (
             "voice_clones//alice/prompt.pt",
             "/voice_clones/alice/prompt.pt",
-            "alice",
             "voice_clones/alice/prompt.pt\n",
+            "voice_clones/alice",
+            "alice/prompt.pt",
+            "../alice",
+            "alice\n",
+            " alice",
+            "a" * 65,
         ):
             self.s3.objects[key] = self.s3.objects[tts_server._prompt_object(key)] = prompt
             for consumer in (None, "argus-mask"):

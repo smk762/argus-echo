@@ -278,11 +278,36 @@ def test_only_the_owner_synthesises_in_an_owned_clones_voice(env, spoken, path):
     assert len(spoken) == 2
 
 
-def test_only_a_clones_own_key_is_a_voice_clone_id(env):
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+def test_a_bare_companion_id_is_the_same_clone_with_the_same_owner(env, spoken, path):
+    _store(env, "alice", "argus-mask")
+    for token in (None, COMPOSER, "not-a-token-0123456789"):
+        # The same words as for a clone that isn't there, so a refusal doesn't say this one exists.
+        assert _speak(env, path, token, "alice") == "Voice clone not found: voice_clones/alice/prompt.pt"
+        assert _speak(env, path, token, "nobody") == "Voice clone not found: voice_clones/nobody/prompt.pt"
+    assert spoken == []
+    assert _speak(env, path, MASK, "alice") == "reached generation"
+    # Cached under the clone's key only: a replace or delete evicts that one.
+    assert list(xs._clone_cache) == ["voice_clones/alice/prompt.pt"]
+    assert _speak(env, path, COMPOSER, "alice") == "Voice clone not found: voice_clones/alice/prompt.pt"
+    assert len(spoken) == 1
+
+
+def test_only_a_clones_own_key_or_id_is_a_voice_clone_id(env):
     # Any other spelling would be looked up without knowing whose clone it is.
     _store(env, "alice", "argus-mask")
     prompt = env.s3.objects["voice_clones/alice/prompt.safetensors"]
-    for key in ("voice_clones//alice/prompt.pt", "/voice_clones/alice/prompt.pt", "alice", "voice_clones/alice/prompt.pt\n"):
+    for key in (
+        "voice_clones//alice/prompt.pt",
+        "/voice_clones/alice/prompt.pt",
+        "voice_clones/alice/prompt.pt\n",
+        "voice_clones/alice",
+        "alice/prompt.pt",
+        "../alice",
+        "alice\n",
+        " alice",
+        "a" * 65,
+    ):
         env.s3.objects[key] = env.s3.objects[xs._prompt_object(key)] = prompt
         for consumer in (None, "argus-mask"):
             with pytest.raises(ValueError, match="Voice clone not found"):
