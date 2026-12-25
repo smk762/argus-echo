@@ -6,7 +6,8 @@
 
 - **`X-Echo-Watermark` on every `/synthesise/stream`** says whether the audio carries an AI-generated-audio watermark:
   `none` on Miso (whose `/synthesise` is marked), XTTS and Qwen; `unknown` on Grok, whose audio xAI documents as marked
-  by default but the relay doesn't check. `argus-echo check --speak` reports it.
+  by default but the relay doesn't check. `argus-echo check --speak` reports it. **Watermarking is a per-route
+  property, not per engine**: the header describes the stream that carried it, and Miso's stream route is unmarked.
 
 ### Fixed
 
@@ -74,8 +75,10 @@
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
   voice to xAI. Default off, so existing clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone
   that names none.
-- **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
-  `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
+- **Watermarking is documented per engine and per route (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
+  `/synthesise/stream` unmarked, so watermarking is a property of the route that produced the audio, not of the
+  engine: Miso's stream route ships unmarked audio while `/synthesise` is marked, and `X-Echo-Watermark` says
+  `none` on that stream; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
   as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's
   Console setting was not measured. Echo adds no detection route.
 - **Miso's `/clones/import` refuses an archive whose `engine` names another engine.** An XTTS or Qwen prompt already failed Miso's field checks (no `ref_audio`), but a Miso-shaped `prompt.safetensors` or `meta.json` labelled `xtts` or `qwen-tts` used to import. The prompt metadata and sidecar are now read the same way XTTS and Qwen read theirs, and a foreign name is `422`.

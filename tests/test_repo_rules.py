@@ -2202,6 +2202,25 @@ def test_the_env_example_does_not_treat_a_blank_admin_token_as_valid() -> None:
     assert "blank ARGUS_ADMIN_TOKEN" in text
 
 
+def test_the_watermark_contract_is_per_route_not_per_engine() -> None:
+    # pack-argus-echo-baeea81dae: Miso marks /synthesise and leaves /synthesise/stream unmarked, so a consumer that
+    # treats the engine as watermarked and plays the stream gets unmarked audio. The contract, docs and changelog
+    # must say watermarking is a property of the route, not the engine.
+    per_route = re.compile(r"per[- ]route\s+property,?\s+not\s+per[- ]engine", re.I)
+    api = (ROOT / "docs" / "api.md").read_text()
+    contract = (ROOT / "src" / "argus_echo" / "contract" / "tts.py").read_text()
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    for name, text in (("docs/api.md", api), ("contract/tts.py", contract), ("CHANGELOG.md", changelog)):
+        assert per_route.search(text), f"{name} does not state that watermarking is per-route, not per-engine"
+    # The stream route is named as the unmarked one for Miso, so a reader can't take the engine as watermarked.
+    assert re.search(r"Miso's\s+`?/?synthesise`?\s+marks\s+the\s+stored\s+clip", api), (
+        "api.md does not name Miso's /synthesise as the marked route"
+    )
+    # stream_watermark documents that its value describes the stream, not the engine.
+    docstring = re.search(r'def stream_watermark.*?"""(.*?)"""', contract, re.S)
+    assert docstring and re.search(r"this stream, not the engine", docstring.group(1)), docstring and docstring.group(1)
+
+
 def test_miso_requirements_test_pins_the_locked_cortex() -> None:
     lock = (ENGINES / "miso" / "uv.lock").read_text()
     match = re.search(r'^name = "argus-cortex"\nversion = "(?P<ver>[^"]+)"', lock, re.M)
