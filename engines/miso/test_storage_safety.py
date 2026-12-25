@@ -81,6 +81,12 @@ class LocalStorageTest(unittest.TestCase):
             ["generated/a.wav", "generated/notes.tmp-draft", "generated/report.tmp"],
         )
 
+    def test_list_keys_includes_siblings_of_a_directory_the_prefix_names(self):
+        for key in ("voices/a/1.wav", "voices/a.json", "voices/b.json"):
+            self.storage.put(key, b"x")
+        self.assertEqual(sorted(self.storage.list_keys("voices/a")), ["voices/a.json", "voices/a/1.wav"])
+        self.assertEqual(self.storage.list_keys("voices/a/"), ["voices/a/1.wav"])
+
     def test_list_keys_takes_a_prefix_in_any_form_path_resolves(self):
         """_path() normalises the prefix it walks, so the filter must compare against the same form: a
         "./voices/" or "voices//" used to list nothing, and nothing said why."""
