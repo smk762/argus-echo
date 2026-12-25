@@ -62,6 +62,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 import weakref
 from collections import OrderedDict
@@ -862,16 +863,20 @@ class TTSModelManager:
         # Qwen3TTSModel is a plain wrapper with no .to(); the real nn.Module lives
         # on `.model`. Move that, then sync the wrapper's cached `.device` so
         # generate() places inputs on the same device as the weights.
-        for wrapper in (self._base_model, self._custom_model):
-            if wrapper is None:
-                continue
-            inner = getattr(wrapper, "model", None)
-            if inner is not None and hasattr(inner, "to"):
-                inner.to(target)
-                wrapper.device = getattr(inner, "device", target)
-            elif hasattr(wrapper, "to") and callable(wrapper.to):
-                wrapper.to(target)
-            _move_speech_tokenizer(inner if inner is not None else wrapper, target)
+        wrapper = inner = None
+        try:
+            for wrapper in (self._base_model, self._custom_model):
+                if wrapper is None:
+                    continue
+                inner = getattr(wrapper, "model", None)
+                if inner is not None and hasattr(inner, "to"):
+                    inner.to(target)
+                    wrapper.device = getattr(inner, "device", target)
+                elif hasattr(wrapper, "to") and callable(wrapper.to):
+                    wrapper.to(target)
+                _move_speech_tokenizer(inner if inner is not None else wrapper, target)
+        finally:
+            wrapper = inner = None
 
         if device == "cpu":
             _release_cuda_cache()
@@ -919,24 +924,36 @@ class TTSModelManager:
         where the weights are."""
 
         async def run() -> None:
+            failure: Exception | None = None
             try:
-                await asyncio.to_thread(self._move_to_device, device)
-            except Exception as exc:
-                # Part of the weights may have moved: neither device's state is
-                # true any more, and no idle timer is armed. Drop the models so
-                # nothing stays resident; the next request loads them afresh.
-                self._free_models()
-                self._set_weights(None)  # nothing is loaded: /health must not report a fingerprint
-                self._state = ModelState.ERROR
-                self._error = str(exc)
-                logger.error("tts_move_failed", target=device, error=str(exc))
-                raise
-            self._state = state
-            if self._in_use == 0 and not self._lock.locked():
-                # Its caller was cancelled and nobody else holds the lock: arm
-                # the idle timer it would have armed, so the next stage still runs.
-                self._last_used = time.time()
-                self._arm_evict()
+                try:
+                    await asyncio.to_thread(self._move_to_device, device)
+                except Exception as exc:
+                    # Part of the weights may have moved: neither device's state is
+                    # true any more, and no idle timer is armed. Clear frame locals
+                    # first so exc's traceback does not pin the models while
+                    # _free_models() returns their memory.
+                    traceback.clear_frames(exc.__traceback__)
+                    failure = exc
+                if failure is not None:
+                    self._free_models()
+                    self._set_weights(None)  # nothing is loaded: /health must not report a fingerprint
+                    self._state = ModelState.ERROR
+                    self._error = str(failure)
+                    logger.error("tts_move_failed", target=device, error=str(failure))
+                    try:
+                        raise failure.with_traceback(None)
+                    finally:
+                        failure = None
+                self._state = state
+                if self._in_use == 0 and not self._lock.locked():
+                    # Its caller was cancelled and nobody else holds the lock: arm
+                    # the idle timer it would have armed, so the next stage still runs.
+                    self._last_used = time.time()
+                    self._arm_evict()
+            finally:
+                if self._move_task is asyncio.current_task():
+                    self._move_task = None
 
         self._move_task = asyncio.create_task(run())
         self._move_task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -1049,6 +1066,7 @@ class TTSModelManager:
             if model is not None:
                 del model
                 setattr(self, attr, None)
+        gc.collect()
         _release_cuda_cache()
 
     def _unload_locked(self) -> None:
