@@ -368,7 +368,8 @@ class CloneOwnerTest(_LocalStorageCase):
         ):
             r = client.delete("/clones/alice", headers=self.auth(MASK))
         self.assertEqual(r.status_code, 500, r.text)
-        self.assertIn("not deleted", r.json()["error"])
+        self.assertEqual(r.json()["error"], "Failed to delete clone")
+        self.assertNotIn("prompt.safetensors", r.text)
         self.assertEqual(self.meta()["owner"], "argus-mask")
         self.assertIn("voice_clones/alice/prompt.safetensors", self.stored())
         self.assertNotIn("voice_clones/alice/prompt.pt", srv._clone_cache)

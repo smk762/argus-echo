@@ -162,6 +162,17 @@ MODEL_IDS = {
         "custom_voice": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
     },
 }
+# Hub commits for the stock weights. Override with TTS_MODEL_REVISION_<SIZE>_<SLOT> if you pin a different snapshot.
+MODEL_REVISIONS = {
+    "1.7b": {
+        "base": "fd4b254389122332181a7c3db7f27e918eec64e3",
+        "custom_voice": "0c0e3051f131929182e2c023b9537f8b1c68adfe",
+    },
+    "0.6b": {
+        "base": "5d83992436eae1d760afd27aff78a71d676296fc",
+        "custom_voice": "85e237c12c027371202489a0ec509ded67b5e4b5",
+    },
+}
 
 EMOTION_TO_INSTRUCTION: dict[str, str] = {
     "happy": "speak happily and enthusiastically",
@@ -805,16 +816,18 @@ class TTSModelManager:
         # Single-device map on the real target. See the class docstring.
         device_map = device if str(device).startswith("cuda") else "cpu"
 
-        def _load_one(model_id: str):
+        def _load_one(model_id: str, revision: str | None = None):
             # Prefer torch's built-in SDPA attention over the slow "manual PyTorch"
             # path used when flash-attn is absent. Fall back if the model rejects
             # the kwarg (custom model may not honor HF's attn dispatch).
+            extra = {"revision": revision} if revision else {}
             try:
                 return Qwen3TTSModel.from_pretrained(
                     model_id,
                     device_map=device_map,
                     dtype=dtype,
                     attn_implementation="sdpa",
+                    **extra,
                 )
             except (TypeError, ValueError) as exc:
                 logger.warning("tts_sdpa_unsupported", error=str(exc))
@@ -822,6 +835,7 @@ class TTSModelManager:
                     model_id,
                     device_map=device_map,
                     dtype=dtype,
+                    **extra,
                 )
 
         # Each slot loads the selected checkpoint if it is that slot's, else the stock model if TTS_LOAD_MODELS
@@ -835,14 +849,22 @@ class TTSModelManager:
             elif LOAD_MODELS in ("both", slot):
                 sources[slot] = (ids[slot], None)
 
+        def _stock_revision(slot: str, directory) -> str | None:
+            if directory is not None:
+                return None  # a local checkpoint directory is not a Hub id
+            env = os.getenv(f"TTS_MODEL_REVISION_{MODEL_SIZE.upper()}_{slot.upper()}", "").strip()
+            return env or MODEL_REVISIONS[MODEL_SIZE][slot]
+
         if "base" in sources:
             logger.info("loading_qwen3_tts_base", model=sources["base"][0], target=device_map)
-            self._base_model = _load_one(sources["base"][0])
+            self._base_model = _load_one(sources["base"][0], _stock_revision("base", sources["base"][1]))
             logger.info("qwen3_tts_base_loaded", device=device_map)
 
         if "custom_voice" in sources:
             logger.info("loading_qwen3_tts_custom_voice", model=sources["custom_voice"][0], target=device_map)
-            self._custom_model = _load_one(sources["custom_voice"][0])
+            self._custom_model = _load_one(
+                sources["custom_voice"][0], _stock_revision("custom_voice", sources["custom_voice"][1])
+            )
             logger.info("qwen3_tts_custom_voice_loaded", device=device_map)
 
         # The files those loads read, hashed here (the load's worker thread) once per load, never per request. A
@@ -1298,9 +1320,16 @@ def _clone_stored(clone_key: str) -> bool:
     return _s3_object_exists(_prompt_object(clone_key)) or _s3_object_exists(clone_key)
 
 
+def _s3_error_code(exc: Exception) -> str:
+    """The S3 error code on a botocore ClientError; empty when *exc* has no response dict."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    return str(error.get("Code", "")) if isinstance(error, dict) else ""
+
+
 def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
     """Raise ``CloneNotMigratedError`` if a clone whose prompt could not be read is still an older version's pickle."""
-    missing = str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound")
+    missing = _s3_error_code(exc) in ("404", "NoSuchKey", "NotFound")
     if missing and _s3_object_exists(clone_id):
         logger.error("clone_not_migrated", clone_id=clone_id)
         raise CloneNotMigratedError(clone_id) from exc
@@ -1319,7 +1348,7 @@ def _get_clone_prompt(clone_id: str):
     try:
         client.download_fileobj(S3_BUCKET_NAME, _prompt_object(clone_id), buf)
     except ClientError as exc:
-        error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
+        error_code = _s3_error_code(exc) or "Unknown"
         _refuse_unmigrated(clone_id, exc)
         logger.error("clone_prompt_s3_error", clone_id=clone_id, error_code=error_code)
         if error_code in ("404", "NoSuchKey", "NotFound"):
@@ -1367,9 +1396,10 @@ def _gpu_memory_info() -> dict | None:
         import torch
 
         if torch.cuda.is_available():
-            allocated = torch.cuda.memory_allocated() / 1024**2
-            reserved = torch.cuda.memory_reserved() / 1024**2
-            total = torch.cuda.get_device_properties(0).total_memory / 1024**2
+            dev = torch.cuda.current_device()
+            allocated = torch.cuda.memory_allocated(dev) / 1024**2
+            reserved = torch.cuda.memory_reserved(dev) / 1024**2
+            total = torch.cuda.get_device_properties(dev).total_memory / 1024**2
             return {
                 "allocated_mb": round(allocated, 1),
                 "reserved_mb": round(reserved, 1),
@@ -1519,7 +1549,10 @@ class _UploadBodyCap:
         if cap_for is None or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         cap = cap_for()
-        raw = dict(scope["headers"]).get(b"content-length")
+        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
+        if len(lengths) > 1:
+            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+        raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():
@@ -2078,8 +2111,8 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 "X-Echo-Renderer": "local",
             },
         )
-        handed_off = True
         logger.info("tts_stream_started", request_id=request_id, sentences=len(sentences), language=req.language)
+        handed_off = True
         return response
     finally:
         if not handed_off:
@@ -2100,7 +2133,7 @@ def _s3_object_exists(key: str) -> bool:
     try:
         _get_s3_client().head_object(Bucket=S3_BUCKET_NAME, Key=key)
     except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code", ""))
+        code = _s3_error_code(exc)
         if code in ("404", "NoSuchKey", "NotFound"):
             return False
         raise
@@ -2144,7 +2177,7 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
     except ClientError as exc:
-        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+        if _s3_error_code(exc) in ("404", "NoSuchKey", "NotFound"):
             return False
         raise  # S3 failing is not "no owner": the route answers 500
     except ValueError as exc:
@@ -2430,7 +2463,7 @@ def _read_s3_bytes(key: str) -> bytes | None:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
     except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code", ""))
+        code = _s3_error_code(exc)
         if code in ("404", "NoSuchKey", "NotFound"):
             return None
         raise

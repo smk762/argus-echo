@@ -22,6 +22,16 @@
 - XTTS's `503 GPU OOM` no longer carries `detail` or `gpu`, and its clone download and import `500`s (and Miso's
   import `500`) no longer carry the exception text. All give a `request_id` that names the log line. **Migration:**
   read the cause from the engine's log.
+- Qwen's `_refuse_unmigrated` no longer assumes every exception has a botocore `response` dict.
+- Duplicate `Content-Length` headers on upload routes are `400` on Miso, XTTS, Qwen and Grok.
+- Qwen's stream lease is handed off only after the start log, so a failing log handler still releases it.
+- Miso reports a corrupt stored clone as malformed even when the parser raises something other than `ValueError`.
+- Miso's fallback `audio_url` uses a specific bind address, and skips a loopback hostname result on a wildcard bind.
+- Miso `DELETE /clones/{id}` returns a generic 500 message and a `request_id`; the detail stays in the log.
+- GPU memory stats on Miso, XTTS and Qwen read allocated, reserved and total from the current device.
+- Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
+- Wyoming bridges publish on `WYOMING_BIND` (default loopback) and no longer default their engine token to `ECHO_API_TOKEN`.
+- The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
 - `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
   the clip's full length, as if all of it were speech. **Migration:** a client should treat `null` as unmeasured.
 - XTTS's loudness report gives `gain_db` when it falls back to peak normalisation, and drops the loudness figures of a

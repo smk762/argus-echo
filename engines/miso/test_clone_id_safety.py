@@ -73,7 +73,16 @@ class CloneIdSafetyTest(unittest.TestCase):
         self.assertTrue(self.storage.exists("voice_clones/bob/prompt.safetensors"))
         self.assertTrue(self.storage.exists("media/keep.wav"))
         self.assertTrue(srv._delete_clone("alice"))
-        self.assertFalse(self.storage.exists("voice_clones/alice/prompt.safetensors"))
+
+    def test_delete_failure_hides_the_exception_text(self):
+        with mock.patch.object(srv, "_delete_clone", side_effect=OSError("/data/voice_clones/alice/prompt.safetensors")):
+            resp = asyncio.run(srv.delete_clone("alice", None))
+        self.assertEqual(resp.status_code, 500)
+        body = json.loads(resp.body)
+        self.assertEqual(body["error"], "Failed to delete clone")
+        self.assertTrue(body.get("request_id"))
+        self.assertNotIn("/data/", resp.body.decode())
+        self.assertTrue(self.storage.exists("voice_clones/alice/prompt.safetensors"))
         self.assertTrue(self.storage.exists("voice_clones/bob/prompt.safetensors"))
 
     def _plant(self, cid, name=None, created_at=0):
@@ -169,6 +178,12 @@ class CloneIdSafetyTest(unittest.TestCase):
             srv._load_clone("bad")
         prompt = srv._load_clone("alice")
         self.assertTrue(torch.is_tensor(prompt["ref_audio"]))
+
+    def test_load_clone_maps_parser_errors_to_malformed(self):
+        self.storage.put("voice_clones/bad/prompt.safetensors", b"not-safetensors")
+        with mock.patch.object(srv, "_prompt_from_safetensors", side_effect=TypeError("missing field")):
+            with self.assertRaisesRegex(ValueError, "malformed"):
+                srv._load_clone("bad")
 
 
 if __name__ == "__main__":

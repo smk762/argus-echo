@@ -201,7 +201,7 @@ class LanguageError(ValueError):
 
 def normalise_language(raw: str | None) -> str:
     """``en-US`` -> ``en``; ``pt`` -> ``pt-BR``; ``auto`` stays. Raises LanguageError for one xAI can't speak."""
-    code = (raw or "en").strip().lower().replace("_", "-")
+    code = (raw or "").strip().lower().replace("_", "-") or "en"
     if code in LANGUAGES:
         return LANGUAGES[code]
     base = code.split("-")[0]
@@ -455,17 +455,17 @@ def _upstream_error(r: httpx.Response, body: bytes, *, what: str) -> ApiError:
     status = r.status_code
     logger.warning("grok_upstream_error", what=what, status=status, detail=detail)
     if status in (401, 403) and what != "clone":
-        return ApiError(502, f"xAI refused this engine's API key ({status}): {detail}")
+        return ApiError(502, "upstream authentication failed")
     if status == 404:
-        return ApiError(404 if what == "delete" else 422, f"xAI does not know that voice: {detail}")
+        return ApiError(404 if what == "delete" else 422, "xAI does not know that voice")
     if status == 400:
-        return ApiError(422, f"xAI refused the request: {detail}")
+        return ApiError(422, "xAI refused the request")
     if status == 429:
         retry = r.headers.get("retry-after", "")
         return ApiError(503, "xAI rate limit reached", retry_after=int(retry) if retry.isdigit() else 5)
     if status >= 500:
         return ApiError(503, f"xAI is unavailable ({status})", retry_after=5)
-    return ApiError(502, f"xAI answered {status}: {detail}")
+    return ApiError(502, f"xAI answered {status}")
 
 
 def _transport_error(exc: httpx.HTTPError) -> ApiError:
@@ -884,7 +884,10 @@ class _BodyCap:
         if cap_for is None or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         cap = cap_for()
-        raw = dict(scope["headers"]).get(b"content-length")
+        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
+        if len(lengths) > 1:
+            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+        raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():

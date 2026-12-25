@@ -51,8 +51,9 @@ ARG TTS_MODEL_SIZE=0.6b
 RUN python -c "\
 from qwen_tts import Qwen3TTSModel; \
 size='${TTS_MODEL_SIZE}'.upper(); \
-Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-Base'); \
-Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-CustomVoice')"
+revs={'0.6B':('5d83992436eae1d760afd27aff78a71d676296fc','85e237c12c027371202489a0ec509ded67b5e4b5'),'1.7B':('fd4b254389122332181a7c3db7f27e918eec64e3','0c0e3051f131929182e2c023b9537f8b1c68adfe')}[size]; \
+Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-Base', revision=revs[0]); \
+Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-CustomVoice', revision=revs[1])"
 
 COPY tts_server.py migrate_clones.py ./
 

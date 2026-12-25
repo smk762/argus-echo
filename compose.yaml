@@ -7,8 +7,9 @@
 #   docker compose --profile wyoming-xtts up -d          # Wyoming TTS bridge (CPU) in front of an engine
 #   docker compose --profile wyoming-whisper up -d       # Wyoming ASR bridge (CPU) in front of whisper
 #
-# Every port is published as ${ECHO_BIND}:<port>. ECHO_BIND defaults to loopback; set it to
-# 0.0.0.0 or a LAN address to serve other machines. /admin/* is closed until
+# Engine ports are published as ${ECHO_BIND}:<port>. ECHO_BIND defaults to loopback; set it to
+# 0.0.0.0 or a LAN address to serve other machines. Wyoming bridges publish on WYOMING_BIND
+# (also loopback by default) and never inherit ECHO_API_TOKEN. /admin/* is closed until
 # ARGUS_ADMIN_TOKEN is set; the clone routes are closed until ECHO_CLONE_TOKENS names a
 # consumer; synthesis (except in an owned clone's voice) on a loopback bind stays open unless
 # ECHO_API_TOKEN is set, and needs ECHO_API_TOKEN (or a consumer token on TTS engines) when
@@ -70,6 +71,7 @@ services:
       MISO_PORT: "8031"
       MISO_PRELOAD: ${MISO_PRELOAD:-0}
       MISO_TTS_TOKENIZER: ${MISO_TTS_TOKENIZER:-unsloth/Llama-3.2-1B}
+      MISO_TTS_TOKENIZER_REVISION: ${MISO_TTS_TOKENIZER_REVISION:-9535bd9b1d1dea6acafbdc4813b728796aeb28da}
       HF_TOKEN: ${HF_TOKEN:-}
       HF_HOME: /hf-cache
       HF_HUB_CACHE: /hf-cache/hub
@@ -331,10 +333,10 @@ services:
     container_name: argus-echo-wyoming-xtts
     restart: unless-stopped
     ports:
-      - "${ECHO_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
+      - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
     environment:
       TTS_URL: ${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}
-      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-${ECHO_API_TOKEN:-}}  # a consumer's token (for owned clones), else ECHO_API_TOKEN
+      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-}  # a consumer's token; never falls back to ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}  # e.g. xtts:8031; empty: https or loopback only
 
   wyoming-miso:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
@@ -345,10 +347,10 @@ services:
     container_name: argus-echo-wyoming-miso
     restart: unless-stopped
     ports:
-      - "${ECHO_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
+      - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
     environment:
       TTS_URL: ${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}
-      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-${ECHO_API_TOKEN:-}}  # a consumer's token (for owned clones), else ECHO_API_TOKEN
+      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-}  # a consumer's token; never falls back to ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}  # e.g. miso:8031; empty: https or loopback only
       WYOMING_TTS_PROGRAM_NAME: miso
       WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
@@ -367,10 +369,10 @@ services:
     container_name: argus-echo-wyoming-qwen
     restart: unless-stopped
     ports:
-      - "${ECHO_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
+      - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
     environment:
       TTS_URL: ${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}
-      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-${ECHO_API_TOKEN:-}}  # a consumer's token (for owned clones), else ECHO_API_TOKEN
+      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-}  # a consumer's token; never falls back to ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}  # e.g. qwen:8031; empty: https or loopback only
       XTTS_DEFAULT_SPEAKER: ${WYOMING_QWEN_SPEAKER:-ryan}
       WYOMING_TTS_PROGRAM_NAME: qwen
@@ -390,7 +392,7 @@ services:
     container_name: argus-echo-wyoming-grok
     restart: unless-stopped
     ports:
-      - "${ECHO_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
+      - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
     environment:
       TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
       # Grok's synthesis needs a consumer's token: give the bridge one of ECHO_CLONE_TOKENS' (e.g. the token of a
@@ -419,10 +421,10 @@ services:
     restart: unless-stopped
     command: ["python", "asr_bridge.py"]
     ports:
-      - "${ECHO_BIND:-127.0.0.1}:${WYOMING_WHISPER_PORT:-10243}:10300"
+      - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_WHISPER_PORT:-10243}:10300"
     environment:
       STT_URL: ${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}
-      STT_TOKEN: ${ECHO_API_TOKEN:-}
+      STT_TOKEN: ${WYOMING_WHISPER_TOKEN:-}  # never falls back to ECHO_API_TOKEN
       ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-}  # e.g. whisper:8031; empty: https or loopback only
       # Blank: the language Home Assistant sends, else detect.
       WYOMING_ASR_LANGUAGE: ${WYOMING_WHISPER_LANGUAGE:-}

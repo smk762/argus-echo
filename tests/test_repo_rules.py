@@ -1567,7 +1567,7 @@ def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
         assert "_plaintext_broker_host" not in source and "build_coordinator" not in source, path
 
 
-_LOOPBACK_PORT = re.compile(r'- "\$\{ECHO_BIND:-127\.0\.0\.1\}:[^"\n]+"')
+_LOOPBACK_PORT = re.compile(r'- "\$\{(?:ECHO_BIND|WYOMING_BIND):-127\.0\.0\.1\}:[^"\n]+"')
 
 
 def _published_ports(compose: str) -> list[list[str]]:
@@ -1619,7 +1619,8 @@ def test_the_port_scan_reads_every_entry_of_a_block() -> None:
 
 def test_every_published_port_binds_to_loopback_by_default() -> None:
     # Every route but /admin/* is unauthenticated, and Grok's synthesis is billed: a port published as a bare
-    # "8145:8031" would be on every interface of the host. ECHO_BIND is the one opt-in. Every line of every ports:
+    # "8145:8031" would be on every interface of the host. ECHO_BIND is the engine opt-in; Wyoming uses
+    # WYOMING_BIND so widening ECHO_BIND does not expose an unauthenticated bridge. Every line of every ports:
     # block is checked, so a second entry, an unquoted one or the long syntax (target:, host_ip:) fails too.
     compose = (ROOT / "compose.yaml").read_text()
     blocks = _published_ports(compose)
@@ -1627,7 +1628,7 @@ def test_every_published_port_binds_to_loopback_by_default() -> None:
     for block in blocks:
         assert block, "an empty ports: block"
         for line in block:
-            assert _LOOPBACK_PORT.fullmatch(line), f"compose.yaml publishes {line!r} off ECHO_BIND"
+            assert _LOOPBACK_PORT.fullmatch(line), f"compose.yaml publishes {line!r} off ECHO_BIND/WYOMING_BIND"
     # The hosted engine's doc says so where it says how to start it, not only further down.
     run_it = re.search(r"^## Run it\n(?P<body>.*?)^## ", (ROOT / "docs" / "grok.md").read_text(), re.M | re.S)
     assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]
@@ -2285,3 +2286,20 @@ def test_miso_requirements_test_pins_the_locked_cortex() -> None:
     assert match, "miso uv.lock has no argus-cortex version"
     req = (ENGINES / "miso" / "requirements-test.txt").read_text()
     assert f"argus-cortex[server,remote,yaml]=={match.group('ver')}" in req
+
+
+def test_wyoming_bridges_do_not_inherit_the_operator_token() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    for bridge in _wyoming_bridges(compose):
+        block = _compose_service(bridge)
+        assert "ECHO_API_TOKEN" not in "".join(line.split("#", 1)[0] for line in block.splitlines()), bridge
+        assert re.search(r"\$\{WYOMING_BIND:-127\.0\.0\.1\}", block), bridge
+
+
+def test_stock_model_downloads_are_pinned_to_a_hub_commit() -> None:
+    qwen = (ENGINES / "qwen" / "Dockerfile").read_text()
+    assert "revision=revs[0]" in qwen and "revision=revs[1]" in qwen
+    miso = (ENGINES / "miso" / "Dockerfile").read_text()
+    assert "MISO_TTS_TOKENIZER_REVISION=9535bd9b1d1dea6acafbdc4813b728796aeb28da" in miso
+    generator = (ENGINES / "miso" / "generator.py").read_text()
+    assert "9535bd9b1d1dea6acafbdc4813b728796aeb28da" in generator

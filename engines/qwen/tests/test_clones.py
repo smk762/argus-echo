@@ -20,7 +20,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
@@ -441,6 +443,16 @@ class LoadPromptTests(_Base):
                 resp = asyncio.run(tts_server._plan_generation(req, "req-2"))
             self.assertEqual(resp.status_code, 422)
             self.assertIn("not found", json.loads(resp.body)["error"].lower())
+
+    def test_refuse_unmigrated_ignores_non_botocore_exceptions(self):
+        self.s3.put_object(None, "voice_clones/old/prompt.pt", b"a pickle")
+        for non_client_exc in (OSError("connection reset"), ValueError("corrupt stream")):
+            self.assertIsNone(tts_server._refuse_unmigrated("voice_clones/old/prompt.pt", non_client_exc))
+        with self.assertRaises(tts_server.CloneNotMigratedError):
+            tts_server._refuse_unmigrated(
+                "voice_clones/old/prompt.pt",
+                ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
+            )
 
 
 class MigrateTests(_Base):

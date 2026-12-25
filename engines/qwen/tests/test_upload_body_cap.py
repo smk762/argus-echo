@@ -10,7 +10,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
@@ -52,6 +54,29 @@ def test_a_streamed_body_over_the_cap_is_413(client, path):
 def test_a_malformed_content_length_is_400(client):
     r = client.post("/clone-voice", content=b"", headers={"Content-Length": "abc"})
     assert r.status_code == 400
+
+
+def test_duplicate_content_length_headers_are_400():
+    sent = []
+
+    async def app(scope, receive, send):
+        raise AssertionError("duplicate Content-Length must not reach the app")
+
+    async def receive():
+        return {"type": "http.request", "body": b"x", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/clone-voice",
+        "headers": [(b"content-length", b"1000"), (b"content-length", b"1")],
+    }
+    asyncio.run(SERVER._UploadBodyCap(app)(scope, receive, send))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    assert start["status"] == 400
 
 
 def test_a_small_body_without_a_token_still_reaches_the_token_check(client):

@@ -451,10 +451,11 @@ compare checkpoints fairly clone the reference under each.
   With `ECHO_API_TOKEN` unset those routes stay open on a loopback bind (compose's default `ECHO_BIND=127.0.0.1`)
   and close off loopback (`503` while no token is configured; `401` once `ECHO_API_TOKEN` or, on Miso/XTTS/Qwen,
   `ECHO_CLONE_TOKENS` is set). Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because
-  the image listens on `0.0.0.0`. The Wyoming TTS bridges send `WYOMING_<ENGINE>_TOKEN` when set, falling back to
-  `ECHO_API_TOKEN`; `wyoming-whisper` sends `ECHO_API_TOKEN` as `STT_TOKEN`.
-  `compose.yaml` publishes every port on `ECHO_BIND`, which defaults to `127.0.0.1`, so by default only the
-  host itself reaches them. Widen it only with `ECHO_API_TOKEN` (or `ECHO_CLONE_TOKENS` for TTS consumers) set,
+  the image listens on `0.0.0.0`. The Wyoming TTS bridges send `WYOMING_<ENGINE>_TOKEN` when set; they do not
+  fall back to `ECHO_API_TOKEN`. `wyoming-whisper` sends `WYOMING_WHISPER_TOKEN` as `STT_TOKEN`.
+  `compose.yaml` publishes engine ports on `ECHO_BIND` and Wyoming ports on `WYOMING_BIND`; both default to
+  `127.0.0.1`, so by default only the host itself reaches them. Widen `ECHO_BIND` only with `ECHO_API_TOKEN`
+  (or `ECHO_CLONE_TOKENS` for TTS consumers) set,
   or put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine
   from another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses
   the network in cleartext.
@@ -536,13 +537,14 @@ in memory and posts it to `/transcribe`.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz (open_audio refuses any other rate, 12 kHz say); or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged). A rate outside 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz (12 kHz, say) is refused by `open_audio` and then decoded by ffmpeg when `STT_INPUT_FORMATS` allows it, as on `/transcriptions`; any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...) is resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
 The upload is read through argus-cortex's `read_upload`, so the byte cap (`STT_MAX_UPLOAD_MB`, default 50) holds
 first. WAV and FLAC then go through `open_audio`, which checks channels, rate and duration (`STT_MAX_SECONDS`,
-default 600) before a sample is decoded. Other formats go through ffmpeg exactly as on `/transcriptions` (below):
+default 600) before a sample is decoded. A WAV or FLAC that `open_audio` refuses for rate goes to ffmpeg when
+`STT_INPUT_FORMATS` allows it, the same fallback `/transcriptions` uses. Other formats go through ffmpeg exactly as on `/transcriptions` (below):
 it reads only the audio (a pipe, or a private temp file for MP4/M4A), may use only a demuxer in `STT_INPUT_FORMATS`
 (`none`: WAV/FLAC only), and stops past `STT_MAX_SECONDS` (`413`). Undecodable audio is `400`. At most
 `STT_MAX_DECODES` requests (default 2, shared with `/transcriptions`) decode at once; the rest wait up to
