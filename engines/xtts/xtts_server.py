@@ -295,6 +295,24 @@ def _resolve_checkpoint(name: str) -> Path:
     return path
 
 
+def _keep_model_file(model) -> None:
+    """Have coqui-tts read a legacy ``model.pth`` without writing it.
+
+    ``Xtts._load_checkpoint`` reads the file with no legacy names allowed; when that is refused (the stock XTTS-v2
+    file pickles its ``XttsConfig``) it reads it again with them allowed and saves a converted copy over the original.
+    That replaced the pinned weights the image was built with, and the load that did it then failed as "changed while
+    they were being loaded". With the names allowed from the start, the first read succeeds and nothing is saved."""
+    from TTS.tts.models import xtts as coqui_xtts
+
+    read = model._load_checkpoint
+
+    def read_only(model_path):
+        with coqui_xtts._legacy_safe_globals():
+            return read(model_path)
+
+    model._load_checkpoint = read_only
+
+
 def _weight_files(paths: dict[str, Path]) -> list[dict]:
     """``[{name, sha256, bytes}]`` for the files a load read. Blocking: called in the load's worker thread."""
     return [
@@ -639,6 +657,7 @@ class XTTSModelManager:
         config = XttsConfig()
         config.load_json(str(config_path))
         model = Xtts.init_from_config(config)
+        _keep_model_file(model)
         model.load_checkpoint(
             config,
             checkpoint_dir=checkpoint_dir,
