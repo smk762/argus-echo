@@ -6,9 +6,10 @@ differ are in [api.md](api.md); this page is Miso's detail. The contract started
 as XTTS-v2's, so field names
 such as `voice_clone_id`, `companion_id` and `gpt_cond_len` come from XTTS.
 
-Errors are JSON: `{"error": "<message>", ...}`. A body that fails schema
-validation (missing `text`, wrong types) gets FastAPI's standard 422
-`{"detail": [...]}` instead.
+Handler errors are JSON: `{"error": "<message>", ...}`. A body that fails request-schema
+validation before the handler runs (omitted or `null` `text`, or wrong types) gets FastAPI's standard 422
+`{"detail": [...]}` instead; a present string `text` that is empty (`""`) or whitespace-only passes schema
+validation and returns `422 {"error": "text is required"}`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -31,7 +32,7 @@ These apply to `/synthesise` and `/synthesise/stream`. `/admin/wake` can also re
 
 | Status | Body `error` | Meaning | Retry? |
 | --- | --- | --- | --- |
-| 422 | `text is required` | Empty or whitespace `text` | No |
+| 422 | `text is required` | Present string `text` is empty (`""`) or whitespace-only (omitted or non-string `text` fails schema validation and returns FastAPI's `{"detail": [...]}`) | No |
 | 422 | `Miso supports English only (language 'en'); got '…'` | `language` is not `en` or a region of it (`en-US`, `en_GB`). Body adds `supported_languages: ["en"]`. Checked before the model loads | No |
 | 422 | various | Bad `voice_clone_id` (`Voice clone not found: …`), non-integer `speaker`, bad `context`, or reference + text too long for the prompt. (A non-finite `temperature` fails schema validation instead: FastAPI's `{"detail": [...]}` 422) | No |
 | 503 | `Model still loading` | Another request is loading the model | Yes |
