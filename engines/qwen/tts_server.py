@@ -1327,15 +1327,19 @@ def _load_clone_for(clone_id: str, consumer: str | None):
     write lock, so the prompt is the one whose owner was checked (cached or not). An owned clone speaks only for its
     owner; anyone else gets what a missing clone gets, so the answer doesn't say it exists. A clone with no recorded
     owner stays open to every caller (docs/api.md#clone-owners). ``consumer`` is None for a caller with no valid
-    bearer. Only a clone's own key is accepted: another spelling would name a prompt whose owner wasn't looked up."""
+    bearer. ``clone_id`` is the clone's key or its bare companion id, which means that key from here on: the owner check,
+    the cache and the refusal are the same for both. Any other spelling is refused, as it would name a prompt whose
+    owner wasn't looked up."""
     match = _CLONE_KEY_RE.fullmatch(clone_id)
-    if match is None:
+    companion_id = match[1] if match else clone_id
+    if not _COMPANION_ID_RE.fullmatch(companion_id):
         raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
-    with _clone_lock(match[1]):
-        if _owned_by_another(match[1], consumer):
-            logger.warning("clone_synthesis_refused", voice_clone_id=match[1])
-            raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
-        return _get_clone_prompt(clone_id)
+    clone_key = _clone_key(companion_id)
+    with _clone_lock(companion_id):
+        if _owned_by_another(companion_id, consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+            raise RequestRefused(f"Voice clone prompt not found: {clone_key}")
+        return _get_clone_prompt(clone_key)
 
 
 def _gpu_memory_info() -> dict | None:

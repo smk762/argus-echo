@@ -100,7 +100,7 @@ weights generating the stream, with the other headers, before the first byte:
 | `X-Echo-Weights` | XTTS, Qwen | The [weights fingerprint](#weights-fingerprint) |
 | `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id. Percent-encoded |
 | `X-Echo-Engine` | every TTS engine | `miso`, `xtts-v2`, `qwen-tts` or `grok` |
-| `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
+| `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, as the request sent it (full key or bare id), percent-encoded; empty when none was used |
 | `X-Echo-Renderer` | every TTS engine | `local` on Miso, XTTS and Qwen; `xai` on Grok (a third party rendered the audio) |
 
 These (and the `/synthesise` fields) are read under the request's model lease, which it holds until the last
@@ -219,8 +219,9 @@ mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/c
 voice id). `ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
 `voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
-`/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns: that full key,
-`voice_clones/<companion_id>/prompt.pt`, not the bare `companion_id`, which is `422 Voice clone not found`. (That
+`/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns, the full key
+`voice_clones/<companion_id>/prompt.pt`, or the bare `companion_id`: Miso, XTTS and Qwen take both as the same clone,
+with the same owner check. XTTS and Qwen up to 0.4.0 take only the full key and answer `422` to the bare id. (The
 key is an identifier: it kept its old name when the stored file became `prompt.safetensors`.) A clone stored by an
 older version is still a pickle at that key. No engine reads it: `422` naming the clone and
 [the migration](voice-cloning.md#migrate-stored-clones), until that has run. The
