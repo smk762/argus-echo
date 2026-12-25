@@ -199,11 +199,15 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [])
         self.assertEqual(Transcript.from_event(_written(handler)[0]).text, "")
 
-    async def test_audio_past_the_cap_is_dropped(self):
+    async def test_an_utterance_past_the_cap_is_not_answered_with_part_of_it(self):
         seen, handler = [], _handler()
         with _engine(_ok(), seen), mock.patch.object(asr_bridge, "MAX_BYTES", 6400):
             await _utterance(handler, b"\x00\x00" * 16000)
-        self.assertLessEqual(len(_form(seen[0])[1]) - 44, 6400)
+        self.assertEqual(seen, [])
+        self.assertEqual(Transcript.from_event(_written(handler)[-1]).text, "")
+        with _engine(_ok(), seen):  # the next utterance is transcribed again
+            await _utterance(handler, b"\x00\x00" * 1600)
+        self.assertEqual(Transcript.from_event(_written(handler)[-1]).text, "hello there")
 
     async def test_timeouts_are_bounded(self):
         captured = {}

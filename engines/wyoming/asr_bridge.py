@@ -218,7 +218,7 @@ class AsrEventHandler(AsyncEventHandler):
                 return True
             chunk = self._converter.convert(AudioChunk.from_event(event))
             if len(self._audio) + len(chunk.audio) > MAX_BYTES:
-                _LOGGER.warning("audio over %.0f s: the rest of this utterance is dropped", MAX_SECONDS)
+                _LOGGER.warning("audio over %.0f s: this utterance will not be transcribed", MAX_SECONDS)
                 self._overflow = True
                 return True
             self._audio.extend(chunk.audio)
@@ -231,14 +231,18 @@ class AsrEventHandler(AsyncEventHandler):
         return True
 
     async def _finish(self) -> None:
-        pcm, raw_language = bytes(self._audio), self._language
+        pcm, raw_language, overflow = bytes(self._audio), self._language, self._overflow
         # The round's state goes first, so nothing below can leave this utterance's audio or language for the next.
         self._reset()
         self._language = None  # a Transcribe applies to the one utterance that follows it
         text, heard = "", None
         try:
             heard = normalise_language(raw_language or DEFAULT_LANGUAGE)
-            if pcm:
+            if overflow:
+                # A transcript of the first part would read as the whole utterance, and Wyoming's Transcript has no
+                # field to say otherwise: answer with none, without calling the engine.
+                _LOGGER.error("audio over %.0f s: empty transcript rather than a partial one", MAX_SECONDS)
+            elif pcm:
                 text, heard = await transcribe(pcm, heard)
             else:
                 _LOGGER.warning("AudioStop with no audio: empty transcript")

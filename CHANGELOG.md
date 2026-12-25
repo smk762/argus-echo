@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- The Wyoming ASR bridge answers an utterance over its audio cap with an empty transcript. It transcribed the first
+  part and returned it as the whole utterance.
+- `migrate_clones.py --dry-run` (XTTS, Miso, Qwen) says a pickle `would be deleted`, not `deleted`.
 - `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
   the clip's full length, as if all of it were speech. **Migration:** a client should treat `null` as unmeasured.
 - XTTS's loudness report gives `gain_db` when it falls back to peak normalisation, and drops the loudness figures of a
