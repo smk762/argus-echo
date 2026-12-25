@@ -21,6 +21,10 @@
 
 ### Changed
 
+- **Miso's CPU-only idle docs say how a negative keep-alive combines.** They gave the idle time before
+  unloading as the two keep-alives added together, so an operator on a `MISO_DEVICE=cpu` host read
+  `MISO_KEEP_ALIVE_GPU=-1` with `MISO_KEEP_ALIVE_CPU=300` as a real 299 s idle timeout instead of never
+  unloading. The sum now applies only to values of `0` or more; anything negative means never unload.
 - **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
   checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
   `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
