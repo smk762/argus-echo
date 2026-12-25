@@ -1131,8 +1131,10 @@ def _clone_stored(clone_key: str) -> bool:
 
 def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
     """Raise ``CloneNotMigratedError`` if a clone whose prompt could not be read is still an older version's pickle."""
-    missing = str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound")
-    if missing and _s3_object_exists(clone_id):
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    code = str(error.get("Code", "")) if isinstance(error, dict) else ""
+    if code in ("404", "NoSuchKey", "NotFound") and _s3_object_exists(clone_id):
         logger.error("clone_not_migrated", clone_id=clone_id)
         raise CloneNotMigratedError(clone_id) from exc
 
