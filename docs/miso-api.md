@@ -262,8 +262,9 @@ voice_clones/<companion_id>/meta.json            # the metadata above
 
 The stored prompt is the archive's `prompt.safetensors`, read back on synthesis and
 download with the same parser and checks as an import, so the engine never unpickles
-a clone. The `voice_clone_id` is still `voice_clones/<companion_id>/prompt.pt`. A
-file at that path is a pickle an older version stored: the engine doesn't read it,
+a clone. The `voice_clone_id` is still `voice_clones/<companion_id>/prompt.pt`: treat
+it as an opaque handle, not a storage path. The stored file is `prompt.safetensors`. A
+file at the `prompt.pt` path is a pickle an older version stored: the engine doesn't read it,
 and synthesis or download with that clone is a `422` until
 [the migration](voice-cloning.md#migrate-stored-clones) has converted it.
 

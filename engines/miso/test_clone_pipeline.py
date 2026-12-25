@@ -781,6 +781,20 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertNotIn("/data/voice_clones", r.text)
         self.assertTrue(body.get("request_id"))
 
+    def test_import_500_does_not_echo_the_exception(self):
+        archive = _archive({"ref_audio": torch.ones(SR), "ref_text": "hi", "speaker": 0}, {"companion_id": "alice"})
+
+        def boom(*_args, **_kwargs):
+            raise OSError("/data/voice_clones/alice/prompt.safetensors: permission denied")
+
+        with mock.patch.object(srv, "_import_clone", boom):
+            r = self._import(archive)
+        self.assertEqual(r.status_code, 500, r.text)
+        body = r.json()
+        self.assertEqual(body["error"], "Failed to import voice")
+        self.assertNotIn("/data/voice_clones", r.text)
+        self.assertTrue(body.get("request_id"))
+
     def test_non_floating_ref_audio_is_rejected(self):
         """Integer and bool waveforms have no agreed scale; only floating-point ref_audio is imported."""
         from safetensors.torch import save

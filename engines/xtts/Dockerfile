@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 #
 # argus-echo's Coqui XTTS-v2 engine: zero-shot voice cloning with real streaming
-# output, behind the same HTTP contract as the other engines. Build from the repo root:
+# output, behind the same HTTP contract as the other engines. The build context is
+# engines/xtts; from the repo root:
 #   docker build -f engines/xtts/Dockerfile engines/xtts
 #
 # The XTTS-v2 weights are under the Coqui Public Model License (non-commercial);

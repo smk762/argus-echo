@@ -525,7 +525,6 @@ class LocalStorage(Storage):
 
     def list_keys(self, prefix: str) -> list[str]:
         base = self._path(prefix)
-        root = base if os.path.isdir(base) else os.path.dirname(base)
         # Keys are compared in the form _path() resolved, so "./voices/", "/voices/" and "voices//" list what
         # "voices/" does. A trailing "/" is kept: "voices/" must not match "voices-old/x".
         rel_base = os.path.relpath(base, self.root).replace(os.sep, "/")
@@ -533,6 +532,9 @@ class LocalStorage(Storage):
             prefix = ""
         else:
             prefix = rel_base + ("/" if prefix.endswith("/") else "")
+        # Only "" and "dir/" name a directory to walk. Without the "/", "voices/a" also matches "voices/a.json"
+        # beside the directory, so the walk starts at its parent whether or not the directory exists.
+        root = base if rel_base == "." or prefix.endswith("/") else os.path.dirname(base)
         out: list[str] = []
         for dirpath, _dirs, files in os.walk(root):
             for name in files:
@@ -3627,8 +3629,9 @@ async def import_clone(
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
-        logger.error("clone_import_error", error=str(exc))
-        return JSONResponse(status_code=500, content={"error": f"Failed to import voice: {exc}"})
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("clone_import_error", request_id=request_id, error=str(exc))
+        return JSONResponse(status_code=500, content={"error": "Failed to import voice", "request_id": request_id})
     return meta
 
 

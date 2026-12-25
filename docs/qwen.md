@@ -29,7 +29,9 @@ Differences from the other engines:
   (the clip's codec tokens plus its transcript); without it, only the speaker embedding (x-vector). It refuses
   to overwrite an existing clone unless `replace=true` (`409`), never overwrites another consumer's (`404`,
   [owners](api.md#clone-owners)), and writes a `meta.json` (`voice_name` sets its
-  `name`).
+  `name`). It needs the Base model: under `TTS_LOAD_MODELS=custom_voice` it answers `503 Base model not loaded`,
+  and no request loads Base on demand. A Base checkpoint loaded with `POST /admin/load`
+  ([below](#fine-tuned-checkpoints)) counts as that model.
 - `voice_description`, `instruction` and `emotion` steer a built-in CustomVoice speaker; the other engines ignore
   them. A `voice_description` is not a new voice: it is the instruction given to a speaker (`speaker`, else
   `QWEN_DEFAULT_SPEAKER`, else the first one `/speakers` lists), combined with any `instruction` or `emotion`.
@@ -89,7 +91,7 @@ use the first index in `order`). The response has the XTTS shape (`clips`, `orde
 | --- | --- | --- |
 | `TTS_MODEL_SIZE` | `0.6b` | `0.6b` or `1.7b` (compose: `QWEN_MODEL_SIZE`, also the image build arg) |
 | `TTS_DEVICE` | `cuda:0` | `cuda:N` or `cpu` |
-| `TTS_LOAD_MODELS` | `both` | `both`, `custom_voice` or `base` (compose: `QWEN_LOAD_MODELS`) |
+| `TTS_LOAD_MODELS` | `both` | `both`, `custom_voice` or `base` (compose: `QWEN_LOAD_MODELS`). `custom_voice` leaves Base out, so `/clone-voice` answers `503` |
 | `TTS_DEFAULT_SPEAKER` | empty | Speaker for requests that name none (compose: `QWEN_DEFAULT_SPEAKER`) |
 | `TTS_PRELOAD` | `0` | `1` loads at startup |
 | `TTS_KEEP_ALIVE_GPU` | `120` | Idle seconds on the GPU before moving to CPU. `-1` = never, `0` = at once |
