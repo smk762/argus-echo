@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- XTTS's `503 GPU OOM` no longer carries `detail` or `gpu`, and its clone download and import `500`s (and Miso's
+  import `500`) no longer carry the exception text. All give a `request_id` that names the log line. **Migration:**
+  read the cause from the engine's log.
 - XTTS and Qwen take a clone's bare `companion_id` as `voice_clone_id`, as Miso does. They answered `422` to anything
   but the full key, so a client that sends the bare id (argus-mask does) couldn't speak in a clone on them. The owner
   check is the same for both forms.

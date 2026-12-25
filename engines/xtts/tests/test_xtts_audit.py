@@ -103,6 +103,8 @@ def test_out_of_memory_stays_a_retryable_503(client, monkeypatch):
     r = _synthesise_raising(client, monkeypatch, RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"))
     assert r.status_code == 503
     assert r.json()["error"] == "GPU OOM"
+    # The allocator's message and the card's memory figures stay in the log.
+    assert "allocate" not in r.text and set(r.json()) == {"error", "request_id"}
     assert client.get("/health").status_code == 200
 
 

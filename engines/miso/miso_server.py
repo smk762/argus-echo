@@ -3626,8 +3626,9 @@ async def import_clone(
     except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
-        logger.error("clone_import_error", error=str(exc))
-        return JSONResponse(status_code=500, content={"error": f"Failed to import voice: {exc}"})
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("clone_import_error", request_id=request_id, error=str(exc))
+        return JSONResponse(status_code=500, content={"error": "Failed to import voice", "request_id": request_id})
     return meta
 
 
