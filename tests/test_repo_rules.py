@@ -1274,7 +1274,7 @@ def test_compose_blank_admin_env_sees_quoted_blank_interpolations() -> None:
     assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "${ARGUS_ADMIN_TOKEN:-}"\n')
     assert _blank_admin_env("      ARGUS_ADMIN_INSECURE: '${ARGUS_ADMIN_INSECURE}'\n")
     assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "$ARGUS_ADMIN_TOKEN"\n')
-    assert _blank_admin_env("      - ARGUS_ADMIN_INSECURE=\"${ARGUS_ADMIN_INSECURE-}\"\n")
+    assert _blank_admin_env('      - ARGUS_ADMIN_INSECURE="${ARGUS_ADMIN_INSECURE-}"\n')
     # A quoted non-blank default still sets a real value, so it is not flagged.
     assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "${ARGUS_ADMIN_TOKEN:-secret}"\n') == []
 
