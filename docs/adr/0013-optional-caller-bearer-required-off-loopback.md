@@ -16,7 +16,7 @@ named consumer tokens. Synthesis on Miso, XTTS and Qwen, `/analyze-clips`, `GET 
 writes stayed open. Anyone who could reach a published port could synthesise or transcribe (#7). Compose
 already publishes on `ECHO_BIND` defaulting to loopback, but widening that bind left those routes open.
 
-argus-cortex's service-token decision holds write routes to a service token off loopback. Echo's engines listen on `0.0.0.0`
+argus-cortex ADR-0012 holds write routes to a service token off loopback. Echo's engines listen on `0.0.0.0`
 inside the container, so the published bind (`ECHO_BIND`) is what decides exposure. Clone routes and Grok
 synthesis already take `ECHO_CLONE_TOKENS` on `Authorization`; a second bearer on the same header cannot sit
 beside them.
