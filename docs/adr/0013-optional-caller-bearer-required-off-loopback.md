@@ -7,7 +7,7 @@ superseded-by: []
 tags: [engines, security, api]
 ---
 
-# 0012. An optional caller bearer, required when the bind is not loopback
+# 0013. An optional caller bearer, required when the bind is not loopback
 
 ## Context and problem
 
