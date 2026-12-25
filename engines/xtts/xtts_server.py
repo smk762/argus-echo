@@ -415,7 +415,11 @@ def _stream_stall_timeout(seed: Optional[int]) -> float:
 
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
-    generator and every CUDA device's)."""
+    generator and every CUDA device's).
+
+    The seed is reduced into ``[0, SEED_MAX]`` first: numpy's ``np.random.seed`` accepts nothing else and raises
+    ``ValueError`` for a seed outside it, which would leave python's RNG seeded and numpy's and torch's not."""
+    seed %= SEED_MAX + 1
     random.seed(seed)
     with contextlib.suppress(ImportError):
         import numpy as np
