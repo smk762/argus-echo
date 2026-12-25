@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- The Wyoming ASR bridge answers an utterance over its audio cap with an empty transcript. It transcribed the first
+  part and returned it as the whole utterance.
+- `migrate_clones.py --dry-run` (XTTS, Miso, Qwen) says a pickle `would be deleted`, not `deleted`.
 - XTTS's `503 GPU OOM` no longer carries `detail` or `gpu`, and its clone download and import `500`s (and Miso's
   import `500`) no longer carry the exception text. All give a `request_id` that names the log line. **Migration:**
   read the cause from the engine's log.

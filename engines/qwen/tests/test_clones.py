@@ -461,7 +461,9 @@ class MigrateTests(_Base):
 
     def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(self):
         before = dict(self.s3.objects)
-        self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        self.assertIn("pickle would be deleted", out.getvalue())
         self.assertEqual(self.s3.objects, before)
         self.assertEqual(migrate_clones.main(["--keep"]), 0)
         self.assertEqual(sorted(self.s3.objects), [self.KEY, "voice_clones/old/prompt.safetensors"])

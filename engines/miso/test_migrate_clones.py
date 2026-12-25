@@ -60,7 +60,9 @@ class MigrateTest(unittest.TestCase):
 
     def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(self):
         before = self.keys()
-        self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        self.assertIn("pickle would be deleted", out.getvalue())
         self.assertEqual(self.keys(), before)
         self.assertEqual(migrate_clones.main(["--keep"]), 0)
         self.assertEqual(self.keys(), sorted([*before, "voice_clones/old/prompt.safetensors"]))

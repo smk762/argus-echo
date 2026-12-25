@@ -90,10 +90,11 @@ def test_a_migrated_clone_loads_and_keeps_its_id_and_owner(s3):
     assert migrate_clones.main([]) == 0  # again: nothing to do
 
 
-def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(s3):
+def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(s3, capsys):
     before = dict(s3.objects)
     assert migrate_clones.main(["--dry-run"]) == 0
     assert s3.objects == before
+    assert "pickle would be deleted" in capsys.readouterr().out
     assert migrate_clones.main(["--keep"]) == 0
     assert set(s3.objects) == {*before, "voice_clones/old/prompt.safetensors"}
 

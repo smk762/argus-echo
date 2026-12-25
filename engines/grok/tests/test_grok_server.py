@@ -1,6 +1,7 @@
 """The Grok engine against a fake api.x.ai (an httpx MockTransport): no key, GPU or network needed."""
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -988,7 +989,7 @@ def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
     monkeypatch.setattr(gs, "transport", None)
     client = httpx.AsyncClient()
     other = asyncio.new_event_loop()
-    thread = threading.Thread(target=other.run_forever)
+    thread = threading.Thread(target=other.run_forever, daemon=True)  # a stuck loop must not hang the run
     dropped: list[httpx.AsyncClient] = []
     real_drop = gs._drop_transport
     monkeypatch.setattr(gs, "_drop_transport", lambda c: dropped.append(c) or real_drop(c))
@@ -1010,9 +1011,13 @@ def test_a_close_queued_on_a_running_loop_is_left_to_that_loop(monkeypatch):
         assert client.is_closed and not gs._unstarted_closes
         assert dropped == []  # closed by aclose() on its own loop, not by the reaper dropping its transport
     finally:
-        other.call_soon_threadsafe(other.stop)
+        # Nothing here may raise: it would replace the failed assertion that got us here.
+        if other.is_running():
+            with contextlib.suppress(RuntimeError):
+                other.call_soon_threadsafe(other.stop)
         thread.join(5)
-        other.close()
+        if not thread.is_alive():
+            other.close()  # raises on a loop that is still running
 
 
 def test_a_replaced_client_is_closed_when_the_transport_changes(monkeypatch):

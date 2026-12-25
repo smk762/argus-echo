@@ -102,9 +102,10 @@ def migrate(*, dry_run: bool = False, keep: bool = False) -> int:
             failed += 1
             print(f"FAILED {key}: {exc}", file=sys.stderr)
             continue
+        pickle = "kept" if keep else "would be deleted" if dry_run else "deleted"
         print(
             f"{'would migrate' if dry_run else 'migrated'} {key}: "
-            f"{'converted' if converted else 'already converted'}, pickle {'kept' if keep else 'deleted'}"
+            f"{'converted' if converted else 'already converted'}, pickle {pickle}"
         )
     return failed
 
