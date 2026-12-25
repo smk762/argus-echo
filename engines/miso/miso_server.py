@@ -525,7 +525,6 @@ class LocalStorage(Storage):
 
     def list_keys(self, prefix: str) -> list[str]:
         base = self._path(prefix)
-        root = base if os.path.isdir(base) else os.path.dirname(base)
         # Keys are compared in the form _path() resolved, so "./voices/", "/voices/" and "voices//" list what
         # "voices/" does. A trailing "/" is kept: "voices/" must not match "voices-old/x".
         rel_base = os.path.relpath(base, self.root).replace(os.sep, "/")
@@ -533,6 +532,9 @@ class LocalStorage(Storage):
             prefix = ""
         else:
             prefix = rel_base + ("/" if prefix.endswith("/") else "")
+        # Only "" and "dir/" name a directory to walk. Without the "/", "voices/a" also matches "voices/a.json"
+        # beside the directory, so the walk starts at its parent whether or not the directory exists.
+        root = base if rel_base == "." or prefix.endswith("/") else os.path.dirname(base)
         out: list[str] = []
         for dirpath, _dirs, files in os.walk(root):
             for name in files:

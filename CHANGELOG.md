@@ -16,6 +16,8 @@
 - XTTS's loudness report gives `gain_db` when it falls back to peak normalisation, and drops the loudness figures of a
   LUFS pass that failed partway.
 - XTTS and Miso keep a whole-number float `num_clips` (`5.0`) from an imported clone's sidecar. They stored `0`.
+- Miso's local storage lists every key that starts with the prefix: without a trailing `/`, a prefix that also named
+  a directory left out its siblings (`voices/a.json` beside `voices/a/`).
 - XTTS and Qwen take a clone's bare `companion_id` as `voice_clone_id`, as Miso does. They answered `422` to anything
   but the full key, so a client that sends the bare id (argus-mask does) couldn't speak in a clone on them. The owner
   check is the same for both forms.
