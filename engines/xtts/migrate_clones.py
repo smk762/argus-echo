@@ -14,6 +14,7 @@ and make them again.
 """
 
 import argparse
+import contextlib
 import io
 import sys
 
@@ -73,14 +74,27 @@ def migrate(*, dry_run: bool = False, keep: bool = False) -> int:
         target = server._prompt_object(key)
         try:
             data = read(target)
-            converted = data is None or modified(key) > modified(target)
+            usable = False
+            if data is not None:
+                try:
+                    server._prompt_from_safetensors(data)
+                    usable = True
+                except Exception:
+                    usable = False
+            prev_target = data if usable else None
+            converted = not usable or modified(key) > modified(target)
             if converted:
                 data = server._prompt_to_safetensors(load_pickle(read(key)))
-            server._prompt_from_safetensors(data)  # what the server will do with it; raises if it can't use it
+                server._prompt_from_safetensors(data)  # what the server will do with it; raises if it can't use it
             if not dry_run:
                 if converted:
                     write(target, data)
                     if read(target) != data:
+                        with contextlib.suppress(Exception):
+                            if prev_target is not None:
+                                write(target, prev_target)
+                            else:
+                                delete(target)
                         raise RuntimeError(f"{target} did not read back as written")
                 if not keep:
                     delete(key)

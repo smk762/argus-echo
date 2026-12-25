@@ -159,3 +159,14 @@ def test_the_pickle_stays_when_the_copy_does_not_read_back(s3, monkeypatch):
     monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: b"short" if key.endswith(".safetensors") and real(key) else real(key))
     assert migrate_clones.main([]) == 1
     assert KEY in s3.objects
+    assert "voice_clones/old/prompt.safetensors" not in s3.objects
+
+
+def test_an_unloadable_prompt_object_is_rebuilt_from_the_pickle(s3):
+    # A failed earlier write or corrupted object with a newer timestamp must not block recovery from the pickle.
+    s3.put_object(None, "voice_clones/old/prompt.safetensors", b"corrupt-safetensors")
+    assert migrate_clones.main([]) == 0
+    assert KEY not in s3.objects
+    prompt = xs._load_clone_for(KEY, "argus-mask")
+    assert torch.equal(prompt["gpt_cond_latent"], GPT) and torch.equal(prompt["speaker_embedding"], SPK)
+
