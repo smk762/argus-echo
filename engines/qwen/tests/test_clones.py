@@ -12,6 +12,7 @@ import io
 import json
 import os
 import sys
+import threading
 import types
 import unittest
 import zipfile
@@ -688,6 +689,40 @@ class DownloadDeleteTests(_Base):
                 tts_server._delete_clone("alice")
             self.assertEqual(ctx.exception.deleted, 1000)
             self.assertIn("1 of 1001 objects were not deleted", str(ctx.exception))
+
+    def test_in_flight_reload_does_not_repopulate_cache_after_delete(self):
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        downloaded = threading.Event()
+        deleted = threading.Event()
+        real_download = self.s3.download_fileobj
+
+        def paused_download(bucket, key, buf):
+            real_download(bucket, key, buf)
+            if key == "voice_clones/alice/prompt.safetensors" and not downloaded.is_set():
+                downloaded.set()
+                self.assertTrue(deleted.wait(timeout=2.0))
+
+        errors: list[BaseException] = []
+
+        def reload_worker():
+            try:
+                tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with mock.patch.object(self.s3, "download_fileobj", side_effect=paused_download):
+            worker = threading.Thread(target=reload_worker)
+            worker.start()
+            self.assertTrue(downloaded.wait(timeout=2.0))
+            r = self.client.delete("/clones/alice")
+            self.assertEqual(r.status_code, 200, r.text)
+            deleted.set()
+            worker.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
+        self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+        with self.assertRaises(tts_server.RequestRefused):
+            tts_server._load_clone_for("alice", None)
 
 
 # ── POST /clones/import ───────────────────────────────────────────────────────
