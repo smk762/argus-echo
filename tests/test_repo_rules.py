@@ -1225,8 +1225,10 @@ def _admin_value_blanks_when_unset(value: str) -> bool:
     value = value.strip()
     if value == "":
         return False
-    if value in {'""', "''"}:
-        return True
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1]
+        if value == "":
+            return True
     match = re.fullmatch(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\})", value)
     if match is None:
         return False
@@ -1265,6 +1267,16 @@ def test_compose_does_not_blank_default_admin_env() -> None:
     assert _blank_admin_env("      - ARGUS_ADMIN_TOKEN\n      - ARGUS_ADMIN_INSECURE\n") == []
     assert _blank_admin_env("      ARGUS_PEER: miso\n") == []
     assert _blank_admin_env((ROOT / "compose.yaml").read_text()) == []
+
+
+def test_compose_blank_admin_env_sees_quoted_blank_interpolations() -> None:
+    # Compose sets the container variable to empty when the host one is unset, quotes or not.
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "${ARGUS_ADMIN_TOKEN:-}"\n')
+    assert _blank_admin_env("      ARGUS_ADMIN_INSECURE: '${ARGUS_ADMIN_INSECURE}'\n")
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "$ARGUS_ADMIN_TOKEN"\n')
+    assert _blank_admin_env("      - ARGUS_ADMIN_INSECURE=\"${ARGUS_ADMIN_INSECURE-}\"\n")
+    # A quoted non-blank default still sets a real value, so it is not flagged.
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "${ARGUS_ADMIN_TOKEN:-secret}"\n') == []
 
 
 #: Each TTS engine's server, and the clone routes that create, export, replace or delete a stored voice.
