@@ -24,6 +24,7 @@ jobs:
       typecheck: true
       # Total coverage was 93.27% when this went on. Raise it as tests are added.
       cov-fail-under: 93
+      post-test: "uv run --no-sync python -m argus_cortex.settings --env-example argus_echo.settings:SETTINGS --check"
 
 
   suite-rules:

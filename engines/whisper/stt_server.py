@@ -95,6 +95,7 @@ from argus_cortex.limits import (
 )
 from argus_cortex.net import UrlRefused, afetch, is_loopback_host
 from argus_cortex.service import DependencyCheck, install_health
+from declared import API_TOKEN
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
@@ -574,19 +575,18 @@ _CALLER_EXEMPT = frozenset(
 )
 
 # ── Caller bearer: optional on loopback, required off it ─────────────────────
-# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ECHO_CLONE_TOKENS take
-# `Authorization: Bearer <ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
+# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
+# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
 # and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
 # and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
 # required on loopback too. Read per request. The same block is in every argus-echo engine
 # (tests/test_repo_rules.py checks they match).
-_CALLER_TOKEN_VAR = "ECHO_API_TOKEN"
 _CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _caller_token_open_logged = False
 
 
 def _caller_token() -> str:
-    return (suite_settings.get(_CALLER_TOKEN_VAR) or "").strip()
+    return (API_TOKEN.get() or "").strip()
 
 
 def _caller_bind_is_loopback() -> bool:
@@ -616,7 +616,7 @@ def _caller_matches_consumer(header: str | None) -> bool:
 
 
 async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ECHO_API_TOKEN (or a consumer's ECHO_CLONE_TOKENS bearer
+    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
     on engines that define one) when it is required."""
     global _caller_token_open_logged
     if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
@@ -633,7 +633,7 @@ async def _require_caller(conn: HTTPConnection) -> None:
     if not token and not _caller_consumer_tokens_configured():
         raise StarletteHTTPException(
             status_code=503,
-            detail=f"{_CALLER_TOKEN_VAR} is not configured, so this route is closed off a loopback bind",
+            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
         )
     header = conn.headers.get("authorization")
     ok_api = bool(token) and check_bearer(header, token)

@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY tts_bridge.py asr_bridge.py ./
+COPY declared.py tts_bridge.py asr_bridge.py ./
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \

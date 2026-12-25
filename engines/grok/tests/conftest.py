@@ -12,4 +12,12 @@ os.environ["GROK_SYNTHESIS_INSECURE"] = "1"
 # The opt-in counts only on a loopback bind (listen and published), as a developer runs the server.
 os.environ["UVICORN_HOST"] = "127.0.0.1"
 os.environ["ARGUS_PUBLISHED_BIND"] = "127.0.0.1"
+for _name in (
+    "API_TOKEN",
+    "CLONE_TOKENS",
+    "CLONE_INSECURE",
+    "REQUIRE_CONSENT",
+    "GROK_SYNTHESIS_INSECURE",
+):  # a developer's shell may export them
+    os.environ.pop(f"ARGUS_ECHO_{_name}", None)
 os.environ.pop("ECHO_CLONE_TOKENS", None)

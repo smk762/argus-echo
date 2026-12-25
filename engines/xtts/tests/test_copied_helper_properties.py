@@ -49,6 +49,8 @@ def _load(engine: str, module: str):
     # directory has to be on the path for the import, the same as when the server is started from there.
     engine_dir = str(ENGINES_DIR / engine)
     sys.path.insert(0, engine_dir)
+    # Every engine has its own `declared` module: import this one's, then put xtts's back.
+    declared = sys.modules.pop("declared", None)
     try:
         spec = importlib.util.spec_from_file_location(module, ENGINES_DIR / engine / f"{module}.py")
         server = importlib.util.module_from_spec(spec)
@@ -57,6 +59,9 @@ def _load(engine: str, module: str):
     finally:
         structlog.get_logger, structlog.stdlib.get_logger, structlog.configure = kept
         sys.path.remove(engine_dir)
+        sys.modules.pop("declared", None)
+        if declared is not None:
+            sys.modules["declared"] = declared
     return server
 
 

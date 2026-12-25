@@ -13,7 +13,7 @@ Grok's custom voices are a hosted extra.
 
 ```sh
 echo 'XAI_API_KEY=...' >> .env            # from console.x.ai; or put it in the suite file
-echo "ECHO_CLONE_TOKENS=me:$(openssl rand -hex 32)" >> .env   # synthesis needs a named consumer's token
+echo "ARGUS_ECHO_CLONE_TOKENS=me:$(openssl rand -hex 32)" >> .env   # synthesis needs a named consumer's token
 docker compose --profile grok up -d       # published on 127.0.0.1:8145
 export ARGUS_ECHO_TOKEN=...               # that token, for the check's --speak
 uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker ara
@@ -25,7 +25,7 @@ clients use to fetch `/synthesise`'s WAV (`audio_url` otherwise stays `http://lo
 client cannot reach). If that URL is not loopback, use an `https://` `GROK_PUBLIC_URL`: `audio_url` is the
 capability for the token-free `GET /media/{name}`, so the capability (and the audio it grants) is exposed on
 that transport. Synthesis is billed, so it needs a consumer's token from
-`ECHO_CLONE_TOKENS` wherever the port is. `GROK_DAILY_CHARS` is one engine-wide total, not an allowance per
+`ARGUS_ECHO_CLONE_TOKENS` wherever the port is. `GROK_DAILY_CHARS` is one engine-wide total, not an allowance per
 consumer: every caller shares it, and one consumer can spend all of it
 ([The key and login](#the-key-and-login)).
 
@@ -37,7 +37,7 @@ the Voices page's make-a-voice target, and a hosted engine is refused there.
 
 Home Assistant: `docker compose --profile wyoming-grok up -d` starts a Wyoming bridge on `10244` that lists every
 built-in voice and custom voice. Give it a consumer's token as `WYOMING_GROK_TOKEN` (add a `wyoming:<token>` pair to
-`ECHO_CLONE_TOKENS`); without one every utterance is an empty clip, since the engine answers `401`. The bridge
+`ARGUS_ECHO_CLONE_TOKENS`); without one every utterance is an empty clip, since the engine answers `401`. The bridge
 sends the token over https, to loopback, or over plain http only to a host explicitly listed in
 `WYOMING_GROK_PLAIN_HTTP_HOSTS` (empty by default; set `grok:8031` to opt in on an isolated compose network).
 
@@ -137,11 +137,11 @@ for each request (a new key applies on the next request, without a restart), sen
 so three things bound who can spend it and how much:
 
 - **A consumer's token.** Unlike the GPU engines' synthesis routes, `POST /synthesise` and
-  `POST /synthesise/stream` need `Authorization: Bearer <token>` with one of `ECHO_CLONE_TOKENS`
+  `POST /synthesise/stream` need `Authorization: Bearer <token>` with one of `ARGUS_ECHO_CLONE_TOKENS`
   (`consumer:token` pairs, the same list `/clone-voice` and `DELETE /clones/{voice_id}` take;
   [api.md](api.md#security)). A missing or unknown token is `401`. With no token configured they answer `503`,
-  unless `GROK_SYNTHESIS_INSECURE=1` opens them for local development (on a loopback bind only, as in
-  [api.md](api.md#security)). `ECHO_CLONE_INSECURE=1` opens only `/clone-voice` and `DELETE /clones/{voice_id}`,
+  unless `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE=1` opens them for local development (on a loopback bind only, as in
+  [api.md](api.md#security)). `ARGUS_ECHO_CLONE_INSECURE=1` opens only `/clone-voice` and `DELETE /clones/{voice_id}`,
   never synthesis. The engine logs the consumer's name on each
   call, never the token. `/health` reports `synthesis_token_required`. A client that switches engines by URL has
   to send the token to this one: the Wyoming bridge takes it as `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose),

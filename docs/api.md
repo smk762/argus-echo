@@ -218,7 +218,7 @@ On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 `POST /clone-voice` is `multipart/form-data` with one or more `audio` files, `reference_text` (the transcript;
 Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
 mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
-voice id). `ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
+voice id). `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
 `voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns, the full key
@@ -404,6 +404,10 @@ compare checkpoints fairly clone the reference under each.
 
 ## Security
 
+The `ARGUS_ECHO_*` settings below were `ECHO_*` (and `GROK_SYNTHESIS_INSECURE`). The old names are still read, with a
+deprecation warning, and the new one wins when both are set. A caller that reads `ECHO_API_TOKEN` from the suite file
+(argus-mask does) still needs that name there. An image built before the rename reads only the old names.
+
 - `/admin/*` needs `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` (argus-cortex's `admin_bearer`). With the token
   unset the routes answer `503`, and the answer says what is missing. The only way past that is the suite's one
   development opt-out: `ARGUS_ADMIN_INSECURE` exactly `1`, on a server listening on loopback
@@ -411,20 +415,20 @@ compare checkpoints fairly clone the reference under each.
   The images listen on every interface, so under compose the token is always required.
 - **Grok spends money, so its synthesis needs a token.** Every utterance on the grok engine is billed to the
   operator's xAI team. On that engine `POST /synthesise` and `POST /synthesise/stream` take the clone routes'
-  named consumer tokens (next item): an `ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
-  configured. Their development opt-out is their own, `GROK_SYNTHESIS_INSECURE=1` (the same values and loopback
-  rule as `ECHO_CLONE_INSECURE`); `ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
+  named consumer tokens (next item): an `ARGUS_ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
+  configured. Their development opt-out is their own, `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE=1` (the same values and loopback
+  rule as `ARGUS_ECHO_CLONE_INSECURE`); `ARGUS_ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
   `GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
 - **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
   `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and
-  `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ECHO_CLONE_TOKENS`
+  `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ARGUS_ECHO_CLONE_TOKENS`
   (environment or suite file): comma- or space-separated `consumer:token` pairs such as
   `argus-mask:<hex>,agent-composer:<hex>`. A consumer name is lower case (`a-z`, `0-9`, `.`, `_`, `-`), a token at
   least 16 characters; a malformed entry, or a token already given to another consumer, is skipped with a warning
   naming its position. The engine logs the consumer's name on every call (`clone_route_call`; never the token) and
   stores it as the clone's `owner` in `meta.json` on create and import (an imported archive's own `owner` is
   ignored). A missing or unknown token is `401`. **With no token configured the routes are closed (`503`)**, unless
-  `ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them, and only on a loopback bind:
+  `ARGUS_ECHO_CLONE_INSECURE=1` (`1`, `true` or `yes`, for local development) opens them, and only on a loopback bind:
   the server listens on loopback (`UVICORN_HOST`; unset is every interface) and `ARGUS_PUBLISHED_BIND` is set and
   loopback, as for `ARGUS_ADMIN_INSECURE`, so it never opens them in a container. Their clones then have
   `owner: null`. `ARGUS_ADMIN_TOKEN` does not open them. On Miso, XTTS and Qwen only a clone's owner may download,
@@ -438,23 +442,23 @@ compare checkpoints fairly clone the reference under each.
   `GROK_DATA_DIR` on a volume, or the records go with the container.
 - Miso's `GET /media/{key}` serves generated audio (`generated/...`) only, never a clone's files.
 - **Miso, XTTS and Qwen speak in an owned clone's voice only for its owner.** `POST /synthesise` and `POST /synthesise/stream`
-  with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
+  with an owned clone's `voice_clone_id` need the owner's `ARGUS_ECHO_CLONE_TOKENS` bearer; any other caller, anonymous
   included, gets the `422` a missing clone gets ([Clone owners](#clone-owners)).
-- **An optional caller bearer covers the routes that had no token.** `ECHO_API_TOKEN` (environment or suite file)
+- **An optional caller bearer covers the routes that had no token.** `ARGUS_ECHO_API_TOKEN` (environment or suite file)
   is checked with argus-cortex's `check_bearer`. `GET`, `HEAD` and `OPTIONS` pass, so `/health` and `GET /clones`
   stay reachable (the Wyoming bridge reads `/clones`). Writes that already take `ARGUS_ADMIN_TOKEN` or
-  `ECHO_CLONE_TOKENS` keep that check. Every other write — synthesis on Miso, XTTS and Qwen, `/analyze-clips`,
+  `ARGUS_ECHO_CLONE_TOKENS` keep that check. Every other write — synthesis on Miso, XTTS and Qwen, `/analyze-clips`,
   Whisper's `/transcribe`, `/transcriptions` and `/transcribe/stream` — takes `Authorization: Bearer
-  $ECHO_API_TOKEN` once the token is set, on loopback too. On Miso, XTTS and Qwen, a named consumer's
-  `ECHO_CLONE_TOKENS` bearer also satisfies that check, so a caller speaking in an owned clone only needs its
-  consumer token on the single `Authorization` header (and `ECHO_API_TOKEN` never satisfies clone ownership).
-  With `ECHO_API_TOKEN` unset those routes stay open on a loopback bind (compose's default `ECHO_BIND=127.0.0.1`)
-  and close off loopback (`503` while no token is configured; `401` once `ECHO_API_TOKEN` or, on Miso/XTTS/Qwen,
-  `ECHO_CLONE_TOKENS` is set). Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because
+  $ARGUS_ECHO_API_TOKEN` once the token is set, on loopback too. On Miso, XTTS and Qwen, a named consumer's
+  `ARGUS_ECHO_CLONE_TOKENS` bearer also satisfies that check, so a caller speaking in an owned clone only needs its
+  consumer token on the single `Authorization` header (and `ARGUS_ECHO_API_TOKEN` never satisfies clone ownership).
+  With `ARGUS_ECHO_API_TOKEN` unset those routes stay open on a loopback bind (compose's default `ECHO_BIND=127.0.0.1`)
+  and close off loopback (`503` while no token is configured; `401` once `ARGUS_ECHO_API_TOKEN` or, on Miso/XTTS/Qwen,
+  `ARGUS_ECHO_CLONE_TOKENS` is set). Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because
   the image listens on `0.0.0.0`. The Wyoming TTS bridges send `WYOMING_<ENGINE>_TOKEN` when set, falling back to
-  `ECHO_API_TOKEN`; `wyoming-whisper` sends `ECHO_API_TOKEN` as `STT_TOKEN`.
+  `ARGUS_ECHO_API_TOKEN`; `wyoming-whisper` sends `ARGUS_ECHO_API_TOKEN` as `STT_TOKEN`.
   `compose.yaml` publishes every port on `ECHO_BIND`, which defaults to `127.0.0.1`, so by default only the
-  host itself reaches them. Widen it only with `ECHO_API_TOKEN` (or `ECHO_CLONE_TOKENS` for TTS consumers) set,
+  host itself reaches them. Widen it only with `ARGUS_ECHO_API_TOKEN` (or `ARGUS_ECHO_CLONE_TOKENS` for TTS consumers) set,
   or put a gateway in front that authenticates callers and owns the `companion_id` namespace. Reach an engine
   from another machine over https (an `https://<service>.smk.dog`-style front), so a bearer token never crosses
   the network in cleartext.
@@ -467,7 +471,7 @@ compare checkpoints fairly clone the reference under each.
   (`argus_cortex.consent`). `/clone-voice` accepts that record's id as the form field `consent_id` and
   stores it in the clone's `meta.json` (Miso, XTTS, Qwen). Echo does not look the record up: the id is
   the caller's statement that consent exists. Default off, so a client that sends no id still clones.
-  `ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
+  `ARGUS_ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
   clone lives at xAI, which keeps the voice: the engine stores the id locally in
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
   voice to that third party. Keep `GROK_DATA_DIR` on a volume, or the records go with the container.
@@ -491,8 +495,8 @@ An owned clone is its owner's (Miso, XTTS and Qwen; #141). Another caller gets `
 its download, from `DELETE`, and from anything that would overwrite it:
 `/clone-voice` under its id (with or without Qwen's `replace`) and `/clones/import` onto it, `replace=true` or
 not. Nothing is written, and the owner stays. "Another caller" includes an anonymous one under
-`ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
-before owners were recorded, or under `ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
+`ARGUS_ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
+before owners were recorded, or under `ARGUS_ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
 importing it records the caller as its owner. That is deliberate: such a clone has nobody to ask, so the first
 consumer to re-create it adopts it. The check runs under the clone's write lock, so it holds for the
 write it guards. Synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs
@@ -664,7 +668,7 @@ At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
 the GPU. Silence alone loads nothing. Nothing is stored.
 
-`/transcribe`, `/transcriptions` and `/transcribe/stream` take the optional caller bearer `ECHO_API_TOKEN` on the
+`/transcribe`, `/transcriptions` and `/transcribe/stream` take the optional caller bearer `ARGUS_ECHO_API_TOKEN` on the
 same rule as TTS synthesis ([Security](#security)): open on a loopback bind while the token is unset, required
 when the bind is not loopback. `/transcriptions` makes the engine fetch URLs: its SSRF policy keeps it off private
 addresses, but anyone who can reach an open port can make it download from the internet.

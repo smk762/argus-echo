@@ -85,6 +85,7 @@ from argus_cortex.hashing import sha256_cached as _sha256
 from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
 from argus_cortex.net import is_loopback_host
 from argus_cortex.service import DependencyCheck, install_health
+from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -1400,7 +1401,7 @@ async def lifespan(app: FastAPI):
         await _mgr.unload()
 
 
-# Routes that already take ARGUS_ADMIN_TOKEN or ECHO_CLONE_TOKENS keep that check.
+# Routes that already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS keep that check.
 _CALLER_EXEMPT = frozenset(
     {
         "/admin/evict",
@@ -1414,19 +1415,18 @@ _CALLER_EXEMPT = frozenset(
 )
 
 # ── Caller bearer: optional on loopback, required off it ─────────────────────
-# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ECHO_CLONE_TOKENS take
-# `Authorization: Bearer <ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
+# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
+# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
 # and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
 # and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
 # required on loopback too. Read per request. The same block is in every argus-echo engine
 # (tests/test_repo_rules.py checks they match).
-_CALLER_TOKEN_VAR = "ECHO_API_TOKEN"
 _CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _caller_token_open_logged = False
 
 
 def _caller_token() -> str:
-    return (suite_settings.get(_CALLER_TOKEN_VAR) or "").strip()
+    return (API_TOKEN.get() or "").strip()
 
 
 def _caller_bind_is_loopback() -> bool:
@@ -1456,7 +1456,7 @@ def _caller_matches_consumer(header: str | None) -> bool:
 
 
 async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ECHO_API_TOKEN (or a consumer's ECHO_CLONE_TOKENS bearer
+    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
     on engines that define one) when it is required."""
     global _caller_token_open_logged
     if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
@@ -1473,7 +1473,7 @@ async def _require_caller(conn: HTTPConnection) -> None:
     if not token and not _caller_consumer_tokens_configured():
         raise StarletteHTTPException(
             status_code=503,
-            detail=f"{_CALLER_TOKEN_VAR} is not configured, so this route is closed off a loopback bind",
+            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
         )
     header = conn.headers.get("authorization")
     ok_api = bool(token) and check_bearer(header, token)
@@ -1607,7 +1607,7 @@ async def _generate_audio(req: SynthesiseRequest, identity: dict | None = None, 
     Uses Base model if voice_clone_id is provided (voice cloning path).
     Uses CustomVoice model otherwise (predefined speaker + instruction path).
     ``identity``, when given, is filled with the model and weights that render it (see ``_generate_audio_leased``).
-    ``consumer`` is the caller's ECHO_CLONE_TOKENS name: an owned clone needs its owner's.
+    ``consumer`` is the caller's ARGUS_ECHO_CLONE_TOKENS name: an owned clone needs its owner's.
     """
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
@@ -1693,7 +1693,7 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str, consumer: st
     speaks ``text`` in the request's voice, or a JSONResponse for a request that
     can't be served. A clone's prompt is loaded here, so a bad ``voice_clone_id``
     is an error before ``/synthesise/stream`` sends its 200, and so is another consumer's clone (``consumer`` is the
-    caller's ECHO_CLONE_TOKENS name, None without one). The caller holds a lease.
+    caller's ARGUS_ECHO_CLONE_TOKENS name, None without one). The caller holds a lease.
 
     Uses the Base model for a ``voice_clone_id`` (voice cloning) and the
     CustomVoice model otherwise (built-in speaker + instruction; a ``voice_description`` steers a speaker the
@@ -2135,7 +2135,7 @@ def _clone_voice_lock(companion_id: str) -> asyncio.Lock:
 def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
-    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
+    recorded owner (made before owners were recorded, or under ARGUS_ECHO_CLONE_INSECURE) is open to every consumer, as is
     one with no meta.json. A corrupt one fails closed by raising ``RuntimeError`` (a 500, as on XTTS). Hold ``_clone_lock(companion_id)``, so the answer still holds when
     the caller acts on it."""
     from botocore.exceptions import ClientError
@@ -2161,14 +2161,13 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
 
 # ── Clone routes: named consumer tokens ──────────────────────────────────────
 # The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
-# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# token is one of ARGUS_ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
 # such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
 # token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
-# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# With no token configured the routes are closed (503) unless ARGUS_ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
 # local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
 # rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
 # checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
-_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
 _CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _CLONE_TOKEN_MIN_LEN = 16
 _clone_tokens_warned: set[str] = set()
@@ -2178,7 +2177,7 @@ def _clone_insecure() -> bool:
     # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
     # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
     # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
-    if os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() not in ("1", "true", "yes"):
+    if (CLONE_INSECURE.get() or "").lower() not in ("1", "true", "yes"):
         return False
     listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
     published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
@@ -2186,12 +2185,12 @@ def _clone_insecure() -> bool:
 
 
 def _clone_tokens() -> list[tuple[str, str]]:
-    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    """The usable ``(consumer, token)`` pairs of ARGUS_ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
     lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
     listed earlier; each is warned about once, by its position, never its content."""
     pairs: list[tuple[str, str]] = []
     taken: set[str] = set()
-    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    entries = [e for e in re.split(r"[\s,]+", CLONE_TOKENS.get() or "") if e]
     for number, entry in enumerate(entries, start=1):
         name, sep, token = entry.partition(":")
         problem = None
@@ -2202,7 +2201,7 @@ def _clone_tokens() -> list[tuple[str, str]]:
         if problem:
             if f"{number}:{problem}" not in _clone_tokens_warned:
                 _clone_tokens_warned.add(f"{number}:{problem}")
-                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+                logger.warning("clone_token_entry_skipped", variable=CLONE_TOKENS.name, entry=number, reason=problem)
             continue
         taken.add(token)
         pairs.append((name, token))
@@ -2210,7 +2209,7 @@ def _clone_tokens() -> list[tuple[str, str]]:
 
 
 async def _clone_consumer(conn: HTTPConnection) -> str | None:
-    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    """The consumer calling a clone route, or None when ARGUS_ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
     route = f"{conn.scope.get('method', '')} {conn.url.path}"
     tokens = _clone_tokens()
     if not tokens:
@@ -2218,7 +2217,7 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
             logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
             return None
         raise StarletteHTTPException(
-            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+            status_code=503, detail=f"{CLONE_TOKENS.name} is not configured, so this route is closed"
         )
     header = conn.headers.get("authorization")
     consumer = None
@@ -2236,19 +2235,19 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
 
 # ── end of the clone routes' guard ───────────────────────────────────────────
 
-# ── Clone consent: optional record id, required when ECHO_REQUIRE_CONSENT is set
+# ── Clone consent: optional record id, required when ARGUS_ECHO_REQUIRE_CONSENT is set
 # Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
 # record's id as the form field `consent_id` and stores it with the clone. Echo does not
-# look the record up. Default off, so existing clients keep working. ECHO_REQUIRE_CONSENT=1
+# look the record up. Default off, so existing clients keep working. ARGUS_ECHO_REQUIRE_CONSENT=1
 # (1, true or yes) refuses a clone that names none.
 
 _CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ECHO_REQUIRE_CONSENT is set"
+_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ARGUS_ECHO_REQUIRE_CONSENT is set"
 _CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
 
 
 def _require_consent() -> bool:
-    return os.environ.get("ECHO_REQUIRE_CONSENT", "").strip().lower() in ("1", "true", "yes")
+    return (REQUIRE_CONSENT.get() or "").lower() in ("1", "true", "yes")
 
 
 def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
@@ -2267,7 +2266,7 @@ def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
 
 
 def _bearer_consumer(header: str | None) -> str | None:
-    """The ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
+    """The ARGUS_ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
     Every token is compared, so the time taken doesn't say which one matched."""
     consumer = None
     for name, token in _clone_tokens():
