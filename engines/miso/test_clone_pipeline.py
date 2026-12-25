@@ -100,9 +100,10 @@ class QuickMetricsTest(unittest.TestCase):
         self.assertEqual(m["speech_seconds"], 0.0)
         self.assertEqual(m["raw_seconds"], 2.0)
 
-    def test_vad_failure_keeps_the_raw_length(self):
+    def test_vad_failure_leaves_speech_seconds_unmeasured(self):
         m = self._metrics({"side_effect": RuntimeError("vad broke")})
-        self.assertEqual(m["speech_seconds"], 2.0)
+        self.assertIsNone(m["speech_seconds"])
+        self.assertEqual(m["raw_seconds"], 2.0)
 
 
 class AnalyzeClipsTest(unittest.TestCase):
@@ -442,6 +443,10 @@ def _counting(handler):
 
 
 class ImportCloneTest(_LocalStorageCase):
+    def test_a_float_clip_count_is_kept(self):
+        out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, {"num_clips": 5.0}), "", "Voice", replace=True)
+        self.assertEqual((out["num_clips"], type(out["num_clips"])), (5, int))
+
     def test_non_object_meta_is_ignored(self):
         for meta in ("[1, 2]", '"text"', "7", "null"):
             out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, meta), "", "Voice", replace=True)
