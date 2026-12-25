@@ -53,7 +53,8 @@ def _language_codes(value: ast.AST) -> set[str]:
 
     A dict contributes its keys only: values are display names and are not split into tokens.
     A string is split only when it is the whitespace-delimited code list (the assignment itself,
-    or the receiver of ``.split()``). An element of a list, tuple or set is one code.
+    or the receiver of ``.split()``). An element of a list, tuple or set is one code; a display
+    name there is not a code and is dropped.
     """
     if isinstance(value, ast.Dict):
         codes: set[str] = set()
@@ -82,7 +83,8 @@ def _language_codes(value: ast.AST) -> set[str]:
         codes = set()
         for elt in value.elts:
             if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                codes.add(elt.value)
+                if not any(c.isspace() for c in elt.value):
+                    codes.add(elt.value)
             else:
                 codes |= _language_codes(elt)
         return codes
@@ -132,7 +134,7 @@ def test_the_language_list_scan_takes_dict_keys_and_splits_only_a_code_string() 
     flat = 'LANGUAGES = "en fr zh"\n'
     assert _assigned_languages(flat) == {"en", "fr", "zh"}
     listed = 'LANGUAGES = ["en", "Mandarin Chinese"]\n'
-    assert _assigned_languages(listed) == {"en", "Mandarin Chinese"}
+    assert _assigned_languages(listed) == {"en"}
 
 
 def _is_stt_url_name(name: str) -> bool:
