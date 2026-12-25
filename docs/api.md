@@ -540,13 +540,15 @@ in memory and posts it to `/transcribe`.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), 1 or 2 channels (averaged), at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz (open_audio refuses any other rate, 12 kHz say); or any other audio ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), read directly by `open_audio` when 1 or 2 channels (averaged) at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz; or any audio (including a WAV or FLAC `open_audio` refuses, such as 12 kHz) that ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...; `none` accepts `open_audio` WAV/FLAC only), resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
 The upload is read through argus-cortex's `read_upload`, so the byte cap (`STT_MAX_UPLOAD_MB`, default 50) holds
 first. WAV and FLAC then go through `open_audio`, which checks channels, rate and duration (`STT_MAX_SECONDS`,
-default 600) before a sample is decoded. Other formats go through ffmpeg exactly as on `/transcriptions` (below):
+default 600) before a sample is decoded; one `open_audio` refuses (a rate outside the list above, such as 12 kHz) goes
+to ffmpeg as well unless `STT_INPUT_FORMATS=none`. Other formats go through ffmpeg too, exactly as on `/transcriptions`
+(below):
 it reads only the audio (a pipe, or a private temp file for MP4/M4A), may use only a demuxer in `STT_INPUT_FORMATS`
 (`none`: WAV/FLAC only), and stops past `STT_MAX_SECONDS` (`413`). Undecodable audio is `400`. At most
 `STT_MAX_DECODES` requests (default 2, shared with `/transcriptions`) decode at once; the rest wait up to
@@ -570,7 +572,7 @@ is empty for silence. Times are seconds from the start of the clip.
 
 | Status | When |
 | --- | --- |
-| `400` | Not WAV or FLAC, unreadable, too many channels, a rate outside the list |
+| `400` | Undecodable audio, or a format not in `STT_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
 | `413` | Over the byte cap or the duration cap |
 | `422` | Unknown `language` |
 | `503` | Loading, out of GPU memory, or every transcription or decode slot busy for `STT_QUEUE_TIMEOUT_S` (default 30); with `Retry-After` |
@@ -637,7 +639,7 @@ reason; the reason is logged, never the resolved address.
 
 | Status | When |
 | --- | --- |
-| `400` | Neither field, bad base64, a refused `audio_url`, audio ffmpeg (or, for WAV/FLAC, `open_audio`) can't read |
+| `400` | Neither field, bad base64, a refused `audio_url`, undecodable audio, or a format not in `STT_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
 | `413` | Body, download, decoded bytes or duration over its cap |
 | `422` | Both fields, a body that isn't the JSON object above, or an unknown `language` |
 | `502` | `audio_url` could not be downloaded |
