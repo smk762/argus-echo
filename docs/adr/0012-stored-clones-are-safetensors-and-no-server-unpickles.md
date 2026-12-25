@@ -1,6 +1,6 @@
 ---
 status: proposed
-date: 2026-12-24
+date: 2026-12-23
 deciders: [smk762]
 supersedes: []
 superseded-by: []

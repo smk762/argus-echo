@@ -34,7 +34,7 @@ and in its front matter. Later records are written with the change that makes th
 | [0009](0009-keep-groks-daily-budget-across-a-restart.md) | Keep Grok's daily character budget across a restart | accepted | 2026-12-15 |
 | [0010](0010-open-clone-routes-with-echo-clone-insecure-only-on-loopback.md) | Open clone routes with `ECHO_CLONE_INSECURE` only on a loopback bind | accepted | 2026-12-15 |
 | [0011](0011-groks-synthesis-has-its-own-development-opt-out.md) | Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE` | proposed | 2026-12-17 |
-| [0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md) | Stored clones are `prompt.safetensors`, and no engine server unpickles a clone | proposed | 2026-12-24 |
-| [0013](0013-optional-caller-bearer-required-off-loopback.md) | An optional caller bearer, required when the bind is not loopback | proposed | 2026-12-23 |
+| [0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md) | Stored clones are `prompt.safetensors`, and no engine server unpickles a clone | proposed | 2026-12-23 |
+| [0013](0013-optional-caller-bearer-required-off-loopback.md) | An optional caller bearer, required when the bind is not loopback | proposed | 2026-12-24 |
 
 `0000-template.md` is cortex's template, not a decision; its link to ADR-0001 points at cortex's record.
