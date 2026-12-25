@@ -53,6 +53,9 @@ class _FakeXtts:
     def init_from_config(cls, config):
         return cls()
 
+    def _load_checkpoint(self, model_path):
+        raise NotImplementedError
+
     def load_checkpoint(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
         if "broken" in str(checkpoint_dir):
             raise RuntimeError("size mismatch for gpt.text_embedding.weight")
@@ -105,10 +108,11 @@ def coqui(monkeypatch, tmp_path, torch_calls):
         "TTS.tts.configs": types.ModuleType("TTS.tts.configs"),
         "TTS.tts.configs.xtts_config": types.SimpleNamespace(XttsConfig=XttsConfig),
         "TTS.tts.models": types.ModuleType("TTS.tts.models"),
-        "TTS.tts.models.xtts": types.SimpleNamespace(Xtts=_FakeXtts),
+        "TTS.tts.models.xtts": types.SimpleNamespace(Xtts=_FakeXtts, _legacy_safe_globals=contextlib.nullcontext),
         "TTS.utils": types.ModuleType("TTS.utils"),
         "TTS.utils.manage": types.SimpleNamespace(ModelManager=ModelManager),
     }
+    mods["TTS.tts.models"].xtts = mods["TTS.tts.models.xtts"]
     for name, mod in mods.items():
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setattr(xs, "CHECKPOINT_ROOT", str(root))
@@ -685,12 +689,13 @@ def test_a_load_does_not_rewrite_a_legacy_model_file(mgr, coqui, monkeypatch):
     """coqui-tts's own reader saves a legacy model.pth (the stock one) back over itself on the first load, which
     failed that load and left the container on weights other than the pinned ones."""
     original = (coqui.stock / "model.pth").read_bytes()
-    allowed, reads = [], []
+    allowed = []
 
-    def rewriting_reader(self, model_path):  # what coqui-tts 0.28 does
-        with open(model_path, "wb") as fh:
-            fh.write(b"converted")
-        return {}
+    def coqui_reader(self, model_path):  # what coqui-tts 0.28 does with a legacy file
+        if not allowed:
+            with open(model_path, "wb") as fh:
+                fh.write(b"converted")
+        return {"gpt.weight": 1}
 
     def load_checkpoint(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
         self.state = self._load_checkpoint(checkpoint_path or f"{checkpoint_dir}/model.pth")
@@ -701,22 +706,15 @@ def test_a_load_does_not_rewrite_a_legacy_model_file(mgr, coqui, monkeypatch):
         yield
         allowed.pop()
 
-    def torch_load(path, map_location=None, weights_only=None):
-        reads.append((bool(allowed), weights_only))
-        return {"model": {"gpt.weight": 1}, "config": object()}
-
-    monkeypatch.setattr(_FakeXtts, "_load_checkpoint", rewriting_reader, raising=False)
+    monkeypatch.setattr(_FakeXtts, "_load_checkpoint", coqui_reader)
     monkeypatch.setattr(_FakeXtts, "load_checkpoint", load_checkpoint)
-    coqui_xtts = types.SimpleNamespace(Xtts=_FakeXtts, _legacy_safe_globals=legacy_safe_globals)
-    monkeypatch.setitem(sys.modules, "TTS.tts.models.xtts", coqui_xtts)
-    monkeypatch.setattr(sys.modules["TTS.tts.models"], "xtts", coqui_xtts, raising=False)
-    monkeypatch.setattr(sys.modules["torch"], "load", torch_load, raising=False)
+    monkeypatch.setattr(sys.modules["TTS.tts.models.xtts"], "_legacy_safe_globals", legacy_safe_globals)
 
     mgr._load_to_cpu()
 
     assert (coqui.stock / "model.pth").read_bytes() == original
     assert mgr._model.state == {"gpt.weight": 1}
-    assert reads == [(True, True)]  # the legacy names allowed, and still weights_only
+    assert allowed == []  # only for the read
     files = {f["name"]: f["sha256"] for f in mgr.weights["files"]}
     assert files["model.pth"] == hashlib.sha256(original).hexdigest()
 

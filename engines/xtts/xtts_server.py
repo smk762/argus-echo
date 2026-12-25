@@ -295,18 +295,22 @@ def _resolve_checkpoint(name: str) -> Path:
     return path
 
 
-def _read_model_state(model_path) -> dict:
-    """``model.pth``'s state dict, read without writing the file.
+def _keep_model_file(model) -> None:
+    """Have coqui-tts read a legacy ``model.pth`` without writing it.
 
-    Stands in for coqui-tts's ``Xtts._load_checkpoint``, which rewrites a file that pickles its ``XttsConfig`` (the
-    stock XTTS-v2 ``model.pth`` does) in place on the first load. That replaced the pinned weights the image was built
-    with, and the load that did it then failed as "changed while they were being loaded"."""
-    import torch
+    ``Xtts._load_checkpoint`` reads the file with no legacy names allowed; when that is refused (the stock XTTS-v2
+    file pickles its ``XttsConfig``) it reads it again with them allowed and saves a converted copy over the original.
+    That replaced the pinned weights the image was built with, and the load that did it then failed as "changed while
+    they were being loaded". With the names allowed from the start, the first read succeeds and nothing is saved."""
     from TTS.tts.models import xtts as coqui_xtts
 
-    # The names a legacy file pickles are allowed for this read only; weights_only refuses everything else.
-    with coqui_xtts._legacy_safe_globals():
-        return torch.load(model_path, map_location="cpu", weights_only=True)["model"]
+    read = model._load_checkpoint
+
+    def read_only(model_path):
+        with coqui_xtts._legacy_safe_globals():
+            return read(model_path)
+
+    model._load_checkpoint = read_only
 
 
 def _weight_files(paths: dict[str, Path]) -> list[dict]:
@@ -653,7 +657,7 @@ class XTTSModelManager:
         config = XttsConfig()
         config.load_json(str(config_path))
         model = Xtts.init_from_config(config)
-        model._load_checkpoint = _read_model_state  # coqui's own may rewrite model.pth
+        _keep_model_file(model)
         model.load_checkpoint(
             config,
             checkpoint_dir=checkpoint_dir,
