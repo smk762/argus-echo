@@ -340,6 +340,20 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(custom.texts, [S1])
         self.assertEqual(mgr._in_use, 0)
 
+    async def test_logger_failure_before_stream_return_releases_the_lease(self):
+        custom = FakeCustom()
+        mgr = self._use(custom)
+        real_info = tts_server.logger.info
+
+        def broken_info(event, *args, **kwargs):
+            if event == "tts_stream_started":
+                raise OSError("broken log pipe")
+            return real_info(event, *args, **kwargs)
+
+        with mock.patch.object(tts_server.logger, "info", side_effect=broken_info), self.assertRaises(OSError):
+            await tts_server.synthesise_stream(tts_server.SynthesiseRequest(text=S1, speaker="ryan"))
+        self.assertEqual(mgr._in_use, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

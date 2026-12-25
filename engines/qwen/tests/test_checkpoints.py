@@ -5,6 +5,7 @@ on files in a temporary directory.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -432,6 +433,18 @@ class SeedTests(CheckpointTestCase):
         self.assertEqual(self.mgr._in_use, 0)  # the refused requests gave their leases back
         gate = tts_server._rng_gate
         self.assertEqual((gate._shared, gate._exclusive, gate._waiting), (0, False, 0))
+
+    def test_rng_busy_does_not_echo_exception_text_to_client(self):
+        @contextlib.contextmanager
+        def busy_gate(_timeout=None):
+            raise tts_server.RngBusy("internal-waiter-detail-secret")
+            yield
+
+        with mock.patch.object(tts_server._rng_gate, "shared", side_effect=busy_gate):
+            r = self.client.post("/synthesise", json={"text": "hello there", "speaker": "ryan"})
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["error"], "busy: sampler in use")
+        self.assertNotIn("internal-waiter-detail-secret", r.text)
 
     def test_a_seeded_wait_that_times_out_lets_unseeded_ones_go(self):
         gate = tts_server._RngGate()

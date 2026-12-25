@@ -1663,7 +1663,9 @@ def _generation_error(exc: Exception, request_id: str) -> JSONResponse:
     if isinstance(exc, RngBusy):
         logger.warning("tts_rng_busy", request_id=request_id, reason=str(exc))
         return JSONResponse(
-            status_code=503, content={"error": f"busy: {exc}", "request_id": request_id}, headers={"Retry-After": "5"}
+            status_code=503,
+            content={"error": "busy: sampler in use", "request_id": request_id},
+            headers={"Retry-After": "5"},
         )
     # torch.cuda.OutOfMemoryError is a RuntimeError saying "CUDA out of memory". Any other CUDA error (a device-side
     # assert, an illegal access) is not transient: it goes to the 500 below, not a retryable 503.
@@ -2098,8 +2100,8 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
                 "X-Echo-Renderer": "local",
             },
         )
-        handed_off = True
         logger.info("tts_stream_started", request_id=request_id, sentences=len(sentences), language=req.language)
+        handed_off = True
         return response
     finally:
         if not handed_off:
@@ -3308,7 +3310,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
             if "out of memory" in err:
                 gpu_info = _gpu_memory_info()
                 logger.error("tts_analyze_gpu_oom", error=str(exc), gpu=gpu_info)
-                return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})
+                return JSONResponse(status_code=503, content={"error": "GPU OOM"})
             raise
 
 
