@@ -23,9 +23,9 @@ def parse_manifest(text: str) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) != 2 or len(parts[0]) != 64 or any(c not in "0123456789abcdef" for c in parts[0]):
+        if len(parts) != 2 or len(parts[0]) != 64 or any(c not in "0123456789abcdefABCDEF" for c in parts[0]):
             raise ValueError(f"manifest line {lineno} is not '<sha256> <filename>': {raw!r}")
-        digest, name = parts
+        digest, name = parts[0].lower(), parts[1]
         if name != Path(name).name or name.startswith("."):
             raise ValueError(f"manifest line {lineno} names a path, not a file: {name}")
         if name in pinned:
@@ -55,8 +55,9 @@ def verify(root: Path, pinned: dict[str, str]) -> list[str]:
             errors.append(f"{name}: found {len(matches)} times under {root}")
             continue
         actual = sha256_file(matches[0])
-        if actual != digest:
-            errors.append(f"{name}: sha256 {actual} != pinned {digest}")
+        expected = digest.strip().lower()
+        if actual != expected:
+            errors.append(f"{name}: sha256 {actual} != pinned {expected}")
     return errors
 
 

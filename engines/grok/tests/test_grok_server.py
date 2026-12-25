@@ -128,12 +128,17 @@ def test_health_lists_xais_languages_and_the_fields_grok_honours(xai, client):
 
 
 def test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch):
-    monkeypatch.delenv("XAI_API_KEY")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     r = client.get("/health")
     assert r.status_code == 200
     body = r.json()
     assert (body["status"], body["model_state"], body["error"]) == ("degraded", "error", "XAI_API_KEY is not set")
     assert body["checks"]["api_key"]["ok"] is False
+
+
+def test_health_without_a_key_when_the_variable_is_already_absent(xai, client, monkeypatch):
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch)
 
 
 # ── synthesis ──
@@ -250,7 +255,7 @@ def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
 
 
 def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
-    monkeypatch.delenv("XAI_API_KEY")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     for path in ("/synthesise", "/synthesise/stream"):
         r = client.post(path, json={"text": "hi"})
         assert r.status_code == 503 and "XAI_API_KEY" in r.json()["error"]
@@ -361,7 +366,7 @@ def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai,
     xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
     for path in ("/synthesise", "/synthesise/stream"):
         assert client.post(path, json={"text": "abcdefgh"}).status_code == 503
-    monkeypatch.delenv("XAI_API_KEY")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     assert client.post("/synthesise", json={"text": "abcdefgh"}).status_code == 503
     monkeypatch.setenv("XAI_API_KEY", KEY)
     assert gs._spent_today() == 0  # nothing rendered, nothing counted

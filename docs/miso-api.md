@@ -62,7 +62,7 @@ Request (`application/json`):
 | `context` | array | `null` | Previous utterances for continuity, oldest first. See [Context](#context) |
 | `seed` | integer | `null` | `0` to `4294967295`. Seeds the sampler before generation (python, numpy, torch CPU and CUDA). Without a clone it also fixes the otherwise random voice. See [api.md](api.md#reproducibility) |
 | `language` | string | `"en"` | `en`, or a region of it (`en-US`, `en_GB`). Anything else is `422`: Miso speaks English only |
-| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; a stream is a separate sampling run and is stretched chunk by chunk, so its concatenation is not the same as `/synthesise`'s audio. `1.0` leaves it untouched |
+| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; a stream is stretched chunk by chunk, which gives the same samples as stretching the whole clip, but it is a separate sampling run, so its concatenation is not the same as `/synthesise`'s audio. `1.0` leaves it untouched |
 | `voice_description`, `instruction`, `emotion` | — | — | Accepted for XTTS compatibility and ignored |
 
 Response `200`:
@@ -277,9 +277,13 @@ Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref
 
 ## GET /clones/{companion_id}/download
 
+Requires `Authorization: Bearer` with a named consumer's token from `ECHO_CLONE_TOKENS` (`401` without one;
+`503` while no clone tokens are configured, unless `ECHO_CLONE_INSECURE=1` on a loopback bind; see
+[Admin](#admin)). Only a clone's recorded owner may download it ([owners](api.md#clone-owners)).
+
 Response `200`: `application/zip` named `<companion_id>.zip`, holding
-`prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist.
-`422` for a clone an older version stored that hasn't been
+`prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist or is owned by another
+consumer. `422` for a clone an older version stored that hasn't been
 [migrated](voice-cloning.md#migrate-stored-clones).
 
 The clone archive format:
