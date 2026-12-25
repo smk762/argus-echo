@@ -1354,9 +1354,10 @@ def _gpu_memory_info() -> dict | None:
         import torch
 
         if torch.cuda.is_available():
-            allocated = torch.cuda.memory_allocated() / 1024**2
-            reserved = torch.cuda.memory_reserved() / 1024**2
-            total = torch.cuda.get_device_properties(0).total_memory / 1024**2
+            dev = torch.cuda.current_device()
+            allocated = torch.cuda.memory_allocated(dev) / 1024**2
+            reserved = torch.cuda.memory_reserved(dev) / 1024**2
+            total = torch.cuda.get_device_properties(dev).total_memory / 1024**2
             return {
                 "allocated_mb": round(allocated, 1),
                 "reserved_mb": round(reserved, 1),
@@ -1509,7 +1510,10 @@ class _UploadBodyCap:
         if cap_for is None or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         cap = cap_for()
-        raw = dict(scope["headers"]).get(b"content-length")
+        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
+        if len(lengths) > 1:
+            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+        raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():

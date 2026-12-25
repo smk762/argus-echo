@@ -16,7 +16,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
@@ -352,6 +354,15 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(tts_server.logger, "info", side_effect=broken_info), self.assertRaises(OSError):
             await tts_server.synthesise_stream(tts_server.SynthesiseRequest(text=S1, speaker="ryan"))
+        self.assertEqual(mgr._in_use, 0)
+
+    async def test_a_failing_start_log_releases_the_lease(self):
+        mgr = self._use(FakeCustom())
+        with (
+            mock.patch.object(tts_server.logger, "info", side_effect=RuntimeError("log handler failed")),
+            self.assertRaises(RuntimeError),
+        ):
+            await _post({"text": TEXT, "speaker": "ryan"}, Collector(), asyncio.Event())
         self.assertEqual(mgr._in_use, 0)
 
 

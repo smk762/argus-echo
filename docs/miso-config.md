@@ -11,7 +11,7 @@ unless the name ends in `_MS`.
 | --- | --- | --- |
 | `MISO_MODEL` | `MisoLabs/MisoTTS` | Hugging Face repo id or local path passed to `load_miso_8b` |
 | `MISO_DEVICE` | `cuda` | `cuda` (or `cuda:N`) or `cpu` |
-| `MISO_PORT` | `8034` standalone, `8140` under compose (see below) | Standalone: listen port when started with `python miso_server.py`, also used in the fallback `audio_url`. Under compose: the host port published for the container's `8031` |
+| `MISO_PORT` | `8034` standalone, `8140` under compose (see below) | Standalone: listen port when started with `python miso_server.py`, also used in the fallback `audio_url`. Under compose: the host port published for the container's `8031`. The container itself sets `MISO_PORT=8031`, so a fallback `audio_url` built inside the container names `8031`, not the published host port; compose sets `MISO_PUBLIC_URL` so clients get `http://localhost:<published>` |
 | `MISO_PRELOAD` | `0` | `1` loads the model at startup; otherwise the first request loads it |
 
 `MISO_PORT` means two different things by mode, so the defaults differ:
@@ -34,6 +34,7 @@ under compose, whatever `ECHO_BIND` is: set `ARGUS_ADMIN_TOKEN` there.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `MISO_TTS_TOKENIZER` | `unsloth/Llama-3.2-1B` | Hugging Face repo for the Llama 3.2 text tokenizer. The default is an ungated mirror; `meta-llama/Llama-3.2-1B` works if you have access |
+| `MISO_TTS_TOKENIZER_REVISION` | `9535bd9b1d1dea6acafbdc4813b728796aeb28da` | Hub commit for the default tokenizer. Override together with `MISO_TTS_TOKENIZER` when you point at another repo |
 | `HF_HUB_ETAG_TIMEOUT`, `HF_HUB_DOWNLOAD_TIMEOUT` | `60` | Hugging Face Hub timeouts; set only if not already set |
 
 The Hugging Face library's own variables (`HF_TOKEN`, `HF_HOME`) apply as usual.
@@ -149,7 +150,7 @@ One generation holds the GPU at a time.
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
 | `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
-| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty, a server listening on loopback (`UVICORN_HOST` unset or a loopback address) uses that address; any other uses the IP its hostname resolves to |
+| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty, a server bound to a specific address uses that address; a wildcard bind uses the IP its hostname resolves to, unless that IP is loopback (Debian's `127.0.1.1`), in which case it falls back to `127.0.0.1` |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
 default to a MinIO on `localhost`, which suits a quick local test only. The

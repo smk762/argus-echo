@@ -429,14 +429,17 @@ def _default_public_url() -> str:
     if explicit:
         return explicit
     host = os.getenv("MISO_PUBLIC_HOST", "").strip()
-    if not host and is_loopback_host(_bind_host()):
-        # The hostname's address (a LAN one, or Debian's 127.0.1.1) isn't one this server answers on.
-        host = f"[{_bind_host()}]" if ":" in _bind_host() else _bind_host()
+    bind = _bind_host()
+    if not host and bind not in ("", "0.0.0.0", "::"):
+        # A specific bind is the address this server answers on; the hostname may be another interface.
+        host = f"[{bind}]" if ":" in bind else bind
     if not host:
         try:
-            host = socket.gethostbyname(socket.gethostname())
+            resolved = socket.gethostbyname(socket.gethostname())
         except Exception:
-            host = "127.0.0.1"
+            resolved = ""
+        # Debian's 127.0.1.1 (and any other loopback) is unreachable for a wildcard bind.
+        host = resolved if resolved and not is_loopback_host(resolved) else "127.0.0.1"
     return f"http://{host}:{PORT}"
 
 
@@ -1096,10 +1099,11 @@ def _gpu_memory_info() -> dict | None:
         import torch
 
         if torch.cuda.is_available():
+            dev = torch.cuda.current_device()
             return {
-                "allocated_mb": round(torch.cuda.memory_allocated() / 1024**2, 1),
-                "reserved_mb": round(torch.cuda.memory_reserved() / 1024**2, 1),
-                "total_mb": round(torch.cuda.get_device_properties(0).total_memory / 1024**2, 1),
+                "allocated_mb": round(torch.cuda.memory_allocated(dev) / 1024**2, 1),
+                "reserved_mb": round(torch.cuda.memory_reserved(dev) / 1024**2, 1),
+                "total_mb": round(torch.cuda.get_device_properties(dev).total_memory / 1024**2, 1),
             }
     return None
 
@@ -1180,7 +1184,7 @@ def _load_clone(clone_id: str):
         raise ValueError(f"Voice clone not found: {clone_id}") from exc
     try:
         prompt = _prompt_from_safetensors(raw)
-    except ValueError as exc:
+    except Exception as exc:
         raise ValueError(f"Voice clone is malformed: {clone_id} ({exc})") from exc
 
     with _clone_cache_lock:
@@ -2184,7 +2188,10 @@ class _UploadBodyCap:
         if cap_for is None or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         cap = cap_for()
-        raw = dict(scope["headers"]).get(b"content-length")
+        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
+        if len(lengths) > 1:
+            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+        raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():
@@ -3312,8 +3319,9 @@ async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_
     try:
         removed = await asyncio.to_thread(_delete_clone, companion_id, consumer)
     except Exception as exc:
-        logger.error("clone_delete_error", companion_id=companion_id, error=str(exc))
-        return JSONResponse(status_code=500, content={"error": f"Failed to delete clone: {exc}"})
+        request_id = uuid.uuid4().hex[:12]
+        logger.error("clone_delete_error", request_id=request_id, companion_id=companion_id, error=str(exc))
+        return JSONResponse(status_code=500, content={"error": "Failed to delete clone", "request_id": request_id})
     if not removed:
         return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
     return {"status": "deleted", "companion_id": companion_id}

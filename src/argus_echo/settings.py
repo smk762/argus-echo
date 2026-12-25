@@ -13,7 +13,7 @@ an engine, and clone consent (the "Access" section). ``MISO_*``, ``XTTS_*``, ``Q
 
 * third-party names (``HF_*``, ``S3_*``, ``XAI_API_KEY``, ``NVIDIA_VISIBLE_DEVICES``, ``COMPOSE_*``);
 * cortex's (``ARGUS_ADMIN_TOKEN``, ``ARGUS_GPU_*``, ``ARGUS_PLAIN_HTTP_KEY_HOSTS``);
-* what only compose reads (``ECHO_BIND``, ``ECHO_TAG``, ``ECHO_GPU_TENANT``, the ports, ``ARGUS_SUITE_DIR``).
+* what only compose reads (``ECHO_BIND``, ``WYOMING_BIND``, ``ECHO_TAG``, ``ECHO_GPU_TENANT``, the ports, ``ARGUS_SUITE_DIR``).
 """
 
 from __future__ import annotations
@@ -78,10 +78,17 @@ _COMPOSE_SETTINGS = (
     ),
     Setting(
         "ECHO_BIND",
-        "Every port is published as ECHO_BIND:<port>. 127.0.0.1 keeps the engines on this machine; 0.0.0.0 or a LAN\n"
+        "Engine ports are published as ECHO_BIND:<port>. 127.0.0.1 keeps the engines on this machine; 0.0.0.0 or a LAN\n"
         "address serves other machines, and then synthesis and STT need ARGUS_ECHO_API_TOKEN (or, on Miso/XTTS/Qwen, a\n"
-        "consumer's ARGUS_ECHO_CLONE_TOKENS bearer). GET /clones and the Wyoming bridges are never authenticated, so\n"
-        "reach an engine from another machine through an https front, never plain http. See docs/api.md#security.",
+        "consumer's ARGUS_ECHO_CLONE_TOKENS bearer). GET /clones is never authenticated, so reach an engine from another\n"
+        "machine through an https front, never plain http. See docs/api.md#security.",
+        default="127.0.0.1",
+        section=_COMPOSE,
+    ),
+    Setting(
+        "WYOMING_BIND",
+        "Wyoming ports publish on WYOMING_BIND:<port>, not ECHO_BIND: widening ECHO_BIND must not expose an\n"
+        "unauthenticated bridge that can spend a clone or caller token. 127.0.0.1 keeps the bridges on this machine.",
         default="127.0.0.1",
         section=_COMPOSE,
     ),
@@ -249,6 +256,12 @@ _MISO_SETTINGS = (
     ),
     Setting("MISO_MODEL", "Hugging Face repo or path of the model.", default="MisoLabs/MisoTTS", section=_MISO),
     Setting("MISO_TTS_TOKENIZER", "The text tokenizer's repo.", default="unsloth/Llama-3.2-1B", section=_MISO),
+    Setting(
+        "MISO_TTS_TOKENIZER_REVISION",
+        "Hub commit for the default tokenizer. Override together with MISO_TTS_TOKENIZER when you point at another repo.",
+        default="9535bd9b1d1dea6acafbdc4813b728796aeb28da",
+        section=_MISO,
+    ),
     Setting("MISO_PRELOAD", "1 loads the model at startup.", default="0", section=_MISO),
     Setting(
         "MISO_STORAGE_BACKEND",
@@ -355,8 +368,8 @@ _QWEN_SETTINGS = (
 # ── Wyoming bridges ──────────────────────────────────────────────────
 _OWNED = (
     "An owned clone speaks only for its owner, so a bridge that offers one needs the owner's ARGUS_ECHO_CLONE_TOKENS\n"
-    "token here. Unset: ARGUS_ECHO_API_TOKEN. Wyoming has no authentication: whoever reaches a bridge that holds a\n"
-    "token can speak in that consumer's clones."
+    "token here. Unset: no token is sent. Compose does not fall back to ARGUS_ECHO_API_TOKEN. Wyoming has no\n"
+    "authentication: whoever reaches a bridge that holds a token can speak in that consumer's clones."
 )
 _WYOMING_SETTINGS = (
     _engine_url("WYOMING_XTTS_ENGINE_URL", "http://xtts:8031", "ARGUS_XTTS_URL"),
@@ -395,6 +408,11 @@ _WYOMING_SETTINGS = (
         section=_WYOMING,
     ),
     Setting("WYOMING_WHISPER_TIMEOUT", "Seconds to wait for a transcript.", default="120", section=_WYOMING),
+    _bridge_token(
+        "WHISPER",
+        "Optional bearer the ASR bridge sends to whisper. Unset: no token is sent. Compose does not fall back to\n"
+        "ARGUS_ECHO_API_TOKEN.",
+    ),
     _bridge_plain_http("WHISPER", "whisper:8031"),
 )
 

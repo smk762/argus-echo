@@ -300,6 +300,8 @@ def test_bad_requests_are_refused_before_xai(xai, client, monkeypatch):
         ("es", "es-ES"),
         ("zh-CN", "zh"),
         ("auto", "auto"),
+        ("   ", "en"),
+        ("", "en"),
     ],
 )
 def test_languages_map_onto_xais_codes(raw, code):
@@ -651,6 +653,8 @@ def test_upstream_errors_map_to_contract_answers(xai, client, status, headers, e
         r = client.post(path, json={"text": "hi"})
         assert r.status_code == expected
         assert r.headers.get("retry-after") == retry
+        assert "API key" not in r.text
+        assert "nope" not in r.text
 
 
 def test_the_key_is_never_logged_or_returned(xai, client, capsys):
