@@ -56,18 +56,56 @@ class FakeWrapper:
         self.device = "cuda:0"
 
 
-def _manager(gpu: float, cpu: float) -> TTSModelManager:
+def _manager(gpu: float, cpu: float, managers: list | None = None) -> TTSModelManager:
     mgr = TTSModelManager()
     mgr.keep_alive_gpu = gpu
     mgr.keep_alive_cpu = cpu
     mgr._base_model = FakeWrapper()
     mgr._custom_model = FakeWrapper()
     mgr._state = ModelState.GPU
+    if managers is not None:
+        managers.append(mgr)
     return mgr
 
 
 async def _spin(seconds: float = 0.05) -> None:
     await asyncio.sleep(seconds)
+
+
+class _IdleClock:
+    """Fake timing for the manager's idle stages: its keep-alive waits never elapse by themselves.
+
+    ``_eviction_loop`` sleeps on ``asyncio.sleep`` for its GPU and CPU keep-alive stages, so
+    replacing that sleep makes ``release`` the only way a stage ends: the state asserted before
+    each release cannot be raced by a wall-clock slip.
+    """
+
+    def __init__(self):
+        self._gated = []  # managers whose keep-alive waits are held
+        self._parked = {}  # manager -> the future its eviction loop is waiting on
+        self._real_sleep = tts_server.asyncio.sleep
+
+    def install(self, case: "unittest.IsolatedAsyncioTestCase", mgr: TTSModelManager) -> None:
+        """Gate *mgr*'s keep-alive waits; undone by the case's cleanups."""
+        self._gated.append(mgr)
+        patcher = mock.patch.object(tts_server.asyncio, "sleep", new=self._sleep)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+    def _sleep(self, delay, result=None):
+        current = asyncio.current_task()
+        for mgr in self._gated:
+            if mgr._evict_task is current:
+                wait = asyncio.get_running_loop().create_future()
+                self._parked[mgr] = wait
+                return wait
+        return self._real_sleep(delay, result=result)
+
+    async def release(self, mgr: TTSModelManager, *conditions) -> None:
+        """Let *mgr* past one keep-alive stage, then wait for *conditions* to hold."""
+        await _until(lambda: mgr in self._parked and not self._parked[mgr].done())
+        self._parked.pop(mgr).set_result(None)
+        await _until(lambda: all(c() for c in conditions))
 
 
 def _blocking_load(mgr: TTSModelManager, fail: bool = False):
@@ -97,8 +135,24 @@ async def _until(cond, timeout: float = 2.0) -> None:
         await asyncio.sleep(0.01)
 
 
+class _AsyncManagerTests(unittest.IsolatedAsyncioTestCase):
+    """Cancels the eviction timers of every manager a test built, so they can't outlive it."""
+
+    managers: list
+
+    def setUp(self):
+        self.managers = []
+
+    async def asyncTearDown(self):
+        tasks = [m._evict_task for m in self.managers if m._evict_task is not None and not m._evict_task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
-class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
+class LoadCancelTests(_AsyncManagerTests):
     """A caller cancelled during the first load must not strand the manager in LOADING."""
 
     async def _cancel_mid_load(self, mgr, started):
@@ -174,9 +228,9 @@ class LoadCancelTests(unittest.IsolatedAsyncioTestCase):
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
-class LeaseTests(unittest.IsolatedAsyncioTestCase):
+class LeaseTests(_AsyncManagerTests):
     async def test_immediate_keep_alive_does_not_demote_mid_generation(self):
-        mgr = _manager(gpu=0, cpu=0)
+        mgr = _manager(gpu=0, cpu=0, managers=self.managers)
         base = mgr.base_model
         async with mgr.use():
             await _spin()
@@ -188,7 +242,7 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([str(d) for d in base.model.moves], ["cpu"])
 
     async def test_unload_and_demote_wait_for_generation(self):
-        mgr = _manager(gpu=-1, cpu=-1)
+        mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)
         async with mgr.use():
             demote = asyncio.create_task(mgr.demote_to_cpu())
             await _spin()
@@ -207,65 +261,71 @@ class LeaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mgr.state, ModelState.UNLOADED)
 
     async def test_last_used_updated_on_release_and_timer_starts_then(self):
-        mgr = _manager(gpu=0.05, cpu=-1)
+        clock = _IdleClock()
+        mgr = _manager(gpu=0.05, cpu=-1, managers=self.managers)
         async with mgr.use():
             await _spin(0.1)
             started = mgr._last_used
         self.assertGreater(mgr._last_used, started)
+        clock.install(self, mgr)  # the keep-alive wait now only passes when released
         await _spin(0.02)
         self.assertEqual(mgr.state, ModelState.GPU)
-        await _spin(0.08)
-        self.assertEqual(mgr.state, ModelState.CPU)
+        await clock.release(mgr, lambda: mgr.state == ModelState.CPU)
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
-class KeepAliveTests(unittest.IsolatedAsyncioTestCase):
+class KeepAliveTests(_AsyncManagerTests):
     async def test_gpu_forever_never_unloads(self):
         for cpu in (0, 0.01):
-            mgr = _manager(gpu=-1, cpu=cpu)
+            mgr = _manager(gpu=-1, cpu=cpu, managers=self.managers)
             await mgr.ensure_gpu()
             await _spin()
             self.assertEqual(mgr.state, ModelState.GPU, f"cpu={cpu}")
             self.assertIsNotNone(mgr.base_model)
 
     async def test_cpu_stage_after_demotion(self):
-        mgr = _manager(gpu=0.03, cpu=0.05)
+        clock = _IdleClock()
+        mgr = _manager(gpu=0.03, cpu=0.05, managers=self.managers)
         async with mgr.use():
             pass
-        await _spin(0.05)
+        clock.install(self, mgr)  # no wall-clock slack: each stage waits for its release
+        await _spin(0.02)
+        self.assertEqual(mgr.state, ModelState.GPU)
+        await clock.release(mgr, lambda: mgr.state == ModelState.CPU)
+        await _spin(0.02)
         self.assertEqual(mgr.state, ModelState.CPU)
-        await _spin(0.06)
-        self.assertEqual(mgr.state, ModelState.UNLOADED)
+        await clock.release(mgr, lambda: mgr.state == ModelState.UNLOADED)
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
-class EvictCpuStageTests(unittest.IsolatedAsyncioTestCase):
+class EvictCpuStageTests(_AsyncManagerTests):
     """#52: /admin/evict starts the CPU stage, even with the GPU keep-alive pinned."""
 
     async def test_evict_with_gpu_pinned_unloads_after_cpu_keep_alive(self):
-        mgr = _manager(gpu=-1, cpu=0.05)
+        clock = _IdleClock()
+        mgr = _manager(gpu=-1, cpu=0.05, managers=self.managers)
         await mgr.demote_to_cpu()
         self.assertEqual(mgr.state, ModelState.CPU)
+        clock.install(self, mgr)
         await _spin(0.02)
         self.assertEqual(mgr.state, ModelState.CPU)
-        await _spin(0.08)
-        self.assertEqual(mgr.state, ModelState.UNLOADED)
+        await clock.release(mgr, lambda: mgr.state == ModelState.UNLOADED)
 
     async def test_evict_with_zero_cpu_keep_alive_unloads_at_once(self):
-        mgr = _manager(gpu=120, cpu=0)
+        mgr = _manager(gpu=120, cpu=0, managers=self.managers)
         await mgr.demote_to_cpu()
         await _spin(0.02)
         self.assertEqual(mgr.state, ModelState.UNLOADED)
 
     async def test_evict_with_negative_cpu_keep_alive_stays_on_cpu(self):
-        mgr = _manager(gpu=-1, cpu=-1)
+        mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)
         await mgr.demote_to_cpu()
         await _spin()
         self.assertEqual(mgr.state, ModelState.CPU)
         self.assertIsNotNone(mgr.base_model)
 
     async def test_use_during_the_cpu_stage_cancels_the_unload(self):
-        mgr = _manager(gpu=-1, cpu=0.05)
+        mgr = _manager(gpu=-1, cpu=0.05, managers=self.managers)
         await mgr.demote_to_cpu()
         async with mgr.use():
             await _spin(0.08)
@@ -274,7 +334,7 @@ class EvictCpuStageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mgr.state, ModelState.GPU)
 
     async def test_evict_when_not_on_gpu_arms_nothing(self):
-        mgr = _manager(gpu=-1, cpu=0)
+        mgr = _manager(gpu=-1, cpu=0, managers=self.managers)
         mgr._state = ModelState.UNLOADED
         await mgr.demote_to_cpu()
         self.assertIsNone(mgr._evict_task)
@@ -297,11 +357,11 @@ def _blocking_move(mgr: TTSModelManager):
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
-class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
+class MoveCancelTests(_AsyncManagerTests):
     """202b6e1e0f: a caller cancelled mid-move must not leave _state naming the old device."""
 
     async def test_cancelled_demote_still_lands_on_cpu(self):
-        mgr = _manager(gpu=-1, cpu=-1)
+        mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)
         started, release = _blocking_move(mgr)
         t = asyncio.create_task(mgr.demote_to_cpu())
         await _until(started.is_set)
@@ -313,7 +373,7 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
         await _until(lambda: mgr.state == ModelState.CPU)
 
     async def test_cancelled_promote_still_lands_on_gpu(self):
-        mgr = _manager(gpu=-1, cpu=-1)
+        mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)
         mgr._move_to_device("cpu")
         mgr._state = ModelState.CPU
         started, release = _blocking_move(mgr)
@@ -332,7 +392,7 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
         await _until(lambda: mgr.state == ModelState.GPU)
 
     async def test_request_after_cancelled_demote_promotes_again(self):
-        mgr = _manager(gpu=-1, cpu=-1)
+        mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)
         started, release = _blocking_move(mgr)
         t = asyncio.create_task(mgr.demote_to_cpu())
         await _until(started.is_set)
@@ -346,7 +406,7 @@ class MoveCancelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(mgr.base_model.model.device), "cuda:0")
 
     async def test_cancelled_demote_still_runs_the_cpu_stage(self):
-        mgr = _manager(gpu=-1, cpu=0.05)
+        mgr = _manager(gpu=-1, cpu=0.05, managers=self.managers)
         started, release = _blocking_move(mgr)
         t = asyncio.create_task(mgr.demote_to_cpu())
         await _until(started.is_set)
@@ -600,11 +660,12 @@ class S3CredentialTests(unittest.TestCase):
 
 
 @mock.patch.object(tts_server, "DEVICE", "cuda:0")
-class FailedTransitionTests(unittest.IsolatedAsyncioTestCase):
+class FailedTransitionTests(_AsyncManagerTests):
     """A load or move that fails part-way must not leave weights resident."""
 
     async def test_partial_load_failure_frees_the_base_model(self):
         mgr = TTSModelManager()
+        self.managers.append(mgr)
         mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, -1
         seen_on_entry = []
 
@@ -628,7 +689,7 @@ class FailedTransitionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_on_entry, [None, None])  # the retry did not load beside an old copy
 
     async def test_failed_promotion_frees_the_models(self):
-        mgr = _manager(gpu=-1, cpu=-1)
+        mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)
         mgr._state = ModelState.CPU
 
         def move(device):
@@ -645,7 +706,7 @@ class FailedTransitionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(mgr.is_ready)
 
     async def test_failed_idle_demotion_is_logged_and_frees_the_models(self):
-        mgr = _manager(gpu=0.01, cpu=-1)
+        mgr = _manager(gpu=0.01, cpu=-1, managers=self.managers)
 
         def move(device):
             raise RuntimeError("cannot allocate memory")
