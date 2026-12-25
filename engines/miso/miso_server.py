@@ -1080,6 +1080,7 @@ class MisoModelManager:
 
 _mgr = MisoModelManager()
 _clone_cache: OrderedDict = OrderedDict()
+_clone_cache_lock = threading.Lock()
 # Held across a stored clone's owner check and writes (the prompt, meta.json, cache entry), so a create, import or
 # delete of one id can't act on an owner another request has just changed. Striped by id: a fixed number of locks,
 # and unrelated ids rarely wait.
@@ -1161,9 +1162,11 @@ def _clone_stored(clone_key: str) -> bool:
 def _load_clone(clone_id: str):
     """Load a stored Miso clone {ref_audio, ref_text, speaker} by its key."""
     key = _clone_prompt_key(clone_id)
-    if key in _clone_cache:
-        _clone_cache.move_to_end(key)
-        return _clone_cache[key]
+    with _clone_cache_lock:
+        cached = _clone_cache.get(key)
+        if cached is not None:
+            _clone_cache.move_to_end(key)
+            return cached
 
     try:
         raw = _storage.get(_prompt_object(key))
@@ -1180,9 +1183,11 @@ def _load_clone(clone_id: str):
     except ValueError as exc:
         raise ValueError(f"Voice clone is malformed: {clone_id} ({exc})") from exc
 
-    _clone_cache[key] = prompt
-    if len(_clone_cache) > _CLONE_CACHE_MAX:
-        _clone_cache.popitem(last=False)
+    with _clone_cache_lock:
+        _clone_cache[key] = prompt
+        _clone_cache.move_to_end(key)
+        while len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
     return prompt
 
 
@@ -1317,7 +1322,8 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
     try:
         _storage.put(_prompt_object(s3_key), prompt_bytes, "application/octet-stream")
     except Exception:
-        _clone_cache.pop(s3_key, None)
+        with _clone_cache_lock:
+            _clone_cache.pop(s3_key, None)
         try:
             if prev_meta is not None:
                 _storage.put(meta_key, prev_meta, "application/json")
@@ -1332,10 +1338,11 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
             )
         raise
 
-    _clone_cache[s3_key] = prompt
-    _clone_cache.move_to_end(s3_key)
-    if len(_clone_cache) > _CLONE_CACHE_MAX:
-        _clone_cache.popitem(last=False)
+    with _clone_cache_lock:
+        _clone_cache[s3_key] = prompt
+        _clone_cache.move_to_end(s3_key)
+        while len(_clone_cache) > _CLONE_CACHE_MAX:
+            _clone_cache.popitem(last=False)
 
 
 # ── Length budget (#3) ───────────────────────────────────────────────────────
@@ -3288,9 +3295,10 @@ def _delete_clone_objects(cid: str) -> bool:
             except Exception as exc:
                 failed.append(f"{key}: {exc}")
     finally:
-        for key in keys:
-            _clone_cache.pop(key, None)
-        _clone_cache.pop(prompt_key, None)
+        with _clone_cache_lock:
+            for key in keys:
+                _clone_cache.pop(key, None)
+            _clone_cache.pop(prompt_key, None)
     if failed:
         logger.error("clone_delete_partial", companion_id=cid, deleted=removed, failed=failed)
         raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")

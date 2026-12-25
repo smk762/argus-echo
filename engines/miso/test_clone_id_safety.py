@@ -5,7 +5,9 @@ import asyncio
 import json
 import pickle
 import tempfile
+import threading
 import unittest
+from collections import OrderedDict
 from unittest import mock
 
 import torch
@@ -160,6 +162,58 @@ class CloneIdSafetyTest(unittest.TestCase):
         self.assertEqual(srv._resolve_clone_companion_id("old"), "old")
         self.assertTrue(srv._delete_clone("old"))
         self.assertEqual(self.storage.list_keys("voice_clones/old/"), [])
+
+    def test_concurrent_load_clone_eviction_is_serialized(self):
+        armed = threading.Event()
+        entered_move = threading.Event()
+        allow_continue = threading.Event()
+
+        class _CoordinatedCache(OrderedDict):
+            def move_to_end(self, key, last=True):
+                super().move_to_end(key, last=last)
+                if armed.is_set() and key == "voice_clones/alice/prompt.pt" and not entered_move.is_set():
+                    entered_move.set()
+                    allow_continue.wait(timeout=0.05)
+
+            def popitem(self, last=True):
+                item = super().popitem(last=last)
+                if armed.is_set():
+                    allow_continue.set()
+                return item
+
+        cache = _CoordinatedCache()
+        errors: list[BaseException] = []
+
+        with (
+            mock.patch.object(srv, "_clone_cache", cache),
+            mock.patch.object(srv, "_CLONE_CACHE_MAX", 1),
+        ):
+            srv._load_clone("alice")
+            armed.set()
+
+            def hit_alice():
+                try:
+                    prompt = srv._load_clone("alice")
+                    self.assertEqual(prompt["ref_text"], "hi")
+                except BaseException as exc:  # pragma: no cover - captured on unguarded dev
+                    errors.append(exc)
+
+            def load_bob():
+                try:
+                    prompt = srv._load_clone("bob")
+                    self.assertEqual(prompt["ref_text"], "hi")
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=hit_alice)
+            t2 = threading.Thread(target=load_bob)
+            t1.start()
+            self.assertTrue(entered_move.wait(timeout=1.0))
+            t2.start()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
 
     def test_load_clone_validates_structure(self):
         from safetensors.torch import save
