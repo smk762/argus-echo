@@ -1109,9 +1109,18 @@ def _device_tensor(value, device):
     return value
 
 
+def _canonical_clone_key(clone_key: str) -> str:
+    """Normalize a clone's ``voice_clone_id`` (``voice_clones/<id>/prompt.pt`` or bare ``<id>``) to its S3 key."""
+    if match := _CLONE_KEY_RE.fullmatch(clone_key):
+        return f"voice_clones/{match[1]}/prompt.pt"
+    if _COMPANION_ID_RE.fullmatch(clone_key):
+        return f"voice_clones/{clone_key}/prompt.pt"
+    raise ValueError(f"Voice clone not found: {clone_key}")
+
+
 def _prompt_object(clone_key: str) -> str:
-    """Where a clone's prompt is stored, for its key (its voice_clone_id, ``voice_clones/<id>/prompt.pt``)."""
-    return clone_key.removesuffix("prompt.pt") + "prompt.safetensors"
+    """Where a clone's prompt is stored, for its key (its voice_clone_id, ``voice_clones/<id>/prompt.pt``, or bare ``<id>``)."""
+    return _canonical_clone_key(clone_key).removesuffix("prompt.pt") + "prompt.safetensors"
 
 
 class CloneNotMigratedError(ValueError):
@@ -1126,7 +1135,8 @@ class CloneNotMigratedError(ValueError):
 
 def _clone_stored(clone_key: str) -> bool:
     """Whether a clone is stored, migrated or not."""
-    return _s3_object_exists(_prompt_object(clone_key)) or _s3_object_exists(clone_key)
+    key = _canonical_clone_key(clone_key)
+    return _s3_object_exists(_prompt_object(key)) or _s3_object_exists(key)
 
 
 def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
@@ -1139,6 +1149,7 @@ def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
 
 def _get_clone_latents(clone_id: str):
     """Load (gpt_cond_latent, speaker_embedding) for a stored clone, cached."""
+    clone_id = _canonical_clone_key(clone_id)
     with _clone_cache_lock:
         if clone_id in _clone_cache:
             _clone_cache.move_to_end(clone_id)
