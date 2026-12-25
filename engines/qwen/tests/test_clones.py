@@ -916,6 +916,43 @@ class ImportTests(_Base):
         self.assertEqual(self.s3.objects["voice_clones/alice/meta.json"], before_meta)
         self.assertNotIn(key, tts_server._clone_cache)
 
+    def test_prompt_write_that_commits_then_fails_is_rolled_back(self):
+        # A timeout after S3 stored prompt.safetensors must neither leave an orphan prompt on a new clone
+        # nor leave new prompt bytes paired with restored old meta.json on replace.
+        real_put = self.s3.put_object
+        prompt_puts = 0
+
+        def commit_then_fail_once(Bucket, Key, Body, ContentType=None):
+            nonlocal prompt_puts
+            real_put(Bucket, Key, Body, ContentType=ContentType)
+            if Key.endswith("/prompt.safetensors") and prompt_puts == 0:
+                prompt_puts += 1
+                raise RuntimeError("prompt write timed out after commit")
+
+        with mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_once):
+            r = self._import(archive(packed([xvec_item()]), {"companion_id": "newbie", "name": "Newbie"}))
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+
+        self.store(
+            "carol", [icl_item("old words")], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"}
+        )
+        key = "voice_clones/carol/prompt.pt"
+        tts_server._get_clone_prompt(key)
+        before_prompt = self.s3.objects[tts_server._prompt_object(key)]
+        before_meta = self.s3.objects["voice_clones/carol/meta.json"]
+        prompt_puts = 0
+
+        with mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_once):
+            r = self._import(
+                archive(packed([xvec_item()]), {"companion_id": "carol", "name": "New Carol"}), replace="true"
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
+        self.assertNotIn(key, tts_server._clone_cache)
+        self.assertTrue(tts_server._get_clone_prompt(key)[0].icl_mode)
+
 
 # ── /clone-voice: meta.json and the upload cap ────────────────────────────────
 
