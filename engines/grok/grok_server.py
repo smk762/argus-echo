@@ -1551,6 +1551,7 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
             )
             raise ApiError(404, f"voice {voice_id!r} not found")
         try:
+            # nosemgrep: request-url-outbound -- the client's base_url fixes the host; the id is one checked segment
             r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
         except httpx.HTTPError as exc:
             raise _transport_error(exc) from None
