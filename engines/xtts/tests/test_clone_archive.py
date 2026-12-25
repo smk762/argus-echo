@@ -316,3 +316,21 @@ def test_concurrent_imports_of_one_id_do_not_interleave(env, monkeypatch, replac
     assert results == {"A": "A", "B": "B" if replace else "exists"}
     owners = ["A", "A", "B", "B"] if replace else ["A", "A"]
     assert uploads == [(n, f) for n, f in zip(owners, ["meta.json", "prompt.safetensors"] * 2)]
+
+
+def test_refuse_unmigrated_ignores_non_botocore_exceptions(env):
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    env.s3.objects["voice_clones/old/prompt.pt"] = b"a pickle"
+    for non_client_exc in (
+        OSError("connection reset"),
+        ValueError("corrupt stream"),
+        BotoCoreError(),
+    ):
+        assert xs._refuse_unmigrated("voice_clones/old/prompt.pt", non_client_exc) is None
+    with pytest.raises(xs.CloneNotMigratedError):
+        xs._refuse_unmigrated(
+            "voice_clones/old/prompt.pt",
+            ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
+        )
+
