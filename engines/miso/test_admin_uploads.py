@@ -325,3 +325,39 @@ class UploadBodyCapTest(unittest.TestCase):
 
     def test_other_routes_are_untouched(self):
         self.assertEqual(self.client.get("/clones").status_code, 200)
+
+
+class AnalyzeClipSpoolTest(unittest.TestCase):
+    """/analyze-clips spools each clip to a NamedTemporaryFile; one whose write fails
+    (ENOSPC on a full temp volume, say) must be unlinked too, not left orphaned."""
+
+    def setUp(self):
+        self.spool = tempfile.TemporaryDirectory()
+        self.addCleanup(self.spool.cleanup)
+        # A spool of its own, so the listing below only sees /analyze-clips' files.
+        p = mock.patch.object(tempfile, "tempdir", self.spool.name)
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = TestClient(srv.app)
+
+    def test_a_failed_write_leaves_no_orphaned_temp_file(self):
+        real = tempfile.NamedTemporaryFile
+        created: list[str] = []
+
+        def failing_named_temporary_file(*args, **kwargs):
+            f = real(*args, **kwargs)
+            created.append(f.name)
+
+            def nospc(data):  # ENOSPC on a full temp volume
+                raise OSError(28, "No space left on device")
+
+            f.write = nospc
+            return f
+
+        files = [("audio", ("a.wav", b"x" * 16, "audio/wav"))]
+        with mock.patch.object(tempfile, "NamedTemporaryFile", failing_named_temporary_file):
+            with self.assertRaises(OSError):
+                self.client.post("/analyze-clips", files=files)
+        self.assertEqual(len(created), 1, "the clip was never spooled")
+        leftovers = [p.name for p in Path(self.spool.name).iterdir()]
+        self.assertEqual(leftovers, [], f"orphaned temp files: {leftovers}")
