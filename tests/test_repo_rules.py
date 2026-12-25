@@ -221,16 +221,16 @@ def _request_stt_url_reads(source: str) -> list[str]:
                     alias = _from_call(default)
                     if alias and _is_stt_url_name(alias):
                         found.append(alias)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and _is_stt_url_name(node.target.id):
-            value_is_request = isinstance(node.value, ast.Call) and (
-                (isinstance(node.value.func, ast.Name) and node.value.func.id in {"Form", "Query", "Field", "Body"})
-                or (
-                    isinstance(node.value.func, ast.Attribute)
-                    and node.value.func.attr in {"Form", "Query", "Field", "Body"}
-                )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            alias = _from_call(node.value) if isinstance(node.value, ast.Call) else None
+            value_is_request = alias is not None or (
+                isinstance(node.value, ast.Call) and _marks_request_input(node.value.func)
             )
-            if id(node) in class_fields or value_is_request:
+            target_is_request = _is_stt_url_name(node.target.id) and (id(node) in class_fields or value_is_request)
+            if target_is_request and not (alias and _is_stt_url_name(alias)):
                 found.append(node.target.id)
+            if alias and _is_stt_url_name(alias):
+                found.append(alias)
         elif (
             isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "getlist"}
         ):
@@ -291,6 +291,12 @@ def test_the_stt_url_scan_catches_annotated_aliases() -> None:
     assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
     assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
     assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
+
+
+def test_the_stt_url_scan_catches_annotated_assignment_aliases() -> None:
+    for helper in ("Field", "Query", "Form", "Body", "Header"):
+        source = f'endpoint: str = {helper}(alias="stt_url")'
+        assert _request_stt_url_reads(source) == ["stt_url"]
 
 
 def test_the_stt_url_scan_ignores_helper_arguments() -> None:
@@ -1616,14 +1622,20 @@ def _voice_policy_resources(doc: str) -> set[str]:
     """Key suffixes of every Resource ARN in the doc's JSON policy blocks and inline statements.
 
     ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. An ARN that is not
-    ``voice/<key>`` is kept as written, so a bucket-wide grant cannot disappear from the set.
-    Both array (``"Resource": [...]``) and scalar (``"Resource": "arn:..."``) forms are collected
-    across the whole doc, so a statement outside a fence still counts.
+    ``voice/<key>`` (and any non-ARN value such as ``"*"``) is kept as written, so a broad grant
+    cannot disappear from the set. Both array (``"Resource": [...]``) and scalar
+    (``"Resource": "arn:..."``) forms are collected across the whole doc, so a statement outside a
+    fence still counts.
     """
     keys: list[str] = []
     for array, scalar in re.findall(r'"Resource"\s*:\s*(?:\[(.*?)\]|"([^"]*)")', doc, re.S):
-        for arn in re.findall(r"arn:aws:s3:::([^\s\"\\,]+)", array or scalar):
-            keys.append(arn.removeprefix("voice/"))
+        values = re.findall(r'"([^"]*)"', array) if array else [scalar]
+        for raw in values:
+            resource = raw.strip()
+            if resource.startswith("arn:aws:s3:::"):
+                resource = resource.removeprefix("arn:aws:s3:::").removeprefix("voice/")
+            if resource:
+                keys.append(resource)
     return set(keys)
 
 
@@ -1634,7 +1646,7 @@ def _bucket_wildcard(resource: str) -> bool:
     # ``voice*`` and ``voice/*`` grant a whole bucket; ``generated/voice/*`` has a prefix after the bucket.
     if not resource.endswith("*"):
         return False
-    body = resource[:-1].rstrip("/")
+    body = resource[:-1].strip("/")
     return "/" not in body
 
 
@@ -1690,13 +1702,21 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
     )
     assert "voice_clones/*" in _voice_policy_resources(same_array)
 
-    # Scalar Resource statements (inside or outside a json fence) and compact spacing must be caught too.
+    # Scalar Resource statements (inside or outside a json fence), wildcards and compact spacing must be caught too.
     assert _voice_policy_resources('```json\n{"Resource": "arn:aws:s3:::voice/*"}\n```') == {"*"}
     assert _voice_policy_resources('{"Resource": "arn:aws:s3:::*"}') == {"*"}
+    assert _voice_policy_resources('{"Resource": "*"}') == {"*"}
+    assert _voice_policy_resources('{"Resource": ["arn:aws:s3:::voice/generated/voice/*", "*"]}') == {
+        "generated/voice/*",
+        "*",
+    }
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:*:*:*"}') == {"arn:aws:s3:*:*:*"}
     assert _voice_policy_resources('{"Resource":["arn:aws:s3:::voice/voice_clones/*"]}') == {"voice_clones/*"}
 
-    # Bucket-wide patterns like voice/* must be rejected while scoped prefixes like voice/generated/* pass.
+    # Bucket-wide patterns like voice/* (with or without leading slash) must be rejected while scoped prefixes pass.
     assert _bucket_wildcard("voice/*") is True
+    assert _bucket_wildcard("/voice/*") is True
+    assert _bucket_wildcard("/voice*") is True
     assert _bucket_wildcard("other/*") is True
     assert _bucket_wildcard("voice/generated/*") is False
     assert _bucket_wildcard("generated/voice/*") is False
@@ -1831,9 +1851,9 @@ def _python_path_mismatches(dockerfile: str) -> list[str]:
     if base is None:
         raise AssertionError("final stage has no pinned python:X.Y base image")
     body = "\n".join(_final_stage(instructions))
-    # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
+    # A trailing slash is not required: /usr/bin/python3.11, /usr/bin/python3.11.2 and ENV PYTHON=/usr/bin/python3.11
     # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
-    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != base]
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?:\.\d+)*(?=[/\s"']|$)""", body) if v != base]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1857,6 +1877,8 @@ def test_the_python_path_scan_bites() -> None:
         'FROM python:3.13-slim\nCMD ["/usr/bin/python3.11"]\n',
         "FROM python:3.13-slim\nENV PYTHON='/usr/bin/python3.11'\n",
         "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11",
+        "FROM python:3.13-slim\nENV LD_LIBRARY_PATH=/usr/lib/python3.11.2/site-packages\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11.1\n",
     ):
         assert _python_path_mismatches(bare) == ["3.11"], bare
         assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
@@ -2028,9 +2050,26 @@ def _imports(source: str) -> set[str]:
 def _uncopied_modules(engine: Path) -> set[str]:
     """The engine's own modules that a file its Dockerfile copies imports, and that the Dockerfile leaves out."""
     dockerfile = (engine / "Dockerfile").read_text().replace("\\\n", " ")
-    copied = {Path(w).name for line in dockerfile.splitlines() if line.startswith("COPY ") for w in line.split()[1:-1]}
     local = {p.stem for p in engine.glob("*.py")}
-    shipped = {name for name in local if f"{name}.py" in copied}
+    shipped: set[str] = set()
+    for line in dockerfile.splitlines():
+        if not line.startswith("COPY "):
+            continue
+        words = line.split()[1:]
+        if any(w.startswith("--from=") for w in words):
+            continue
+        sources = [w for w in words[:-1] if not w.startswith("--")]
+        for src in sources:
+            if src in (".", "./", engine.name, f"{engine.name}/"):
+                shipped |= local
+            elif any(ch in src for ch in "*?["):
+                shipped |= {p.stem for p in engine.glob(src) if p.parent == engine and p.suffix == ".py"}
+            elif Path(src).name.endswith(".py"):
+                stem = Path(src).stem
+                if stem in local:
+                    shipped.add(stem)
+    if local and not shipped:
+        return set(local)
     needed = {name for module in shipped for name in _imports((engine / f"{module}.py").read_text())}
     return (needed & local) - shipped
 
@@ -2048,26 +2087,48 @@ def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
     assert _uncopied_modules(tmp_path) == {"helper"}
     (tmp_path / "Dockerfile").write_text("COPY server.py helper.py ./\n")
     assert _uncopied_modules(tmp_path) == set()
+    # Directory/glob copies expand against the engine directory, and a COPY that ships no .py fails.
+    (tmp_path / "Dockerfile").write_text("COPY server*.py ./\n")
+    assert _uncopied_modules(tmp_path) == {"helper"}
+    (tmp_path / "Dockerfile").write_text("COPY *.py ./\n")
+    assert _uncopied_modules(tmp_path) == set()
+    (tmp_path / "Dockerfile").write_text("COPY . /app\n")
+    assert _uncopied_modules(tmp_path) == set()
+    (tmp_path / "Dockerfile").write_text("COPY data/ /app/data/\n")
+    assert _uncopied_modules(tmp_path) == {"server", "helper"}
 
 
 def _vram_shortfalls(manifest: str) -> list[str]:
     """Residents whose ``vram_mb`` isn't above a ``measured peak N GB`` in the comment before them. The unit is
     ambiguous there, so N is read as GiB, the larger of the two."""
     short: list[str] = []
-    peaks: list[float] = []
+    pre_peaks: list[float] = []
+    resident_peaks: list[float] = []
     name = ""
     open_block = False
+    in_resident = False
     for line in manifest.splitlines():
-        if line.lstrip().startswith("#"):
-            peaks += [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+        stripped = line.strip()
+        if not stripped:
+            in_resident = False
+        elif stripped.startswith("#"):
+            found = [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+            if in_resident:
+                resident_peaks += found
+            else:
+                pre_peaks += found
         elif match := re.match(r"\s*- name:\s*(\S+)", line):
             if open_block:  # the block just closed had no vram_mb line: its peaks belong to nobody else
-                peaks = []
+                resident_peaks = []
             name = match[1]
             open_block = True
+            resident_peaks = pre_peaks
+            pre_peaks = []
+            in_resident = True
         elif match := re.match(r"\s*vram_mb:\s*(\d+)", line):
-            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in peaks if int(match[1]) <= peak]
-            peaks = []
+            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in resident_peaks if int(match[1]) <= peak]
+            resident_peaks = []
+            in_resident = False
             open_block = False
     return short
 
@@ -2077,6 +2138,15 @@ def test_vram_budgets_are_above_their_measured_peak() -> None:
     entry = "  # measured peak 18.1 GB of device memory\n  - name: miso\n    vram_mb: {}\n"
     assert _vram_shortfalls(entry.format(18500)) == ["miso: 18500 MiB <= 18534 MiB"]
     assert _vram_shortfalls(entry.format(18700)) == []
+    # An unconsumed peak comment on a resident without vram_mb must not carry over to the next resident.
+    no_vram_first = (
+        "  # measured peak 18.1 GB of device memory\n"
+        "  - name: first\n"
+        "    adapter: argus-http\n"
+        "  - name: second\n"
+        "    vram_mb: 2000\n"
+    )
+    assert _vram_shortfalls(no_vram_first) == []
     manifest = (ROOT / "gpu-tenant.yaml").read_text()
     assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
     assert _vram_shortfalls(manifest) == []
@@ -2109,6 +2179,14 @@ def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> 
     status = re.search(r"^Status:.*?(?=\n\n|\Z)", section["body"], re.M | re.S)
     assert status, "clone-voice has no Status paragraph"
     assert "reference_text" in status.group(0) and "422" in status.group(0), status.group(0)
+
+
+def test_the_miso_download_section_documents_auth_and_ownership() -> None:
+    doc = (ROOT / "docs" / "miso-api.md").read_text()
+    section = re.search(r"^## GET /clones/\{companion_id\}/download\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
+    assert section, "miso-api.md has no download section"
+    body = section["body"]
+    assert "ECHO_CLONE_TOKENS" in body and "503" in body and "404" in body and "owner" in body, body
 
 
 def test_the_040_changelog_does_not_call_grok_synthesis_unchanged() -> None:

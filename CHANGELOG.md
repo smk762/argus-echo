@@ -10,6 +10,9 @@
 
 ### Fixed
 
+- XTTS and Qwen take a clone's bare `companion_id` as `voice_clone_id`, as Miso does. They answered `422` to anything
+  but the full key, so a client that sends the bare id (argus-mask does) couldn't speak in a clone on them. The owner
+  check is the same for both forms.
 - Miso's `/clones/import` refuses a clone whose `ref_audio` holds NaN or infinite samples (`422`). It was stored and
   every synthesis in that voice got the corrupt reference.
 - `gpu-tenant.yaml` declares 18700 MiB for Miso (was 18500). Its measured peak, 18.1 GB, doesn't say GB or GiB; read
@@ -51,7 +54,7 @@
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
   `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
-  clone's own key, `voice_clones/<id>/prompt.pt`. **Migration:** a client that speaks in its own clones sends its
+  clone's own key, `voice_clones/<id>/prompt.pt`, or its bare id. **Migration:** a client that speaks in its own clones sends its
   token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
   `WYOMING_QWEN_TOKEN` and, on a compose network, name the engine in `WYOMING_XTTS_PLAIN_HTTP_HOSTS` (`xtts:8031`),
   `WYOMING_MISO_PLAIN_HTTP_HOSTS` or `WYOMING_QWEN_PLAIN_HTTP_HOSTS`.

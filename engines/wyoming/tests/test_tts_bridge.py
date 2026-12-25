@@ -264,8 +264,17 @@ class CloneCacheTests(_CacheCase):
         }
         with _sidecar({"clones": body}, []):
             listed = await tts_bridge._fetch_clones()
-        self.assertEqual(len(listed), 2)
+        self.assertEqual(listed, [{"companion_id": "a", "voice_clone_id": "k"}])
         self.assertEqual(tts_bridge._CLONE_KEYS, {"a": "k"})
+
+    def test_a_whitespace_voice_name_falls_back_to_the_default(self):
+        handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+        payload = handler._resolve_payload(Synthesize(text="hello", voice=SynthesizeVoice(name="   ")))
+        self.assertEqual(payload["speaker"], tts_bridge.DEFAULT_VOICE or tts_bridge.DEFAULT_SPEAKER)
+
+    def test_an_explicit_empty_language_list_is_kept(self):
+        voice = tts_bridge._voice("ryan", "studio", [])
+        self.assertEqual(voice.languages, [])
 
 
 class UnknownCloneTests(_CacheCase):

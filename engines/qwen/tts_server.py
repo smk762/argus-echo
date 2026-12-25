@@ -511,6 +511,8 @@ async def _in_generation_thread(fn, *args):
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
     generator and every CUDA device's)."""
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0 or seed > SEED_MAX:
+        raise ValueError(f"seed must be an integer in 0..{SEED_MAX}")
     random.seed(seed)
     with contextlib.suppress(ImportError):
         import numpy as np
@@ -1327,15 +1329,19 @@ def _load_clone_for(clone_id: str, consumer: str | None):
     write lock, so the prompt is the one whose owner was checked (cached or not). An owned clone speaks only for its
     owner; anyone else gets what a missing clone gets, so the answer doesn't say it exists. A clone with no recorded
     owner stays open to every caller (docs/api.md#clone-owners). ``consumer`` is None for a caller with no valid
-    bearer. Only a clone's own key is accepted: another spelling would name a prompt whose owner wasn't looked up."""
+    bearer. ``clone_id`` is the clone's key or its bare companion id, which means that key from here on: the owner check,
+    the cache and the refusal are the same for both. Any other spelling is refused, as it would name a prompt whose
+    owner wasn't looked up."""
     match = _CLONE_KEY_RE.fullmatch(clone_id)
-    if match is None:
+    companion_id = match[1] if match else clone_id
+    if not _COMPANION_ID_RE.fullmatch(companion_id):
         raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
-    with _clone_lock(match[1]):
-        if _owned_by_another(match[1], consumer):
-            logger.warning("clone_synthesis_refused", voice_clone_id=match[1])
-            raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
-        return _get_clone_prompt(clone_id)
+    clone_key = _clone_key(companion_id)
+    with _clone_lock(companion_id):
+        if _owned_by_another(companion_id, consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+            raise RequestRefused(f"Voice clone prompt not found: {clone_key}")
+        return _get_clone_prompt(clone_key)
 
 
 def _gpu_memory_info() -> dict | None:
@@ -2116,13 +2122,15 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     the caller acts on it."""
     from botocore.exceptions import ClientError
 
-    buf = io.BytesIO()
+    buf = _CappedBuffer(_MAX_META_BYTES, "meta.json")
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
     except ClientError as exc:
         if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
             return False
         raise  # S3 failing is not "no owner": the route answers 500
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
     try:
         meta = json.loads(buf.getvalue().decode("utf-8"))
     except ValueError as exc:
@@ -2353,7 +2361,7 @@ async def _clone_voice_leased(
         )
     except RuntimeError as exc:
         err_str = str(exc).lower()
-        if "out of memory" in err_str or "cuda" in err_str:
+        if "out of memory" in err_str:
             gpu_info = _gpu_memory_info()
             logger.error("tts_clone_gpu_oom", error=str(exc), gpu=gpu_info)
             return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})
@@ -3170,7 +3178,7 @@ def _analyze_clips(blobs: list[bytes], names: list[str], base) -> dict:
                 emb = _unit_vector(prompt[0].ref_spk_embedding)
             except RuntimeError as exc:
                 err = str(exc).lower()
-                if "out of memory" in err or "cuda" in err:
+                if "out of memory" in err:
                     raise  # the route answers 503
                 item["flags"].append(f"embed_failed:{str(exc)[:200]}")
             except Exception as exc:
@@ -3239,7 +3247,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
             return await _thread(_analyze_clips, blobs, names, base)
         except RuntimeError as exc:
             err = str(exc).lower()
-            if "out of memory" in err or "cuda" in err:
+            if "out of memory" in err:
                 gpu_info = _gpu_memory_info()
                 logger.error("tts_analyze_gpu_oom", error=str(exc), gpu=gpu_info)
                 return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})

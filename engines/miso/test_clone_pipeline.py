@@ -612,6 +612,20 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual((again["speaker"], again["sample_rate"], again["ref_text"]), (1, 16000, "héllo there"))
         self.assertEqual(json.loads(self.storage.get("voice_clones/alice2/meta.json"))["temperature"], 0.7)
 
+    def test_prompt_to_safetensors_refuses_a_fractional_speaker_or_sample_rate(self):
+        prompt = {
+            "ref_audio": torch.zeros(8),
+            "speaker": 3.7,
+            "sample_rate": SR,
+            "ref_text": "hi",
+        }
+        with self.assertRaises(ValueError):
+            srv._prompt_to_safetensors(prompt)
+        prompt["speaker"] = 1
+        prompt["sample_rate"] = 16000.5
+        with self.assertRaises(ValueError):
+            srv._prompt_to_safetensors(prompt)
+
     def test_prompt_to_safetensors_handles_shared_storage_tensors(self):
         base = torch.arange(16, dtype=torch.float32)
         prompt = {
