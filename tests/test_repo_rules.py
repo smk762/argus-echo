@@ -1749,6 +1749,14 @@ def test_the_docs_say_to_set_grok_public_url_when_widening_the_bind() -> None:
     assert "localhost:8145" in run_it
 
 
+def test_the_docs_warn_that_grok_media_capability_uses_public_url_transport() -> None:
+    text = " ".join((ROOT / "docs" / "grok.md").read_text().split()).lower()
+    assert "not loopback" in text
+    assert "https://" in text and "grok_public_url" in text
+    assert "capability" in text and "token-free" in text
+    assert "exposed on that transport" in text
+
+
 def test_the_docs_say_grok_records_who_made_a_voice() -> None:
     # The Grok engine records the consumer behind each /clone-voice in owners.json and answers 404 to another
     # consumer's DELETE. Two passages went on saying it records no owner, so an operator could not tell who may

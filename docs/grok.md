@@ -22,7 +22,9 @@ uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker 
 Compose publishes the port on `ECHO_BIND`, which defaults to `127.0.0.1`: only this host reaches the engine until
 you set `ECHO_BIND` to a LAN address or `0.0.0.0`. When you widen `ECHO_BIND`, set `GROK_PUBLIC_URL` to the URL
 clients use to fetch `/synthesise`'s WAV (`audio_url` otherwise stays `http://localhost:8145`, which a remote
-client cannot reach). Synthesis is billed, so it needs a consumer's token from
+client cannot reach). If that URL is not loopback, use an `https://` `GROK_PUBLIC_URL`: `audio_url` is the
+capability for the token-free `GET /media/{name}`, so the capability (and the audio it grants) is exposed on
+that transport. Synthesis is billed, so it needs a consumer's token from
 `ECHO_CLONE_TOKENS` wherever the port is. `GROK_DAILY_CHARS` is one engine-wide total, not an allowance per
 consumer: every caller shares it, and one consumer can spend all of it
 ([The key and login](#the-key-and-login)).
