@@ -115,7 +115,7 @@ def _voice(name: str, description: str, languages: list[str] | None = None) -> T
         attribution=_attribution(),
         installed=True,
         version=None,
-        languages=list(languages or SUPPORTED_LANGS),
+        languages=list(SUPPORTED_LANGS if languages is None else languages),
     )
 
 
@@ -171,16 +171,22 @@ async def _fetch_clones() -> list[dict]:
     # A successful listing is the whole truth: replace the map, so a clone
     # deleted on the sidecar stops resolving here too. (A failed fetch returned
     # above and leaves the last known map in place.)
-    clones = [clone for clone in clones if isinstance(clone, dict)]
+    listed: list[dict] = []
     fresh: dict[str, str] = {}
     for clone in clones:
-        cid = str(clone.get("companion_id") or "").strip()
-        key = str(clone.get("voice_clone_id") or "").strip()
+        if not isinstance(clone, dict):
+            continue
+        cid = clone.get("companion_id")
+        key = clone.get("voice_clone_id")
+        if not isinstance(cid, str) or not isinstance(key, str):
+            continue
+        cid, key = cid.strip(), key.strip()
         if cid and key:
             fresh[cid] = key
+            listed.append(clone)
     _CLONE_KEYS.clear()
     _CLONE_KEYS.update(fresh)
-    return clones
+    return listed
 
 
 async def _fetch_speakers() -> list[str]:
@@ -207,9 +213,8 @@ async def _fetch_speakers() -> list[str]:
 def _clone_key(companion_id: str) -> str:
     """Resolve an advertised clone id to the full S3 key XTTS loads it from.
 
-    XTTS treats ``voice_clone_id`` as the literal S3 object key
-    (``voice_clones/<companion_id>/prompt.pt``), not the bare id — passing the
-    bare id yields a 422. Prefer the key learned from ``/clones``; fall back to
+    XTTS up to 0.4.0 takes only that key (``voice_clones/<companion_id>/prompt.pt``)
+    and answers the bare id with a 422; later versions take both. Prefer the key learned from ``/clones``; fall back to
     the well-known layout when we have not listed clones on this connection.
 
     The id comes from the Wyoming client. A full key is taken only if the
@@ -289,7 +294,7 @@ class XttsEventHandler(AsyncEventHandler):
             voice_name = synth.voice.name
             if synth.voice.language:
                 language = synth.voice.language
-        voice_name = (voice_name or DEFAULT_VOICE or DEFAULT_SPEAKER).strip()
+        voice_name = (voice_name or "").strip() or DEFAULT_VOICE or DEFAULT_SPEAKER
 
         payload: dict[str, Any] = {"text": synth.text.strip(), "language": language}
         if voice_name.startswith("clone:"):

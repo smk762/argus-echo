@@ -126,6 +126,14 @@ def test_an_engine_from_before_languages_is_not_failed_for_it() -> None:
     assert report.ok and _finding(report, "support") is None
 
 
+@pytest.mark.parametrize("support", [{"languages": None}, {"honoured_fields": None}])
+def test_an_explicit_null_languages_or_honoured_fields_fails(support) -> None:
+    report = check("http://e", transport=engine(health={**HEALTH, **support}))
+    assert not report.ok
+    finding = _finding(report, "support")
+    assert not finding.ok and finding.detail == f"{next(iter(support))} is null"
+
+
 @pytest.mark.parametrize(
     "support",
     [{"languages": "en"}, {"languages": []}, {"languages": ["en", ""]}, {"honoured_fields": [1]}],
@@ -289,6 +297,8 @@ def test_speed_range_is_groks_and_clamped() -> None:
     for value, want in ((None, 1.0), (0, 1.0), (-1, 1.0), (float("nan"), 1.0), (1.2, 1.2), (0.1, 0.7), (9, 1.5)):
         assert effective_speed(value) == want, value
     assert SynthesiseRequest(text="hi", speed=3).speed == 3  # accepted; the engine clamps it
+    assert SynthesiseRequest(text="hi", speed=float("nan")).speed is None
+    assert SynthesiseRequest(text="hi", speed=float("inf")).speed is None
 
 
 def test_load_and_weights_models() -> None:

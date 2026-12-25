@@ -6,10 +6,14 @@
 
 - **`X-Echo-Watermark` on every `/synthesise/stream`** says whether the audio carries an AI-generated-audio watermark:
   `none` on Miso (whose `/synthesise` is marked), XTTS and Qwen; `unknown` on Grok, whose audio xAI documents as marked
-  by default but the relay doesn't check. `argus-echo check --speak` reports it.
+  by default but the relay doesn't check. `argus-echo check --speak` reports it. **Watermarking is a per-route
+  property, not per engine**: the header describes the stream that carried it, and Miso's stream route is unmarked.
 
 ### Fixed
 
+- XTTS and Qwen take a clone's bare `companion_id` as `voice_clone_id`, as Miso does. They answered `422` to anything
+  but the full key, so a client that sends the bare id (argus-mask does) couldn't speak in a clone on them. The owner
+  check is the same for both forms.
 - Miso's `/clones/import` refuses a clone whose `ref_audio` holds NaN or infinite samples (`422`). It was stored and
   every synthesis in that voice got the corrupt reference.
 - `gpu-tenant.yaml` declares 18700 MiB for Miso (was 18500). Its measured peak, 18.1 GB, doesn't say GB or GiB; read
@@ -18,12 +22,18 @@
 
 ### Changed
 
+- **Miso's CPU-only idle docs say how a negative keep-alive combines.** They gave the idle time before
+  unloading as the two keep-alives added together, so an operator on a `MISO_DEVICE=cpu` host read
+  `MISO_KEEP_ALIVE_GPU=-1` with `MISO_KEEP_ALIVE_CPU=300` as a real 299 s idle timeout instead of never
+  unloading. The sum now applies only to values of `0` or more; anything negative means never unload.
 - **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
   checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
   `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
 - **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
   `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
-  Grok's `renderer` is `xai`. Existing `X-Echo-Checkpoint` / `X-Echo-Weights` / Qwen's slot `X-Echo-Model` stay.
+  `X-Echo-Model` is the response's `model` value: Qwen's speaking slot (`base` or `custom_voice`), Miso's
+  `MISO_MODEL`, XTTS's checkpoint (or `xtts-v2` for stock), or Grok's voice id. Grok's `renderer` is `xai`.
+  Existing `X-Echo-Checkpoint` / `X-Echo-Weights` stay.
 - **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
   `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
   still uses a private temporary file that is deleted afterwards.
@@ -51,7 +61,7 @@
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
   `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
-  clone's own key, `voice_clones/<id>/prompt.pt`. **Migration:** a client that speaks in its own clones sends its
+  clone's own key, `voice_clones/<id>/prompt.pt`, or its bare id. **Migration:** a client that speaks in its own clones sends its
   token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
   `WYOMING_QWEN_TOKEN` and, on a compose network, name the engine in `WYOMING_XTTS_PLAIN_HTTP_HOSTS` (`xtts:8031`),
   `WYOMING_MISO_PLAIN_HTTP_HOSTS` or `WYOMING_QWEN_PLAIN_HTTP_HOSTS`.
@@ -67,8 +77,10 @@
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
   voice to xAI. Default off, so existing clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone
   that names none.
-- **Watermarking is documented per engine (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
-  `/synthesise/stream` unmarked; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
+- **Watermarking is documented per engine and per route (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
+  `/synthesise/stream` unmarked, so watermarking is a property of the route that produced the audio, not of the
+  engine: Miso's stream route ships unmarked audio while `/synthesise` is marked, and `X-Echo-Watermark` says
+  `none` on that stream; its watermark key is unchanged. XTTS and Qwen stay unmarked. Grok is documented
   as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's
   Console setting was not measured. Echo adds no detection route.
 - **Miso's `/clones/import` refuses an archive whose `engine` names another engine.** An XTTS or Qwen prompt already failed Miso's field checks (no `ref_audio`), but a Miso-shaped `prompt.safetensors` or `meta.json` labelled `xtts` or `qwen-tts` used to import. The prompt metadata and sidecar are now read the same way XTTS and Qwen read theirs, and a foreign name is `422`.

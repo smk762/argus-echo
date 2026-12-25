@@ -415,7 +415,11 @@ def _stream_stall_timeout(seed: Optional[int]) -> float:
 
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
-    generator and every CUDA device's)."""
+    generator and every CUDA device's).
+
+    The seed is reduced into ``[0, SEED_MAX]`` first: numpy's ``np.random.seed`` accepts nothing else and raises
+    ``ValueError`` for a seed outside it, which would leave python's RNG seeded and numpy's and torch's not."""
+    seed %= SEED_MAX + 1
     random.seed(seed)
     with contextlib.suppress(ImportError):
         import numpy as np
@@ -620,6 +624,18 @@ class XTTSModelManager:
             checkpoint_path = os.path.join(checkpoint_dir, "model.pth")
             config_path = os.path.join(checkpoint_dir, "config.json")
 
+        # Hash the files the load will read first, then check they are unchanged afterwards: the fingerprint must
+        # describe the bytes that were loaded, not a replacement that landed between the read and the hash.
+        # Hashing stays once per load (sha256 is cached by path and stat); a later stamp catches a replacement.
+        read = {
+            "config.json": Path(config_path),
+            "model.pth": Path(checkpoint_path or os.path.join(checkpoint_dir, "model.pth")),
+        }
+        for name in ("vocab.json",) + CHECKPOINT_OPTIONAL:
+            if os.path.isfile(os.path.join(checkpoint_dir, name)):
+                read[name] = Path(checkpoint_dir, name)
+        stamps = {name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()}
+        files = _weight_files(read)
         config = XttsConfig()
         config.load_json(str(config_path))
         model = Xtts.init_from_config(config)
@@ -630,16 +646,9 @@ class XTTSModelManager:
             use_deepspeed=USE_DEEPSPEED,
         )
         model.eval()
-        # The files load_checkpoint read, hashed here (the load's worker thread) once per load, never per request.
-        # A hash that fails fails the load: nothing is assigned, so no model runs unreported.
-        read = {
-            "config.json": Path(config_path),
-            "model.pth": Path(checkpoint_path or os.path.join(checkpoint_dir, "model.pth")),
-        }
-        for name in ("vocab.json",) + CHECKPOINT_OPTIONAL:
-            if os.path.isfile(os.path.join(checkpoint_dir, name)):
-                read[name] = Path(checkpoint_dir, name)
-        files = _weight_files(read)
+        after = {name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()}
+        if after != stamps:
+            raise RuntimeError("checkpoint files changed while they were being loaded")
         self._config = config
         self._model = model
         self._set_weight_files(files)
@@ -1142,10 +1151,12 @@ def _get_clone_latents(clone_id: str):
     try:
         client.download_fileobj(S3_BUCKET_NAME, _prompt_object(clone_id), buf)
     except ClientError as exc:
-        error_code = exc.response.get("Error", {}).get("Code", "Unknown")
+        error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
         _refuse_unmigrated(clone_id, exc)
         logger.error("clone_latent_s3_error", clone_id=clone_id, error_code=error_code)
-        raise ValueError(f"Voice clone not found: {clone_id}") from exc
+        if error_code in ("404", "NoSuchKey", "NotFound"):
+            raise ValueError(f"Voice clone not found: {clone_id}") from exc
+        raise
     try:
         prompt = _prompt_from_safetensors(buf.getvalue())
     except ValueError as exc:
@@ -1168,15 +1179,19 @@ def _load_clone_for(clone_id: str, consumer: str | None):
     write lock, so the prompt is the one whose owner was checked (cached or not). An owned clone speaks only for its
     owner; anyone else gets what a missing clone gets, so the answer doesn't say it exists. A clone with no recorded
     owner stays open to every caller (docs/api.md#clone-owners). ``consumer`` is None for a caller with no valid
-    bearer. Only a clone's own key is accepted: another spelling would name a prompt whose owner wasn't looked up."""
+    bearer. ``clone_id`` is the clone's key or its bare companion id, which means that key from here on: the owner check,
+    the cache and the refusal are the same for both. Any other spelling is refused, as it would name a prompt whose
+    owner wasn't looked up."""
     match = _CLONE_KEY_RE.fullmatch(clone_id)
-    if match is None:
+    companion_id = match[1] if match else clone_id
+    if not _COMPANION_ID_RE.fullmatch(companion_id):
         raise ValueError(f"Voice clone not found: {clone_id}")
-    with _clone_write_lock(match[1]):
-        if _owned_by_another(match[1], consumer):
-            logger.warning("clone_synthesis_refused", voice_clone_id=match[1])
-            raise ValueError(f"Voice clone not found: {clone_id}")
-        return _get_clone_latents(clone_id)
+    clone_key = f"voice_clones/{companion_id}/prompt.pt"
+    with _clone_write_lock(companion_id):
+        if _owned_by_another(companion_id, consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+            raise ValueError(f"Voice clone not found: {clone_key}")
+        return _get_clone_latents(clone_key)
 
 
 def _resolve_latents(req, consumer: str | None = None) -> tuple:
@@ -1243,11 +1258,33 @@ def _is_oom(exc: BaseException) -> bool:
     return "out of memory" in str(exc).lower()
 
 
+# What a CUDA-stack failure says when it does not say "cuda": a cuBLAS/cuDNN/cuFFT/cuRAND status code, an NCCL
+# error, an NVML report, or the driver's own wording for a dead context. Each of these leaves the process's GPU
+# context unusable, exactly like the "cuda" errors do.
+_GPU_ERROR_MARKERS = (
+    "cuda",
+    "cublas",
+    "cudnn",
+    "cufft",
+    "curand",
+    "nccl",
+    "nvml",
+    "device-side assert",
+    "illegal memory access",
+)
+
+
+def _is_gpu_error(exc: BaseException) -> bool:
+    """True if *exc*'s message names a GPU-stack failure. Out-of-memory is separate: see ``_is_oom``."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _GPU_ERROR_MARKERS)
+
+
 def _note_gpu_fault(exc: Optional[BaseException]) -> None:
     """Mark the worker as needing a restart (``/health`` 503 ``gpu_error``) if a move died on a CUDA error that is not
     an out-of-memory. A move runs in a lease or on the idle timer, where no route turns its error into that answer."""
     global _gpu_fault
-    if exc is not None and not isinstance(exc, GpuUnavailable) and not _is_oom(exc) and "cuda" in str(exc).lower():
+    if exc is not None and not isinstance(exc, GpuUnavailable) and not _is_oom(exc) and _is_gpu_error(exc):
         _gpu_fault = str(exc)
         logger.error("xtts_gpu_fault", error=_gpu_fault)
 
@@ -1262,7 +1299,7 @@ def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]
         gpu_info = _gpu_memory_info()
         logger.error(event, error=str(exc), gpu=gpu_info)
         return JSONResponse(status_code=503, content={"error": "GPU OOM", "detail": str(exc), "gpu": gpu_info})
-    if "cuda" in str(exc).lower():
+    if _is_gpu_error(exc):
         _gpu_fault = str(exc)
         logger.error("xtts_gpu_fault", error=str(exc), exc_info=True)
         return JSONResponse(status_code=500, content={"error": "GPU error; this worker needs a restart"})
@@ -1774,7 +1811,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
             except Exception as exc:  # surface as stream termination
                 aborted = f"generation failed: {exc}"
                 logger.error("xtts_stream_failed", error=str(exc), exc_info=True)
-                if isinstance(exc, RuntimeError) and not _is_oom(exc) and "cuda" in str(exc).lower():
+                if isinstance(exc, RuntimeError) and not _is_oom(exc) and _is_gpu_error(exc):
                     global _gpu_fault
                     _gpu_fault = str(exc)  # /health reports it; see _gpu_error_response
             finally:
@@ -2653,6 +2690,11 @@ async def clone_voice(
 # ── GET /clones ───────────────────────────────────────────────────────────────
 
 
+# GET /clones takes no token, so the consumer that owns a clone is not listed with it: its id is the lookup key
+# for the gated download, delete, replace and synthesis routes.
+_UNLISTED_META_FIELDS = frozenset({"owner"})
+
+
 def _list_clones() -> list[dict]:
     """Enumerate stored clones from S3 by reading their meta.json sidecars."""
     from botocore.exceptions import ClientError
@@ -2672,7 +2714,7 @@ def _list_clones() -> list[dict]:
                     meta = json.loads(buf.getvalue().decode("utf-8"))
                     if not isinstance(meta, dict):
                         raise ValueError("meta.json is not an object")
-                    clones.append(meta)
+                    clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
                 except (ClientError, ValueError, json.JSONDecodeError) as exc:
                     logger.warning("clone_meta_unreadable", key=key, error=str(exc))
     except ClientError as exc:

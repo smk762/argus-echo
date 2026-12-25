@@ -1229,7 +1229,8 @@ def _sampling_params(req, meta: dict | None) -> tuple[float, int]:
     MISO_TOPK. Out-of-range numbers are clamped; junk in meta.json is ignored
     so a hand-edited sidecar cannot fail synthesis.
     """
-    meta = meta or {}
+    if not isinstance(meta, dict):
+        meta = {}
     # Coerced values are clamped to >= the minimums, so `or` only skips None.
     temperature = (
         _coerce_temperature(getattr(req, "temperature", None))
@@ -1670,6 +1671,8 @@ def _request_context_segments(req, speaker: int) -> list:
         if not text:
             raise ValueError(f"context[{index}].text is required")
         samples = _decode_context_audio(item.audio, index)
+        if samples.size == 0:
+            raise ValueError(f"context[{index}].audio is empty")
         total += samples.size
         if total > max_samples:
             raise ValueError(f"context audio totals more than {CONTEXT_MAX_SECONDS:g} s")
@@ -1756,7 +1759,7 @@ def _resolve_context(req, consumer=None):
         if not isinstance(ref_audio, torch.Tensor):
             ref_audio = torch.tensor(ref_audio)
         ref_audio = ref_audio.to(torch.float32).flatten()
-        speaker = int(prompt.get("speaker", DEFAULT_SPEAKER))
+        speaker = _prompt_int(prompt.get("speaker", DEFAULT_SPEAKER), "speaker")
         ref_text = prompt.get("ref_text", "") or ""
         return speaker, [Segment(speaker=speaker, text=ref_text, audio=ref_audio)], voice_meta
 
@@ -2818,8 +2821,12 @@ async def analyze_clips(request: Request):
                 return _upload_refused(exc)
             suffix = os.path.splitext(clip.filename or "")[1] or ".wav"
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-                f.write(data)
+                # Record the path before writing: a write that fails (ENOSPC, say) must still be unlinked.
+                # Listed before the write: the finally above only unlinks what is in raw_paths, and a write that
+                # fails (ENOSPC on temp storage) must not leave the file behind. Same order as _save_clips in
+                # engines/xtts/xtts_server.py (_save_clips) and /clone-voice below.
                 raw_paths.append(f.name)
+                f.write(data)
             names.append(clip.filename or f"clip-{len(names) + 1}")
         result = await asyncio.to_thread(_analyze_clips, raw_paths, names)
     finally:
@@ -3133,8 +3140,9 @@ async def clone_voice(
 # ── GET /clones, download, import ─────────────────────────────────────────────
 
 
-# What a clone was made to say: never part of the unauthenticated listing.
-_UNLISTED_META_FIELDS = frozenset({"ref_text", "reference_text"})
+# What a clone was made to say, and who made it: never part of the unauthenticated listing. `owner` names the
+# consumer whose token owns the clone, and GET /clones takes no token.
+_UNLISTED_META_FIELDS = frozenset({"ref_text", "reference_text", "owner"})
 
 
 def _list_clones() -> list[dict]:
@@ -3146,8 +3154,8 @@ def _list_clones() -> list[dict]:
             meta = json.loads(_storage.get(key).decode("utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError("meta.json is not an object")
-            # The listing takes no token. This server keeps a clone's transcript in its prompt, which only its owner
-            # reads, but a meta.json written by something older (or by hand) may carry one.
+            # The listing takes no token. This server keeps a clone's transcript in its prompt and its consumer in
+            # its owner record, both of which only its owner reads, but a meta.json may carry either.
             clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
         except Exception as exc:
             logger.warning("clone_meta_unreadable", key=key, error=str(exc))
@@ -3329,8 +3337,8 @@ def _prompt_to_safetensors(prompt: dict) -> bytes:
         "format": _ARCHIVE_FORMAT,
         "format_version": _ARCHIVE_FORMAT_VERSION,
         "engine": "miso",
-        "speaker": str(int(prompt.get("speaker", DEFAULT_SPEAKER))),
-        "sample_rate": str(int(prompt.get("sample_rate", SAMPLE_RATE))),
+        "speaker": str(_prompt_int(prompt.get("speaker", DEFAULT_SPEAKER), "speaker")),
+        "sample_rate": str(_prompt_int(prompt.get("sample_rate", SAMPLE_RATE), "sample_rate")),
         "ref_text": str(prompt.get("ref_text", "") or ""),
     }
     return save(tensors, metadata=metadata)
@@ -3353,6 +3361,20 @@ def _safetensors_metadata(data: bytes) -> dict:
     if not (isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values())):
         raise ValueError("prompt.safetensors metadata must map names to strings")
     return metadata
+
+
+def _prompt_int(value, field: str) -> int:
+    """An integral scalar from a clone prompt. A float such as 3.7 is refused, not truncated."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"prompt {field} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    item = getattr(value, "item", None)
+    if callable(item):
+        return _prompt_int(item(), field)
+    raise ValueError(f"prompt {field} must be an integer")
 
 
 def _archive_int(metadata: dict, field: str, default: int) -> int:

@@ -665,6 +665,21 @@ DOC_FILES = [
 DOC_FINGERPRINT = "311b8ed7abed4ae45274fedccda241ff6d0a129db13ea34b25b9fe0431de2649"
 
 
+def test_load_refuses_checkpoint_files_that_change_while_they_are_read(mgr, coqui, monkeypatch):
+    real = _FakeXtts.load_checkpoint
+
+    def swap(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
+        real(self, config, checkpoint_dir=checkpoint_dir, checkpoint_path=checkpoint_path, use_deepspeed=use_deepspeed)
+        path = checkpoint_path or (str(checkpoint_dir) + "/model.pth")
+        with open(path, "wb") as fh:
+            fh.write(b"replaced after the load read the original bytes")
+
+    monkeypatch.setattr(_FakeXtts, "load_checkpoint", swap)
+    with pytest.raises(RuntimeError, match="changed while"):
+        mgr._load_to_cpu()
+    assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
+
+
 def test_fingerprint_matches_the_documented_example():
     assert xs._fingerprint(DOC_FILES) == DOC_FINGERPRINT
     by_hand = (

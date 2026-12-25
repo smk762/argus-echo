@@ -53,7 +53,8 @@ def _language_codes(value: ast.AST) -> set[str]:
 
     A dict contributes its keys only: values are display names and are not split into tokens.
     A string is split only when it is the whitespace-delimited code list (the assignment itself,
-    or the receiver of ``.split()``). An element of a list, tuple or set is one code.
+    or the receiver of ``.split()``). An element of a list, tuple or set is one code; a display
+    name there is not a code and is dropped.
     """
     if isinstance(value, ast.Dict):
         codes: set[str] = set()
@@ -77,12 +78,23 @@ def _language_codes(value: ast.AST) -> set[str]:
                 codes.add(arg.value)
             else:
                 codes |= _language_codes(arg)
+        # ``dict(en="English", fr="French")`` names its codes in the keywords, not in args.
+        is_dict_call = (isinstance(func, ast.Name) and func.id == "dict") or (
+            isinstance(func, ast.Attribute) and func.attr == "dict"
+        )
+        if is_dict_call:
+            for kw in value.keywords:
+                if kw.arg is None:
+                    codes |= _language_codes(kw.value)
+                else:
+                    codes.add(kw.arg)
         return codes
     if isinstance(value, ast.List | ast.Tuple | ast.Set):
         codes = set()
         for elt in value.elts:
             if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                codes.add(elt.value)
+                if not any(c.isspace() for c in elt.value):
+                    codes.add(elt.value)
             else:
                 codes |= _language_codes(elt)
         return codes
@@ -132,7 +144,20 @@ def test_the_language_list_scan_takes_dict_keys_and_splits_only_a_code_string() 
     flat = 'LANGUAGES = "en fr zh"\n'
     assert _assigned_languages(flat) == {"en", "fr", "zh"}
     listed = 'LANGUAGES = ["en", "Mandarin Chinese"]\n'
-    assert _assigned_languages(listed) == {"en", "Mandarin Chinese"}
+    assert _assigned_languages(listed) == {"en"}
+
+
+def test_the_language_list_scan_reads_keyword_form_dict_calls() -> None:
+    # ``dict(en="English")`` carries its codes as keyword names; reading only args would yield an empty set and
+    # every comparison against it would pass vacuously.
+    keyword_form = 'LANGUAGES = dict(en="English", zh="Mandarin Chinese")\n'
+    assert _assigned_languages(keyword_form) == {"en", "zh"}
+    mixed = 'LANGUAGES = dict({"en": "English"}, fr="French")\n'
+    assert _assigned_languages(mixed) == {"en", "fr"}
+    expanded = 'LANGUAGES = dict(**{"en": "English", "fr": "French"})\n'
+    assert _assigned_languages(expanded) == {"en", "fr"}
+    # The keyword names are codes, so a differing keyword-form list is caught, not silently accepted.
+    assert _assigned_languages('LANGUAGES = dict(en="English")\n') != _assigned_languages(keyword_form)
 
 
 def _is_stt_url_name(name: str) -> bool:
@@ -221,16 +246,16 @@ def _request_stt_url_reads(source: str) -> list[str]:
                     alias = _from_call(default)
                     if alias and _is_stt_url_name(alias):
                         found.append(alias)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and _is_stt_url_name(node.target.id):
-            value_is_request = isinstance(node.value, ast.Call) and (
-                (isinstance(node.value.func, ast.Name) and node.value.func.id in {"Form", "Query", "Field", "Body"})
-                or (
-                    isinstance(node.value.func, ast.Attribute)
-                    and node.value.func.attr in {"Form", "Query", "Field", "Body"}
-                )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            alias = _from_call(node.value) if isinstance(node.value, ast.Call) else None
+            value_is_request = alias is not None or (
+                isinstance(node.value, ast.Call) and _marks_request_input(node.value.func)
             )
-            if id(node) in class_fields or value_is_request:
+            target_is_request = _is_stt_url_name(node.target.id) and (id(node) in class_fields or value_is_request)
+            if target_is_request and not (alias and _is_stt_url_name(alias)):
                 found.append(node.target.id)
+            if alias and _is_stt_url_name(alias):
+                found.append(alias)
         elif (
             isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "getlist"}
         ):
@@ -291,6 +316,12 @@ def test_the_stt_url_scan_catches_annotated_aliases() -> None:
     assert _request_stt_url_reads('def f(x: typing.Annotated[str, fastapi.Form(alias="stt_url")]): ...') == ["stt_url"]
     assert _request_stt_url_reads('def f(x: Annotated[str, Form(alias="language")]): ...') == []
     assert _request_stt_url_reads("def f(x: Annotated[str, Form()]): ...") == []
+
+
+def test_the_stt_url_scan_catches_annotated_assignment_aliases() -> None:
+    for helper in ("Field", "Query", "Form", "Body", "Header"):
+        source = f'endpoint: str = {helper}(alias="stt_url")'
+        assert _request_stt_url_reads(source) == ["stt_url"]
 
 
 def test_the_stt_url_scan_ignores_helper_arguments() -> None:
@@ -1613,19 +1644,24 @@ def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
 
 
 def _voice_policy_resources(doc: str) -> set[str]:
-    """Key suffixes of every Resource value in the doc's JSON policy blocks and inline statements.
+    """Key suffixes of every Resource ARN in the doc's JSON policy blocks and inline statements.
 
-    ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. Every other quoted value is
-    kept as written — a bare ``*``, a wildcard ARN such as ``arn:aws:s3:*:*:*``, or an ARN outside the
-    voice bucket — so a bucket-wide grant cannot disappear from the set.
-    Both array (``"Resource": [...]``) and scalar (``"Resource": "arn:..."``) forms are collected
-    across the whole doc, so a statement outside a fence still counts.
+    ``arn:aws:s3:::voice/generated/voice/*`` yields ``generated/voice/*``. An ARN that is not
+    ``voice/<key>`` (and any non-ARN value such as ``"*"``) is kept as written, so a broad grant
+    cannot disappear from the set. Both array (``"Resource": [...]``) and scalar
+    (``"Resource": "arn:..."``) forms are collected across the whole doc, so a statement outside a
+    fence still counts.
     """
-    resources: list[str] = []
-    for value in re.findall(r'"Resource"\s*:\s*(\[[^\]]*\]|"[^"]*")', doc, re.S):
-        for resource in re.findall(r'"([^"]*)"', value):
-            resources.append(resource.removeprefix("arn:aws:s3:::voice/"))
-    return set(resources)
+    keys: list[str] = []
+    for array, scalar in re.findall(r'"Resource"\s*:\s*(?:\[(.*?)\]|"([^"]*)")', doc, re.S):
+        values = re.findall(r'"([^"]*)"', array) if array else [scalar]
+        for raw in values:
+            resource = raw.strip()
+            if resource.startswith("arn:aws:s3:::"):
+                resource = resource.removeprefix("arn:aws:s3:::").removeprefix("voice/")
+            if resource:
+                keys.append(resource)
+    return set(keys)
 
 
 def _bucket_wildcard(resource: str) -> bool:
@@ -1635,7 +1671,7 @@ def _bucket_wildcard(resource: str) -> bool:
     # ``voice*`` and ``voice/*`` grant a whole bucket; ``generated/voice/*`` has a prefix after the bucket.
     if not resource.endswith("*"):
         return False
-    body = resource[:-1].rstrip("/")
+    body = resource[:-1].strip("/")
     return "/" not in body
 
 
@@ -1691,21 +1727,32 @@ def test_the_voice_policy_scan_sees_a_later_public_statement() -> None:
     )
     assert "voice_clones/*" in _voice_policy_resources(same_array)
 
-    # Scalar Resource statements (inside or outside a json fence) and compact spacing must be caught too.
+    # Scalar Resource statements (inside or outside a json fence), wildcards and compact spacing must be caught too.
     assert _voice_policy_resources('```json\n{"Resource": "arn:aws:s3:::voice/*"}\n```') == {"*"}
-    # An ARN outside the voice/ prefix with no key in it is kept as written, not silently dropped.
-    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::*"}') == {"arn:aws:s3:::*"}
-    assert _voice_policy_resources('{"Resource":["arn:aws:s3:::voice/voice_clones/*"]}') == {"voice_clones/*"}
-    # A bare star grants every resource and must not vanish: the scan used to keep only arn:aws:s3::: strings.
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::*"}') == {"*"}
     assert _voice_policy_resources('{"Resource": "*"}') == {"*"}
-    assert _voice_policy_resources('{"Resource": ["*"]}') == {"*"}
+    assert _voice_policy_resources('{"Resource": ["arn:aws:s3:::voice/generated/voice/*", "*"]}') == {
+        "generated/voice/*",
+        "*",
+    }
     assert _voice_policy_resources('{"Resource": "arn:aws:s3:*:*:*"}') == {"arn:aws:s3:*:*:*"}
+    assert _voice_policy_resources('{"Resource":["arn:aws:s3:::voice/voice_clones/*"]}') == {"voice_clones/*"}
 
-    # Bucket-wide patterns like voice/* must be rejected while scoped prefixes like voice/generated/* pass.
+    # Bucket-wide patterns like voice/* (with or without leading slash) must be rejected while scoped prefixes pass.
     assert _bucket_wildcard("voice/*") is True
+    assert _bucket_wildcard("/voice/*") is True
+    assert _bucket_wildcard("/voice*") is True
     assert _bucket_wildcard("other/*") is True
     assert _bucket_wildcard("voice/generated/*") is False
     assert _bucket_wildcard("generated/voice/*") is False
+    # A leading slash must not hide a whole-bucket grant: rstrip("/") left "/voice" and looked "scoped".
+    assert _bucket_wildcard("/voice/*") is True
+    assert _bucket_wildcard("/voice*") is True
+    assert _bucket_wildcard("/voice/generated/*") is False
+    assert _voice_policy_resources('{"Resource": "arn:aws:s3:::/voice/*"}') == {"/voice/*"}
+    assert any(
+        _bucket_wildcard(resource) for resource in _voice_policy_resources('{"Resource": "arn:aws:s3:::/voice/*"}')
+    )
 
 
 def test_the_docs_say_grok_media_is_an_unguessable_capability_url() -> None:
@@ -1725,6 +1772,14 @@ def test_the_docs_say_to_set_grok_public_url_when_widening_the_bind() -> None:
     run_it = text.split("## Run it", 1)[1].split("## ", 1)[0]
     assert "ECHO_BIND" in run_it and "GROK_PUBLIC_URL" in run_it
     assert "localhost:8145" in run_it
+
+
+def test_the_docs_warn_that_grok_media_capability_uses_public_url_transport() -> None:
+    text = " ".join((ROOT / "docs" / "grok.md").read_text().split()).lower()
+    assert "not loopback" in text
+    assert "https://" in text and "grok_public_url" in text
+    assert "capability" in text and "token-free" in text
+    assert "exposed on that transport" in text
 
 
 def test_the_docs_say_grok_records_who_made_a_voice() -> None:
@@ -1837,9 +1892,9 @@ def _python_path_mismatches(dockerfile: str) -> list[str]:
     if base is None:
         raise AssertionError("final stage has no pinned python:X.Y base image")
     body = "\n".join(_final_stage(instructions))
-    # A trailing slash is not required: /usr/bin/python3.11 and ENV PYTHON=/usr/bin/python3.11
+    # A trailing slash is not required: /usr/bin/python3.11, /usr/bin/python3.11.2 and ENV PYTHON=/usr/bin/python3.11
     # name a version at a path-segment boundary just as /usr/lib/python3.11/site-packages does.
-    return [v for v in re.findall(r"""/python(\d+\.\d+)(?=[/\s"']|$)""", body) if v != base]
+    return [v for v in re.findall(r"""/python(\d+\.\d+)(?:\.\d+)*(?=[/\s"']|$)""", body) if v != base]
 
 
 def test_a_site_packages_path_names_the_images_own_python() -> None:
@@ -1863,6 +1918,8 @@ def test_the_python_path_scan_bites() -> None:
         'FROM python:3.13-slim\nCMD ["/usr/bin/python3.11"]\n',
         "FROM python:3.13-slim\nENV PYTHON='/usr/bin/python3.11'\n",
         "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11",
+        "FROM python:3.13-slim\nENV LD_LIBRARY_PATH=/usr/lib/python3.11.2/site-packages\n",
+        "FROM python:3.13-slim\nENV PYTHON=/usr/bin/python3.11.1\n",
     ):
         assert _python_path_mismatches(bare) == ["3.11"], bare
         assert _python_path_mismatches(bare.replace("python3.11", "python3.13")) == []
@@ -2034,9 +2091,26 @@ def _imports(source: str) -> set[str]:
 def _uncopied_modules(engine: Path) -> set[str]:
     """The engine's own modules that a file its Dockerfile copies imports, and that the Dockerfile leaves out."""
     dockerfile = (engine / "Dockerfile").read_text().replace("\\\n", " ")
-    copied = {Path(w).name for line in dockerfile.splitlines() if line.startswith("COPY ") for w in line.split()[1:-1]}
     local = {p.stem for p in engine.glob("*.py")}
-    shipped = {name for name in local if f"{name}.py" in copied}
+    shipped: set[str] = set()
+    for line in dockerfile.splitlines():
+        if not line.startswith("COPY "):
+            continue
+        words = line.split()[1:]
+        if any(w.startswith("--from=") for w in words):
+            continue
+        sources = [w for w in words[:-1] if not w.startswith("--")]
+        for src in sources:
+            if src in (".", "./", engine.name, f"{engine.name}/"):
+                shipped |= local
+            elif any(ch in src for ch in "*?["):
+                shipped |= {p.stem for p in engine.glob(src) if p.parent == engine and p.suffix == ".py"}
+            elif Path(src).name.endswith(".py"):
+                stem = Path(src).stem
+                if stem in local:
+                    shipped.add(stem)
+    if local and not shipped:
+        return set(local)
     needed = {name for module in shipped for name in _imports((engine / f"{module}.py").read_text())}
     return (needed & local) - shipped
 
@@ -2054,22 +2128,49 @@ def test_the_image_module_check_sees_a_missing_one(tmp_path: Path) -> None:
     assert _uncopied_modules(tmp_path) == {"helper"}
     (tmp_path / "Dockerfile").write_text("COPY server.py helper.py ./\n")
     assert _uncopied_modules(tmp_path) == set()
+    # Directory/glob copies expand against the engine directory, and a COPY that ships no .py fails.
+    (tmp_path / "Dockerfile").write_text("COPY server*.py ./\n")
+    assert _uncopied_modules(tmp_path) == {"helper"}
+    (tmp_path / "Dockerfile").write_text("COPY *.py ./\n")
+    assert _uncopied_modules(tmp_path) == set()
+    (tmp_path / "Dockerfile").write_text("COPY . /app\n")
+    assert _uncopied_modules(tmp_path) == set()
+    (tmp_path / "Dockerfile").write_text("COPY data/ /app/data/\n")
+    assert _uncopied_modules(tmp_path) == {"server", "helper"}
 
 
 def _vram_shortfalls(manifest: str) -> list[str]:
     """Residents whose ``vram_mb`` isn't above a ``measured peak N GB`` in the comment before them. The unit is
     ambiguous there, so N is read as GiB, the larger of the two."""
     short: list[str] = []
-    peaks: list[float] = []
+    pre_peaks: list[float] = []
+    resident_peaks: list[float] = []
     name = ""
+    open_block = False
+    in_resident = False
     for line in manifest.splitlines():
-        if line.lstrip().startswith("#"):
-            peaks += [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+        stripped = line.strip()
+        if not stripped:
+            in_resident = False
+        elif stripped.startswith("#"):
+            found = [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
+            if in_resident:
+                resident_peaks += found
+            else:
+                pre_peaks += found
         elif match := re.match(r"\s*- name:\s*(\S+)", line):
+            if open_block:  # the block just closed had no vram_mb line: its peaks belong to nobody else
+                resident_peaks = []
             name = match[1]
+            open_block = True
+            resident_peaks = pre_peaks
+            pre_peaks = []
+            in_resident = True
         elif match := re.match(r"\s*vram_mb:\s*(\d+)", line):
-            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in peaks if int(match[1]) <= peak]
-            peaks = []
+            short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in resident_peaks if int(match[1]) <= peak]
+            resident_peaks = []
+            in_resident = False
+            open_block = False
     return short
 
 
@@ -2078,8 +2179,29 @@ def test_vram_budgets_are_above_their_measured_peak() -> None:
     entry = "  # measured peak 18.1 GB of device memory\n  - name: miso\n    vram_mb: {}\n"
     assert _vram_shortfalls(entry.format(18500)) == ["miso: 18500 MiB <= 18534 MiB"]
     assert _vram_shortfalls(entry.format(18700)) == []
+    # An unconsumed peak comment on a resident without vram_mb must not carry over to the next resident.
+    no_vram_first = (
+        "  # measured peak 18.1 GB of device memory\n"
+        "  - name: first\n"
+        "    adapter: argus-http\n"
+        "  - name: second\n"
+        "    vram_mb: 2000\n"
+    )
+    assert _vram_shortfalls(no_vram_first) == []
     manifest = (ROOT / "gpu-tenant.yaml").read_text()
     assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
+    assert _vram_shortfalls(manifest) == []
+
+
+def test_a_peak_comment_only_applies_to_the_resident_it_precedes() -> None:
+    # A resident with a measured peak but no vram_mb line must not hand that peak to the next resident.
+    manifest = (
+        "  # measured peak 18.1 GB of device memory\n"
+        "  - name: first\n"
+        "    cpu: 100m\n"
+        "  - name: second\n"
+        "    vram_mb: 18500\n"
+    )
     assert _vram_shortfalls(manifest) == []
 
 
@@ -2091,6 +2213,21 @@ def test_the_miso_cpu_idle_docs_keep_the_never_unload_sentinel() -> None:
     assert "-1" in text and "never unloads" in text, text
 
 
+def test_the_miso_cpu_idle_docs_qualify_the_added_together_sum() -> None:
+    """-1 (any negative) means never: plain addition read GPU=-1 with CPU=300 as a real 299 s idle
+    timeout, so an operator on a CPU-only host could not get the never-unload behaviour it asks for."""
+    doc = (ROOT / "docs" / "miso-config.md").read_text()
+    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
+    assert paragraph, "miso-config.md has no CPU-only idle paragraph"
+    text = paragraph.group(0)
+    assert "negative" in text, text
+    assert re.search(r"[^.\n]*never unloads[^.\n]*", text), text
+    # The sum is stated only for values that are not negative, so -1 can't be read as part of it.
+    sum_sentence = re.search(r"[^.\n]*added together[^.\n]*", text)
+    assert sum_sentence, text
+    assert "0" in sum_sentence.group(0), sum_sentence.group(0)
+
+
 def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> None:
     doc = (ROOT / "docs" / "miso-api.md").read_text()
     section = re.search(r"^## POST /clone-voice\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
@@ -2098,6 +2235,14 @@ def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> 
     status = re.search(r"^Status:.*?(?=\n\n|\Z)", section["body"], re.M | re.S)
     assert status, "clone-voice has no Status paragraph"
     assert "reference_text" in status.group(0) and "422" in status.group(0), status.group(0)
+
+
+def test_the_miso_download_section_documents_auth_and_ownership() -> None:
+    doc = (ROOT / "docs" / "miso-api.md").read_text()
+    section = re.search(r"^## GET /clones/\{companion_id\}/download\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
+    assert section, "miso-api.md has no download section"
+    body = section["body"]
+    assert "ECHO_CLONE_TOKENS" in body and "503" in body and "404" in body and "owner" in body, body
 
 
 def test_the_040_changelog_does_not_call_grok_synthesis_unchanged() -> None:
@@ -2113,6 +2258,25 @@ def test_the_env_example_does_not_treat_a_blank_admin_token_as_valid() -> None:
     text = (ROOT / ".env.example").read_text()
     assert "A blank ARGUS_ADMIN_TOKEN= is still forwarded and defines the variable" not in text
     assert "blank ARGUS_ADMIN_TOKEN" in text
+
+
+def test_the_watermark_contract_is_per_route_not_per_engine() -> None:
+    # pack-argus-echo-baeea81dae: Miso marks /synthesise and leaves /synthesise/stream unmarked, so a consumer that
+    # treats the engine as watermarked and plays the stream gets unmarked audio. The contract, docs and changelog
+    # must say watermarking is a property of the route, not the engine.
+    per_route = re.compile(r"per[- ]route\s+property,?\s+not\s+per[- ]engine", re.I)
+    api = (ROOT / "docs" / "api.md").read_text()
+    contract = (ROOT / "src" / "argus_echo" / "contract" / "tts.py").read_text()
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    for name, text in (("docs/api.md", api), ("contract/tts.py", contract), ("CHANGELOG.md", changelog)):
+        assert per_route.search(text), f"{name} does not state that watermarking is per-route, not per-engine"
+    # The stream route is named as the unmarked one for Miso, so a reader can't take the engine as watermarked.
+    assert re.search(r"Miso's\s+`?/?synthesise`?\s+marks\s+the\s+stored\s+clip", api), (
+        "api.md does not name Miso's /synthesise as the marked route"
+    )
+    # stream_watermark documents that its value describes the stream, not the engine.
+    docstring = re.search(r'def stream_watermark.*?"""(.*?)"""', contract, re.S)
+    assert docstring and re.search(r"this stream, not the engine", docstring.group(1)), docstring and docstring.group(1)
 
 
 def test_miso_requirements_test_pins_the_locked_cortex() -> None:

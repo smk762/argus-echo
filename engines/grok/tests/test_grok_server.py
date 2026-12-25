@@ -128,12 +128,17 @@ def test_health_lists_xais_languages_and_the_fields_grok_honours(xai, client):
 
 
 def test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch):
-    monkeypatch.delenv("XAI_API_KEY")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     r = client.get("/health")
     assert r.status_code == 200
     body = r.json()
     assert (body["status"], body["model_state"], body["error"]) == ("degraded", "error", "XAI_API_KEY is not set")
     assert body["checks"]["api_key"]["ok"] is False
+
+
+def test_health_without_a_key_when_the_variable_is_already_absent(xai, client, monkeypatch):
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    test_health_without_a_key_is_degraded_and_still_200(xai, client, monkeypatch)
 
 
 # ── synthesis ──
@@ -173,6 +178,16 @@ def test_speed_is_clamped_to_xais_range_and_other_engines_fields_are_ignored(xai
     first, second = xai.bodies("/v1/tts")
     assert first["speed"] == 1.5 and "voice_description" not in first and "seed" not in first
     assert second["speed"] == 0.7 and second["replace"] == {"Argus": "AR-gus"}
+
+
+def test_stream_latency_is_clamped_to_xais_range_not_refused(xai, client):
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    # Out of xAI's 0-2: clamped, as `speed` is, rather than a 422 or a value xAI would refuse.
+    for latency in (9, -1, 0):
+        body = {"text": "a", "optimize_streaming_latency": latency}
+        assert client.post("/synthesise/stream", json=body).status_code == 200
+    client.post("/synthesise/stream", json={"text": "a"})
+    assert [b["optimize_streaming_latency"] for b in xai.bodies("/v1/tts")] == [2, 0, 0, gs.STREAM_LATENCY]
 
 
 def test_unset_or_non_positive_speed_is_not_sent(xai, client):
@@ -231,11 +246,18 @@ def test_store_wav_refuses_a_name_that_leaves_the_data_dir(tmp_path, monkeypatch
 
 def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert tmp_path == gs.DATA_DIR  # the 404s below are the name check's, not a media root that is somewhere else
-    (tmp_path / ("a" * 32 + ".wav")).write_bytes(b"RIFF")
-    assert client.get("/media/" + "a" * 32 + ".wav").content == b"RIFF"
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    synthesised = client.post("/synthesise", json={"text": "hello"})
+    assert synthesised.status_code == 200
+    name = synthesised.json()["audio_url"].rsplit("/media/", 1)[1]
+    assert gs._MEDIA_NAME_RE.fullmatch(name)  # the server's own name is one of the forms it allows
+    served = client.get(f"/media/{name}")
+    assert served.status_code == 200 and served.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(served.content)) as w:
+        assert w.readframes(w.getnframes()) == PCM
     (tmp_path / "secret.txt").write_text("x")
-    for name in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):
-        assert client.get(f"/media/{name}").status_code == 404
+    for bad in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):  # nothing but the server's own names
+        assert client.get(f"/media/{bad}").status_code == 404
 
 
 def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
@@ -250,7 +272,7 @@ def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
 
 
 def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
-    monkeypatch.delenv("XAI_API_KEY")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     for path in ("/synthesise", "/synthesise/stream"):
         r = client.post(path, json={"text": "hi"})
         assert r.status_code == 503 and "XAI_API_KEY" in r.json()["error"]
@@ -361,7 +383,7 @@ def test_the_budget_counts_only_what_xai_took_and_starts_again_each_utc_day(xai,
     xai.routes[("POST", "/v1/tts")] = httpx.Response(500)
     for path in ("/synthesise", "/synthesise/stream"):
         assert client.post(path, json={"text": "abcdefgh"}).status_code == 503
-    monkeypatch.delenv("XAI_API_KEY")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     assert client.post("/synthesise", json={"text": "abcdefgh"}).status_code == 503
     monkeypatch.setenv("XAI_API_KEY", KEY)
     assert gs._spent_today() == 0  # nothing rendered, nothing counted

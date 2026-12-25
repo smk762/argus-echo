@@ -310,8 +310,19 @@ class CloneOwnerTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 200, r.text)
         (listed,) = r.json()["clones"]
         self.assertNotIn("what alice said", r.text)
-        self.assertEqual({k: v for k, v in meta.items() if "text" not in k}, listed)
+        self.assertEqual({k: v for k, v in meta.items() if "text" not in k and k != "owner"}, listed)
         self.assertEqual(self.meta()["ref_text"], "what alice said")  # the stored file is untouched
+
+    def test_the_listing_never_names_the_consumer_that_owns_a_clone(self):
+        # GET /clones takes no token, and the clone ids it lists are the lookup keys for the gated download,
+        # delete, replace and synthesis routes: who owns a clone is behind those, not in the listing.
+        self.own("alice")
+        r = self.client.get("/clones")
+        self.assertEqual(r.status_code, 200, r.text)
+        (listed,) = r.json()["clones"]
+        self.assertNotIn("owner", listed)
+        self.assertNotIn("argus-mask", r.text)
+        self.assertEqual(self.meta()["owner"], "argus-mask")  # the stored file is untouched
 
     def test_the_owner_check_and_the_load_hold_the_clones_write_lock(self):
         self.own("alice")

@@ -22,7 +22,9 @@ uvx argus-echo check http://localhost:8145 --speak "Hello from Grok." --speaker 
 Compose publishes the port on `ECHO_BIND`, which defaults to `127.0.0.1`: only this host reaches the engine until
 you set `ECHO_BIND` to a LAN address or `0.0.0.0`. When you widen `ECHO_BIND`, set `GROK_PUBLIC_URL` to the URL
 clients use to fetch `/synthesise`'s WAV (`audio_url` otherwise stays `http://localhost:8145`, which a remote
-client cannot reach). Synthesis is billed, so it needs a consumer's token from
+client cannot reach). If that URL is not loopback, use an `https://` `GROK_PUBLIC_URL`: `audio_url` is the
+capability for the token-free `GET /media/{name}`, so the capability (and the audio it grants) is exposed on
+that transport. Synthesis is billed, so it needs a consumer's token from
 `ECHO_CLONE_TOKENS` wherever the port is. `GROK_DAILY_CHARS` is one engine-wide total, not an allowance per
 consumer: every caller shares it, and one consumer can spend all of it
 ([The key and login](#the-key-and-login)).
@@ -87,7 +89,7 @@ Echo offers no detection HTTP route for Grok or any other engine. Per-engine mar
 | `seed` | Accepted and ignored (`/synthesise` always returns `seed: null`): xAI offers no seed, so the output isn't reproducible |
 | `text_normalization` | Grok only: speak numbers and abbreviations as words (default `GROK_TEXT_NORMALIZATION`) |
 | `replace` | Grok only: pronunciations, `{"phrase": "respelling or IPA"}` (xAI allows up to 200 entries) |
-| `optimize_streaming_latency` | Grok only, streams only: `0` best quality, `2` fastest first audio (default `GROK_STREAM_LATENCY`, 1) |
+| `optimize_streaming_latency` | Grok only, streams only: `0` best quality, `2` fastest first audio (clamped to `0`–`2`, not refused; default `GROK_STREAM_LATENCY`, 1) |
 
 The other engines' fields (`voice_description`, `instruction`, `emotion`, `device`, Miso's sampling fields) are
 accepted and ignored.
@@ -186,7 +188,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) and where the day's character count (`daily-chars`) is stored. The volume has to outlive the process, or a restart clears the budget |
 | `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url`. Set it to the URL clients use when `ECHO_BIND` is not loopback |
 | `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept (`0` keeps them) |
-| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit) |
+| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit). When both this and `GROK_MEDIA_TTL_S` are `0`, WAV files grow without bound until the volume fills |
 
 ## Licences
 

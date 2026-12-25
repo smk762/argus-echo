@@ -578,6 +578,12 @@ class MetaSizeCapTests(_Base):
             self.assertIsNone(tts_server._read_meta(self.s3, "big"))
         self.assertLessEqual(self.written, tts_server._MAX_META_BYTES + 8192)
 
+    def test_owner_check_does_not_read_an_oversized_meta(self):
+        body = json.dumps({"owner": "other", "pad": "x" * (2 * tts_server._MAX_META_BYTES)}).encode()
+        self.s3.put_object(None, "voice_clones/big/meta.json", body)
+        with self.assertRaises(RuntimeError):
+            tts_server._owned_by_another("big", "me")
+
     def test_a_meta_at_the_cap_is_read(self):
         body = json.dumps({"companion_id": "ok", "pad": ""}).encode()
         body = body[:-2] + b"x" * (tts_server._MAX_META_BYTES - len(body)) + b'"}'
@@ -1306,6 +1312,14 @@ class AnalyzeClipsTests(unittest.TestCase):
         self.assertEqual(r.status_code, 503)
         self.assertEqual(self.mgr._in_use, 0)
 
+    def test_a_cuda_error_that_is_not_oom_is_not_reported_as_oom(self):
+        self.base.create_voice_clone_prompt.side_effect = RuntimeError("CUDA error: device-side assert triggered")
+        r = self._post([("a.wav", encode(speechy()))])
+        self.assertEqual(r.status_code, 200, r.text)
+        clip = r.json()["clips"][0]
+        self.assertTrue(any(f.startswith("embed_failed:") for f in clip["flags"]), clip["flags"])
+        self.assertNotIn("GPU OOM", r.text)
+
     def test_other_embedding_failure_is_a_flag(self):
         self.base.create_voice_clone_prompt.side_effect = ValueError("bad audio")
         r = self._post([("a.wav", encode(speechy()))])
@@ -1407,6 +1421,17 @@ class OwnerTests(_Base):
         self.assertEqual(r.status_code, 422, r.text)
         return r.json()["error"]
 
+    def test_the_listing_never_names_the_consumer_that_owns_a_clone(self):
+        # GET /clones takes no token, and the clone ids it lists are the lookup keys for the gated download,
+        # delete, replace and synthesis routes: who owns a clone is behind those, not in the listing.
+        self.own("alice")
+        r = self.client.get("/clones")
+        self.assertEqual(r.status_code, 200, r.text)
+        (listed,) = r.json()["clones"]
+        self.assertNotIn("owner", listed)
+        self.assertNotIn("argus-mask", r.text)
+        self.assertEqual(self.meta()["owner"], "argus-mask")  # the stored file is untouched
+
     def test_only_the_owner_synthesises_in_an_owned_clones_voice(self):
         self.own("alice")
         self.own("bob", "-")
@@ -1446,15 +1471,39 @@ class OwnerTests(_Base):
         self.s3.refuse_delete.clear()
         self.assertEqual(tts_server._delete_clone("alice"), 2)
 
-    def test_only_a_clones_own_key_is_a_voice_clone_id(self):
+    def test_a_bare_companion_id_is_the_same_clone_with_the_same_owner(self):
+        self.own("alice")
+        base = tts_server._mgr._base_model
+        base.generate_voice_clone.side_effect = tts_server.RequestRefused("reached generation")
+        refused = "Voice clone prompt not found: voice_clones/{}/prompt.pt"
+        for path in ("/synthesise", "/synthesise/stream"):
+            with self.subTest(path=path):
+                tts_server._clone_cache.clear()
+                base.generate_voice_clone.reset_mock()
+                for token in (None, COMPOSER, "not-a-token-0123456789"):
+                    # The same words as for a clone that isn't there, so a refusal doesn't say this one exists.
+                    self.assertEqual(self.speak(path, token, "alice"), refused.format("alice"))
+                    self.assertEqual(self.speak(path, token, "nobody"), refused.format("nobody"))
+                base.generate_voice_clone.assert_not_called()
+                self.assertEqual(self.speak(path, MASK, "alice"), "reached generation")
+                # Cached under the clone's key only: a replace or delete evicts that one.
+                self.assertEqual(list(tts_server._clone_cache), ["voice_clones/alice/prompt.pt"])
+                self.assertEqual(self.speak(path, COMPOSER, "alice"), refused.format("alice"))
+
+    def test_only_a_clones_own_key_or_id_is_a_voice_clone_id(self):
         # Any other spelling would be looked up without knowing whose clone it is.
         self.own("alice")
         prompt = self.s3.objects["voice_clones/alice/prompt.safetensors"]
         for key in (
             "voice_clones//alice/prompt.pt",
             "/voice_clones/alice/prompt.pt",
-            "alice",
             "voice_clones/alice/prompt.pt\n",
+            "voice_clones/alice",
+            "alice/prompt.pt",
+            "../alice",
+            "alice\n",
+            " alice",
+            "a" * 65,
         ):
             self.s3.objects[key] = self.s3.objects[tts_server._prompt_object(key)] = prompt
             for consumer in (None, "argus-mask"):

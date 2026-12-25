@@ -16,6 +16,18 @@ MASK, COMPOSER = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef
 TOKENS = f"argus-mask:{MASK},agent-composer:{COMPOSER}"
 
 
+def test_the_listing_never_names_the_consumer_that_owns_a_clone(env):
+    # GET /clones takes no token, and the clone ids it lists are the lookup keys for the gated download, delete,
+    # replace and synthesis routes: who owns a clone is behind those, not in the listing.
+    _store(env, "alice", "argus-mask")
+    r = env.client.get("/clones")
+    assert r.status_code == 200, r.text
+    (listed,) = r.json()["clones"]
+    assert "owner" not in listed
+    assert "argus-mask" not in r.text
+    assert json.loads(env.s3.objects["voice_clones/alice/meta.json"])["owner"] == "argus-mask"  # stored file intact
+
+
 class _S3:
     """One bucket, the engine's. A call that names any other bucket fails the test: these tests are about who may
     reach a clone, and a read, listing or delete aimed at the wrong bucket must not pass for the right one."""
@@ -278,11 +290,36 @@ def test_only_the_owner_synthesises_in_an_owned_clones_voice(env, spoken, path):
     assert len(spoken) == 2
 
 
-def test_only_a_clones_own_key_is_a_voice_clone_id(env):
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+def test_a_bare_companion_id_is_the_same_clone_with_the_same_owner(env, spoken, path):
+    _store(env, "alice", "argus-mask")
+    for token in (None, COMPOSER, "not-a-token-0123456789"):
+        # The same words as for a clone that isn't there, so a refusal doesn't say this one exists.
+        assert _speak(env, path, token, "alice") == "Voice clone not found: voice_clones/alice/prompt.pt"
+        assert _speak(env, path, token, "nobody") == "Voice clone not found: voice_clones/nobody/prompt.pt"
+    assert spoken == []
+    assert _speak(env, path, MASK, "alice") == "reached generation"
+    # Cached under the clone's key only: a replace or delete evicts that one.
+    assert list(xs._clone_cache) == ["voice_clones/alice/prompt.pt"]
+    assert _speak(env, path, COMPOSER, "alice") == "Voice clone not found: voice_clones/alice/prompt.pt"
+    assert len(spoken) == 1
+
+
+def test_only_a_clones_own_key_or_id_is_a_voice_clone_id(env):
     # Any other spelling would be looked up without knowing whose clone it is.
     _store(env, "alice", "argus-mask")
     prompt = env.s3.objects["voice_clones/alice/prompt.safetensors"]
-    for key in ("voice_clones//alice/prompt.pt", "/voice_clones/alice/prompt.pt", "alice", "voice_clones/alice/prompt.pt\n"):
+    for key in (
+        "voice_clones//alice/prompt.pt",
+        "/voice_clones/alice/prompt.pt",
+        "voice_clones/alice/prompt.pt\n",
+        "voice_clones/alice",
+        "alice/prompt.pt",
+        "../alice",
+        "alice\n",
+        " alice",
+        "a" * 65,
+    ):
         env.s3.objects[key] = env.s3.objects[xs._prompt_object(key)] = prompt
         for consumer in (None, "argus-mask"):
             with pytest.raises(ValueError, match="Voice clone not found"):
@@ -346,3 +383,28 @@ def test_a_half_deleted_clone_keeps_its_owner(env, monkeypatch):
     monkeypatch.setattr(env.s3, "delete_objects", real)
     assert _delete(env, MASK).status_code == 200  # the owner's next delete finishes it
     assert not [k for k in env.s3.objects if k.startswith("voice_clones/alice/")]
+
+
+@pytest.mark.parametrize("code", ["SlowDown", "InternalError", "AccessDenied", "500"])
+def test_transient_s3_client_errors_are_not_reported_as_clone_not_found(env, spoken, monkeypatch, code):
+    from botocore.exceptions import ClientError
+
+    _store(env, "alice", "argus-mask")
+    real = env.s3.download_fileobj
+
+    def fail_prompt(bucket, key, buf):
+        if key.endswith("prompt.safetensors"):
+            raise ClientError({"Error": {"Code": code}}, "GetObject")
+        return real(bucket, key, buf)
+
+    monkeypatch.setattr(env.s3, "download_fileobj", fail_prompt)
+    with pytest.raises(ClientError):
+        xs._get_clone_latents("voice_clones/alice/prompt.pt")
+    r = env.client.post(
+        "/synthesise",
+        json={"text": "hi", "voice_clone_id": "voice_clones/alice/prompt.pt"},
+        headers=_auth(MASK),
+    )
+    assert r.status_code == 500, r.text
+    assert r.json() == {"error": "The requested voice could not be loaded"}
+    assert spoken == []

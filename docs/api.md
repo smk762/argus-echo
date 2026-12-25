@@ -59,7 +59,7 @@ XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `
 | `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
 | `instruction` | string | `null` | Qwen only: delivery instruction for a built-in speaker. Applied by the 1.7b model only; the 0.6b one ignores it. Ignored elsewhere |
 | `emotion` | string | `"neutral"` | Qwen only: a preset `instruction`, with the same 1.7b-only limit. Ignored elsewhere |
-| `speed` | number | `null` | Every engine: speaking-rate multiplier, `0.7` to `1.5` (Grok's, i.e. xAI's, range). A value outside it is clamped, not refused; unset, not positive or not finite is `1.0`. XTTS passes it to inference, Grok to xAI, and Miso and Qwen time-stretch their output after synthesis (pitch kept; Miso per streamed chunk, with the same result as `/synthesise`, and Qwen per sentence). `1.0` leaves the audio untouched |
+| `speed` | number | `null` | Every engine: speaking-rate multiplier, `0.7` to `1.5` (Grok's, i.e. xAI's, range). A value outside it is clamped, not refused; unset, not positive or not finite is `1.0`. XTTS passes it to inference, Grok to xAI, and Miso and Qwen time-stretch their output after synthesis (pitch kept; Miso per streamed chunk, so speed-adjusted stream audio differs from `/synthesise` for the same seed and speed—see [Reproducibility](#reproducibility)—and Qwen per sentence). `1.0` leaves the audio untouched |
 | `device` | `"cpu"` | `null` | XTTS only: run without promoting the model to the GPU (a client sends it when argus-iris refuses its GPU lease); any other value is `422`. A model already on the GPU runs there. Miso and Qwen accept it and ignore it. See [xtts.md](xtts.md#gpu-memory-and-cpu-fallback) |
 | `seed` | integer | `null` | Every engine: seeds python's, numpy's and torch's (CPU and every CUDA device) RNGs for this request, `0` to `4294967295` (anything else is `422`). What it makes reproducible differs by engine and route: see [Reproducibility](#reproducibility) |
 | `temperature`, `topk`, `context` | | | Miso only; see [miso-api.md](miso-api.md) |
@@ -87,9 +87,11 @@ rendered the audio).
 | `X-Channels` | `1` |
 | `X-Echo-Watermark` | `none` on Miso, XTTS and Qwen: the stream carries no AI-generated-audio watermark. `unknown` on Grok: xAI rendered it and the relay doesn't check for a mark. An engine from before this header sends none; read that as `unknown` |
 
-**Streamed audio is an exception to Miso's watermark**: `/synthesise` marks the clip and the stream can't, because the
-mark needs the whole clip ([Security](#security)). A client that must label AI-generated audio reads
-`X-Echo-Watermark` and labels the audio itself unless it knows the audio is marked.
+**Watermarking is a per-route property, not per-engine**: it holds for the route that produced the audio, never for
+the engine as a whole. Miso's `/synthesise` marks the stored clip and its `/synthesise/stream` cannot, because the
+mark needs the whole clip ([Security](#security)); so the stream route is unmarked for Miso even though the engine is
+watermarked. A client that treats an engine as watermarked and plays its stream gets unmarked audio. Read
+`X-Echo-Watermark` on the stream itself and label the audio yourself unless it says the audio is marked.
 
 XTTS also sends `X-XTTS-Device`: where the stream runs (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen send the
 weights generating the stream, with the other headers, before the first byte:
@@ -100,7 +102,7 @@ weights generating the stream, with the other headers, before the first byte:
 | `X-Echo-Weights` | XTTS, Qwen | The [weights fingerprint](#weights-fingerprint) |
 | `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id. Percent-encoded |
 | `X-Echo-Engine` | every TTS engine | `miso`, `xtts-v2`, `qwen-tts` or `grok` |
-| `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
+| `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, as the request sent it (full key or bare id), percent-encoded; empty when none was used |
 | `X-Echo-Renderer` | every TTS engine | `local` on Miso, XTTS and Qwen; `xai` on Grok (a third party rendered the audio) |
 
 These (and the `/synthesise` fields) are read under the request's model lease, which it holds until the last
@@ -219,8 +221,9 @@ mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/c
 voice id). `ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
 `voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
-`/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns: that full key,
-`voice_clones/<companion_id>/prompt.pt`, not the bare `companion_id`, which is `422 Voice clone not found`. (That
+`/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns, the full key
+`voice_clones/<companion_id>/prompt.pt`, or the bare `companion_id`: Miso, XTTS and Qwen take both as the same clone,
+with the same owner check. XTTS and Qwen up to 0.4.0 take only the full key and answer `422` to the bare id. (The
 key is an identifier: it kept its old name when the stored file became `prompt.safetensors`.) A clone stored by an
 older version is still a pickle at that key. No engine reads it: `422` naming the clone and
 [the migration](voice-cloning.md#migrate-stored-clones), until that has run. The
@@ -469,10 +472,12 @@ compare checkpoints fairly clone the reference under each.
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
   voice to that third party. Keep `GROK_DATA_DIR` on a volume, or the records go with the container.
   (`argus_cortex.consent`); calling `/clone-voice` directly records nothing.
-- **Watermarking stays as each engine already does it, and echo offers no detection route.** Miso keeps its
-  existing SilentCipher mark on `/synthesise` and does not watermark `/synthesise/stream` (the mark needs the
-  whole clip; [miso-api.md](miso-api.md)). Every engine's stream says so in
-  [`X-Echo-Watermark`](#synthesis). Miso's watermark key is unchanged. XTTS and Qwen add no mark, and
+- **Watermarking stays as each engine already does it, is a per-route property, and echo offers no detection
+  route.** Miso keeps its existing SilentCipher mark on `/synthesise` and does not watermark `/synthesise/stream`
+  (the mark needs the whole clip; [miso-api.md](miso-api.md)); the stream route is unmarked for Miso even though the
+  engine's stored clips are marked. Every engine's stream says so in
+  [`X-Echo-Watermark`](#synthesis), which describes the route that produced the audio, not the engine. Miso's
+  watermark key is unchanged. XTTS and Qwen add no mark, and
   echo does not add one. Grok adds none of its own:
   [xAI's watermarking docs](https://docs.x.ai/developers/advanced-api-usage/watermarking) state that voice API
   audio is watermarked by default, and that a team can opt a voice model out except when the end user is in the
