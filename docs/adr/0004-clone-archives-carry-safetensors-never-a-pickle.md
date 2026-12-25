@@ -49,8 +49,12 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
   server and converted on download (#20, #42). [ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md)
   replaces that: stored clones are safetensors too, and the servers unpickle nothing.
 - Enforced by `engines/miso/test_clone_pipeline.py::CloneArchiveSafetyTest` (#20), `engines/xtts/tests/test_clone_archive.py`
-  and Qwen's `test_clones.py` (#42), which check that no unpickler is reached. Those cover the upload path
-  (`/clones/import`) only; ADR 0012 names the ones for stored clones.
+  and Qwen's `test_clones.py` (#42), which check that no unpickler is reached. Although XTTS and Qwen stub `torch` in
+  lightweight unit runs (XTTS CI also runs real CPU `torch`), both import through real `safetensors.numpy` rather than
+  `torch`, their archive tests patch `torch.load` and `pickle` entry points to raise `AssertionError` while verifying a
+  legacy `prompt.pt` member is never opened, and `tests/test_repo_rules.py::test_no_engine_server_can_unpickle_a_stored_clone`
+  AST-checks all three servers to forbid `torch.load`, `torch.save` and `pickle`. Those archive tests cover the upload
+  path (`/clones/import`) only; ADR 0012 names the runtime tests for stored clones.
 
 ## Consequences
 

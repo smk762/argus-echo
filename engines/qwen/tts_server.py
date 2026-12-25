@@ -1193,6 +1193,22 @@ _mgr = TTSModelManager()
 _s3_client = None
 _clone_cache: OrderedDict = OrderedDict()
 _clone_cache_lock = threading.Lock()
+_clone_cache_seq = 0
+_clone_invalidated_floor = 0
+_clone_invalidated_at: OrderedDict[str, int] = OrderedDict()
+_CLONE_TOMBSTONE_MAX = 1024
+
+
+def _invalidate_clone_cache_locked(clone_key: str) -> None:
+    global _clone_cache_seq, _clone_invalidated_floor
+    _clone_cache_seq += 1
+    _clone_cache.pop(clone_key, None)
+    _clone_invalidated_at[clone_key] = _clone_cache_seq
+    _clone_invalidated_at.move_to_end(clone_key)
+    while len(_clone_invalidated_at) > _CLONE_TOMBSTONE_MAX:
+        _, seq = _clone_invalidated_at.popitem(last=False)
+        if seq > _clone_invalidated_floor:
+            _clone_invalidated_floor = seq
 
 
 def _require_s3_credentials() -> None:
@@ -1341,6 +1357,7 @@ def _get_clone_prompt(clone_id: str):
         if clone_id in _clone_cache:
             _clone_cache.move_to_end(clone_id)
             return _clone_cache[clone_id]
+        load_seq = _clone_cache_seq
 
     from botocore.exceptions import ClientError
 
@@ -1362,9 +1379,12 @@ def _get_clone_prompt(clone_id: str):
         raise RequestRefused(f"Voice clone is not a valid Qwen clone: {clone_id}") from exc
 
     with _clone_cache_lock:
-        _clone_cache[clone_id] = prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+        invalidated_seq = max(_clone_invalidated_floor, _clone_invalidated_at.get(clone_id, 0))
+        if invalidated_seq <= load_seq:
+            _clone_cache[clone_id] = prompt
+            _clone_cache.move_to_end(clone_id)
+            if len(_clone_cache) > _CLONE_CACHE_MAX:
+                _clone_cache.popitem(last=False)
 
     return prompt
 
@@ -2523,7 +2543,7 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
         _upload_to_s3(prompt_bytes, prompt_key, "application/octet-stream")
     except Exception:
         with _clone_cache_lock:
-            _clone_cache.pop(s3_key, None)
+            _invalidate_clone_cache_locked(s3_key)
         _rollback_s3_object(
             companion_id, prompt_key, prev_prompt, "application/octet-stream", "clone_prompt_rollback_failed"
         )
@@ -2531,6 +2551,7 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
         raise
 
     with _clone_cache_lock:
+        _invalidate_clone_cache_locked(s3_key)
         _clone_cache[s3_key] = clone_prompt
         _clone_cache.move_to_end(s3_key)
         if len(_clone_cache) > _CLONE_CACHE_MAX:
@@ -2837,6 +2858,10 @@ def _delete_clone(companion_id: str) -> int:
     Raises ``FileNotFoundError`` when nothing exists under the prefix, and
     ``RuntimeError`` when S3 refuses some of the objects.
     """
+    clone_key = _clone_key(companion_id)
+    with _clone_cache_lock:
+        _invalidate_clone_cache_locked(clone_key)
+
     client = _get_s3_client()
     prefix = f"voice_clones/{companion_id}/"
     keys: list[dict] = []
@@ -2849,7 +2874,7 @@ def _delete_clone(companion_id: str) -> int:
         # Nothing is stored (removed outside this server, or by a delete that failed after S3 had acted): a cached
         # prompt must not go on speaking for a clone that is gone.
         with _clone_cache_lock:
-            _clone_cache.pop(_clone_key(companion_id), None)
+            _invalidate_clone_cache_locked(clone_key)
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
 
     deleted = 0
@@ -2874,7 +2899,7 @@ def _delete_clone(companion_id: str) -> int:
             failed += [f"{e.get('Key')}: {e.get('Code')}" for e in resp.get("Errors") or []]
     finally:
         with _clone_cache_lock:
-            _clone_cache.pop(_clone_key(companion_id), None)
+            _invalidate_clone_cache_locked(clone_key)
     if failed:
         logger.error("clone_delete_partial", companion_id=companion_id, deleted=deleted, failed=failed)
         err = RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
