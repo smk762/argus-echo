@@ -5,6 +5,7 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev, main]
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -31,3 +32,6 @@ jobs:
     # argus-ci suite rules: lint rules that each eliminate a finding class. New violations fail;
     # existing ones are in .suite-rules-baseline.json, which may only shrink.
     uses: smk762/argus-ci/.github/workflows/suite-rules.yml@dede893964d6c0406293986960d6100953e4a984 # v1.5.0
+
+  branch-rules:
+    uses: smk762/argus-ci/.github/workflows/branch-rules.yml@dd40808a3533b9936005c0c75af4246aadee5c59 # v1.5.1
