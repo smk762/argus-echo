@@ -293,6 +293,45 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self._until(lambda: self.mgr.state == srv.ModelState.GPU))
         self.assertEqual(self.moves, ["cuda"])
 
+    async def test_failed_aux_module_move_unloads_instead_of_marking_split_model_gpu(self):
+        """An OOM or failure while moving _audio_tokenizer or _watermarker must propagate
+        to ensure_ready() / demote_to_cpu() rather than leaving a split-device generator marked GPU."""
+        import torch
+
+        real_move = srv.MisoModelManager._move
+        self._configure(gpu=-1, cpu=-1)
+        gen = _FakeGen()
+        gen._model = mock.Mock()
+        gen._audio_tokenizer = mock.Mock()
+        gen._audio_tokenizer.to.side_effect = torch.cuda.OutOfMemoryError("CUDA out of memory")
+        gen._watermarker = mock.Mock()
+        self.mgr._generator = gen
+        self.mgr._state = srv.ModelState.CPU
+
+        with mock.patch.object(srv.MisoModelManager, "_move", real_move), \
+             mock.patch.object(srv, "_mgr", self.mgr), \
+             mock.patch.object(srv, "_release_host_memory"):
+            resp = await srv.synthesise(srv.SynthesiseRequest(text="hello"))
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("OOM", json.loads(resp.body)["error"])
+        self.assertEqual(self.mgr.state, srv.ModelState.UNLOADED)
+        self.assertIsNone(self.mgr.generator)
+
+        # Same on demotion when _watermarker.to fails: drop the split generator rather than marking CPU.
+        gen2 = _FakeGen()
+        gen2._model = mock.Mock()
+        gen2._audio_tokenizer = mock.Mock()
+        gen2._watermarker = mock.Mock()
+        gen2._watermarker.to.side_effect = RuntimeError("watermarker move failed")
+        self.mgr._generator = gen2
+        self.mgr._state = srv.ModelState.GPU
+        with mock.patch.object(srv.MisoModelManager, "_move", real_move), \
+             mock.patch.object(srv, "_release_host_memory"):
+            await self.mgr.demote_to_cpu()
+        self.assertEqual(self.mgr.state, srv.ModelState.UNLOADED)
+        self.assertIsNone(self.mgr.generator)
+        self.assertIn("watermarker move failed", self.mgr.error)
+
 
 if __name__ == "__main__":
     unittest.main()
