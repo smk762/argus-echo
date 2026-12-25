@@ -2821,8 +2821,11 @@ async def analyze_clips(request: Request):
                 return _upload_refused(exc)
             suffix = os.path.splitext(clip.filename or "")[1] or ".wav"
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-                f.write(data)
+                # Listed before the write: the finally above only unlinks what is in raw_paths, and a write that
+                # fails (ENOSPC on temp storage) must not leave the file behind. Same order as _save_clips in
+                # engines/xtts/xtts_server.py (_save_clips) and /clone-voice below.
                 raw_paths.append(f.name)
+                f.write(data)
             names.append(clip.filename or f"clip-{len(names) + 1}")
         result = await asyncio.to_thread(_analyze_clips, raw_paths, names)
     finally:
