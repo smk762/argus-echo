@@ -49,6 +49,18 @@ def test_a_set_caller_token_is_required_on_loopback_too(monkeypatch, client):
 
 
 def test_clone_routes_keep_their_own_token_when_the_caller_token_is_set(monkeypatch, client):
+    consumer_token = "mask-token-0123456789abcdef"
+    monkeypatch.setenv("ECHO_API_TOKEN", TOKEN)
+    monkeypatch.setenv("ARGUS_PUBLISHED_BIND", "127.0.0.1")
+    monkeypatch.setenv("ECHO_CLONE_TOKENS", f"argus-mask:{consumer_token}")
+    monkeypatch.delenv("ECHO_CLONE_INSECURE", raising=False)
+    assert client.post("/synthesise").status_code == 401
+    assert client.post("/clone-voice").status_code == 401
+    assert client.post("/clone-voice", headers=_bearer(TOKEN)).status_code == 401
+    assert client.post("/clone-voice", headers=_bearer(consumer_token)).status_code == 422
+
+
+def test_clone_insecure_loopback_opt_out_stays_independent_of_caller_token(monkeypatch, client):
     monkeypatch.setenv("ECHO_API_TOKEN", TOKEN)
     monkeypatch.setenv("ARGUS_PUBLISHED_BIND", "127.0.0.1")
     monkeypatch.delenv("ECHO_CLONE_TOKENS", raising=False)
