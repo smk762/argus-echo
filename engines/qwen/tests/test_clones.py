@@ -1448,9 +1448,15 @@ class AnalyzeClipsTests(unittest.TestCase):
 
     def test_embedding_oom_is_503(self):
         self.base.create_voice_clone_prompt.side_effect = RuntimeError("CUDA out of memory")
-        with mock.patch.object(tts_server, "_gpu_memory_info", return_value=None):
+        with mock.patch.object(
+            tts_server,
+            "_gpu_memory_info",
+            return_value={"allocated_mb": 512.0, "reserved_mb": 1024.0, "total_mb": 24576.0},
+        ):
             r = self._post([("a.wav", encode(speechy()))])
         self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json(), {"error": "GPU OOM"})
+        self.assertNotIn("gpu", r.json())
         self.assertEqual(self.mgr._in_use, 0)
 
     def test_a_cuda_error_that_is_not_oom_is_not_reported_as_oom(self):
