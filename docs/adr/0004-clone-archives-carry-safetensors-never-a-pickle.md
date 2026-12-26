@@ -66,10 +66,14 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
 - Good: no import path runs a pickle from an upload on any engine.
 - Bad: archives exported before these changes no longer import; they must be downloaded again from a current engine
   (#20, #42).
-- Bad: this record doesn't undo an earlier import. XTTS and Qwen 0.1 and 0.2 loaded the uploaded pickle (Miso's
-  first release already refused one) and stored `torch.save` of the validated tensors, never the uploaded bytes, so a hostile archive could run code at import time
-  but left no pickle of its own in storage. ADR 0012's migration converts those stored clones; an engine that imported
-  an untrusted archive then needs its host rebuilt and its credentials replaced.
+- Bad: this record doesn't undo an earlier import. XTTS and Qwen 0.1 and 0.2 loaded the uploaded pickle (Miso's first
+  release already refused one), so a hostile archive could run code at import time. An engine that imported an untrusted
+  archive needs its host rebuilt and its credentials replaced; converting its clones doesn't undo that.
+- Bad: every clone stored before ADR 0012 is itself a pickle, `prompt.pt`, that the server wrote with `torch.save` from
+  the validated tensors, not the uploaded bytes. Those files are a residual risk: anyone who could write to the storage,
+  code run by a hostile import included, could have replaced one. The servers no longer read them, but ADR 0012's
+  `migrate_clones.py` unpickles each once to convert it. If someone else could have written there, delete the clones and
+  make them again instead of migrating.
 
 ## When to revisit
 
