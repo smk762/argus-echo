@@ -13,6 +13,7 @@ from botocore.exceptions import ClientError
 
 GPT, SPK = torch.randn(1, 32, 1024), torch.randn(1, 512, 1)
 KEY = "voice_clones/old/prompt.pt"  # also the voice_clone_id clients hold
+TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
 
 
 class _Evil:
@@ -82,12 +83,12 @@ def test_a_migrated_clone_loads_and_keeps_its_id_and_owner(s3):
     with pytest.raises(xs.CloneNotMigratedError):
         xs._load_clone_for(KEY, "argus-mask")
     meta = s3.objects["voice_clones/old/meta.json"]
-    assert migrate_clones.main([]) == 0
+    assert migrate_clones.main([TRUSTED]) == 0
     assert set(s3.objects) == {"voice_clones/old/meta.json", "voice_clones/old/prompt.safetensors"}
     assert s3.objects["voice_clones/old/meta.json"] == meta
     prompt = xs._load_clone_for(KEY, "argus-mask")
     assert torch.equal(prompt["gpt_cond_latent"], GPT) and torch.equal(prompt["speaker_embedding"], SPK)
-    assert migrate_clones.main([]) == 0  # again: nothing to do
+    assert migrate_clones.main([TRUSTED]) == 0  # again: nothing to do
 
 
 def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(s3, capsys):
@@ -95,30 +96,50 @@ def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(s3, capsys):
     assert migrate_clones.main(["--dry-run"]) == 0
     assert s3.objects == before
     assert "pickle would be deleted" in capsys.readouterr().out
-    assert migrate_clones.main(["--keep"]) == 0
+    assert migrate_clones.main(["--keep", TRUSTED]) == 0
     assert set(s3.objects) == {*before, "voice_clones/old/prompt.safetensors"}
+
+
+def _no_unpickling(*args, **kwargs):
+    raise AssertionError("unpickled a clone")
+
+
+def test_a_dry_run_never_opens_a_pickle(s3, monkeypatch, capsys):
+    monkeypatch.setattr(torch, "load", _no_unpickling)
+    assert migrate_clones.main(["--dry-run"]) == 0
+    assert "not opened, so it may still fail" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [[], ["--keep"]])
+def test_a_real_run_needs_the_storage_to_be_called_trusted(s3, monkeypatch, capsys, args):
+    monkeypatch.setattr(torch, "load", _no_unpickling)
+    before = dict(s3.objects)
+    with pytest.raises(SystemExit) as stop:
+        migrate_clones.main(args)
+    assert stop.value.code == 2 and "--storage-is-trusted" in capsys.readouterr().err
+    assert s3.objects == before
 
 
 def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(s3):
     newer = xs._prompt_to_safetensors({"gpt_cond_latent": GPT * 2, "speaker_embedding": SPK})
     s3.put_object(None, "voice_clones/old/prompt.safetensors", newer)
-    assert migrate_clones.main([]) == 0
+    assert migrate_clones.main([TRUSTED]) == 0
     assert s3.objects["voice_clones/old/prompt.safetensors"] == newer
     assert KEY not in s3.objects
 
 
 def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(s3):
     # --keep, back to an older version, the clone made again there, then the upgrade a second time.
-    assert migrate_clones.main(["--keep"]) == 0
+    assert migrate_clones.main(["--keep", TRUSTED]) == 0
     s3.put_object(None, KEY, _pickled({"gpt_cond_latent": GPT * 2, "speaker_embedding": SPK}))
-    assert migrate_clones.main([]) == 0
+    assert migrate_clones.main([TRUSTED]) == 0
     assert torch.equal(xs._load_clone_for(KEY, "argus-mask")["gpt_cond_latent"], GPT * 2)
     assert KEY not in s3.objects
 
 
 def test_a_run_says_where_it_looked_and_how_many_it_found(s3, capsys):
     s3.objects.clear()
-    assert migrate_clones.main([]) == 0
+    assert migrate_clones.main([TRUSTED]) == 0
     assert f"0 stored pickle(s) in bucket {xs.S3_BUCKET_NAME} at " in capsys.readouterr().out
 
 
@@ -140,7 +161,7 @@ def test_what_cannot_be_converted_is_left_and_fails_the_run(s3, monkeypatch, sto
     bad = "voice_clones/bad/prompt.pt"
     blob = _pickled(stored)
     s3.put_object(None, bad, blob)
-    assert migrate_clones.main([]) == 1
+    assert migrate_clones.main([TRUSTED]) == 1
     assert ran == []
     assert s3.objects[bad] == blob and "voice_clones/bad/prompt.safetensors" not in s3.objects
     assert KEY not in s3.objects  # one failure doesn't stop the rest
@@ -148,17 +169,17 @@ def test_what_cannot_be_converted_is_left_and_fails_the_run(s3, monkeypatch, sto
 
 def test_a_refused_delete_is_reported_and_finished_by_the_next_run(s3, capsys):
     s3.refuse_delete = True
-    assert migrate_clones.main([]) == 1
+    assert migrate_clones.main([TRUSTED]) == 1
     assert "AccessDenied" in capsys.readouterr().err
     s3.refuse_delete = False
-    assert migrate_clones.main([]) == 0
+    assert migrate_clones.main([TRUSTED]) == 0
     assert KEY not in s3.objects
 
 
 def test_the_pickle_stays_when_the_copy_does_not_read_back(s3, monkeypatch):
     real = xs._read_s3_bytes
     monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: b"short" if key.endswith(".safetensors") and real(key) else real(key))
-    assert migrate_clones.main([]) == 1
+    assert migrate_clones.main([TRUSTED]) == 1
     assert KEY in s3.objects
     assert "voice_clones/old/prompt.safetensors" not in s3.objects
 
@@ -177,7 +198,7 @@ def test_readback_failure_restores_preexisting_unusable_target(s3, monkeypatch):
         return real(key)
 
     monkeypatch.setattr(xs, "_read_s3_bytes", flaky_read)
-    assert migrate_clones.main([]) == 1
+    assert migrate_clones.main([TRUSTED]) == 1
     assert KEY in s3.objects
     assert s3.objects["voice_clones/old/prompt.safetensors"] == b"corrupt-preexisting"
 
@@ -185,7 +206,7 @@ def test_readback_failure_restores_preexisting_unusable_target(s3, monkeypatch):
 def test_an_unloadable_prompt_object_is_rebuilt_from_the_pickle(s3):
     # A failed earlier write or corrupted object with a newer timestamp must not block recovery from the pickle.
     s3.put_object(None, "voice_clones/old/prompt.safetensors", b"corrupt-safetensors")
-    assert migrate_clones.main([]) == 0
+    assert migrate_clones.main([TRUSTED]) == 0
     assert KEY not in s3.objects
     prompt = xs._load_clone_for(KEY, "argus-mask")
     assert torch.equal(prompt["gpt_cond_latent"], GPT) and torch.equal(prompt["speaker_embedding"], SPK)
