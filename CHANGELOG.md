@@ -31,13 +31,14 @@
 - GPU memory stats on Miso, XTTS and Qwen read allocated, reserved and total from the current device.
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
 - Wyoming bridges publish on `WYOMING_BIND` (default loopback), and compose no longer gives them `ARGUS_ECHO_API_TOKEN`
-  as their engine token (ADR 0014). **Migration:** a bridge whose engine needs a token takes its own,
-  `WYOMING_<ENGINE>_TOKEN`; without one it sends none. The token goes over plain http, compose's default, only to
-  loopback or a host named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`). Those are empty by default, and
+  as their engine token (ADR 0014). **Migration:** a bridge whose engine needs a token is given one in
+  `WYOMING_<ENGINE>_TOKEN`; without it the bridge sends none. Whisper accepts only the `ARGUS_ECHO_API_TOKEN` value, so
+  put that in `WYOMING_WHISPER_TOKEN`. The token goes over plain http, compose's default, only to loopback or a host
+  named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`). Those are empty by default, and
   `WYOMING_GROK_PLAIN_HTTP_HOSTS` no longer defaults to `grok:8031`: set it, or the Grok bridge's token stops being
-  sent. A bridge run by hand, outside compose, still uses
-  `ARGUS_ECHO_API_TOKEN` when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset,
-  so whoever reaches that bridge's port spends the caller token.
+  sent. A bridge run by hand, outside compose, still uses `ARGUS_ECHO_API_TOKEN` (or its old name, `ECHO_API_TOKEN`)
+  when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset or blank, so whoever
+  reaches that bridge's port spends the caller token.
 - The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
 - `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
   the clip's full length, as if all of it were speech. **Migration:** a client should treat `null` as unmeasured.
@@ -103,8 +104,8 @@
   loopback too. On Miso, XTTS and Qwen, a named consumer's `ECHO_CLONE_TOKENS` bearer is also accepted on those
   routes so callers speaking in owned clones can authenticate with a single `Authorization` header. Reads,
   `/admin/*` and the clone routes (and Grok's synthesis) keep their existing rules. Compose passes `ECHO_BIND` as
-  `ARGUS_PUBLISHED_BIND`. In compose, a Wyoming bridge sends only its own `WYOMING_<ENGINE>_TOKEN`, never
-  `ECHO_API_TOKEN` (see Fixed, above).
+  `ARGUS_PUBLISHED_BIND`. In compose, a Wyoming bridge sends only the token set for it in
+  `WYOMING_<ENGINE>_TOKEN` and never falls back to `ECHO_API_TOKEN` (see Fixed, above).
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
   `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
@@ -129,8 +130,8 @@
   `/synthesise/stream` unmarked, so watermarking is a property of the route that produced the audio, not of the
   engine: Miso's stream route ships unmarked audio while `/synthesise` is marked, and `X-Echo-Watermark` says
   `none` on that stream; its watermark key is unchanged. The unmarked stream is an accepted exception: smk762 decided
-  it on 2026-12-23 ([#7](https://github.com/smk762/argus-echo/issues/7)), because the mark needs the whole clip and
-  would cost the stream its low first-byte latency. XTTS and Qwen stay unmarked. Grok is documented
+  it on 2026-12-23 ([#7](https://github.com/smk762/argus-echo/issues/7)). The mark needs the whole clip, which would cost
+  the stream its low first-byte latency ([docs/miso-api.md](docs/miso-api.md)). XTTS and Qwen stay unmarked. Grok is documented
   as vendor-marked by default per xAI's docs; the relay does not read or forward `x-watermark`, and this team's
   Console setting was not measured. Echo adds no detection route.
 - **Miso's `/clones/import` refuses an archive whose `engine` names another engine.** An XTTS or Qwen prompt already failed Miso's field checks (no `ref_audio`), but a Miso-shaped `prompt.safetensors` or `meta.json` labelled `xtts` or `qwen-tts` used to import. The prompt metadata and sidecar are now read the same way XTTS and Qwen read theirs, and a foreign name is `422`.
