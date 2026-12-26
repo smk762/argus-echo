@@ -48,6 +48,8 @@ def _host_variables(compose: str) -> dict[str, set[str | None]]:
     code = "\n".join(re.split(r"(?:^|\s)#", line, maxsplit=1)[0] for line in compose.splitlines())
     found: dict[str, set[str | None]] = {}
 
+    braced = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])(.*))?$", re.S)
+
     def scan(text: str) -> None:
         start = 0
         while (at := text.find("${", start)) >= 0:
@@ -55,9 +57,15 @@ def _host_variables(compose: str) -> dict[str, set[str | None]]:
             while depth:
                 depth += {"{": 1, "}": -1}.get(text[end], 0)
                 end += 1
-            name, sep, default = text[at + 2 : end - 1].partition(":-")
-            found.setdefault(name, set()).add(default if sep else None)
-            scan(default)
+            body = text[at + 2 : end - 1]
+            if match := braced.fullmatch(body):
+                name, op, rest = match.group(1), match.group(2), match.group(3) or ""
+                found.setdefault(name, set()).add(rest if op in (":-", "-") else None)
+                scan(rest)
+            else:
+                name, sep, default = body.partition(":-")
+                found.setdefault(name, set()).add(default if sep else None)
+                scan(default)
             start = end
 
     scan(code)
@@ -103,8 +111,24 @@ def test_a_declared_default_is_the_one_compose_uses() -> None:
 
 
 def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
-    compose = "    environment:\n      A: ${X:-${Y:-1}}  # ${NOT_THIS}\n      B:  # passed through\n      C: fixed\n"
-    assert _host_variables(compose) == {"X": {"${Y:-1}"}, "Y": {"1"}, "B": {None}}
+    compose = (
+        "    environment:\n"
+        "      A: ${X:-${Y:-1}}  # ${NOT_THIS}\n"
+        "      B:  # passed through\n"
+        "      C: fixed\n"
+        "      D: ${Z-2}\n"
+        "      E: ${W?missing} ${V:?empty} ${P:+${Q-3}}\n"
+    )
+    assert _host_variables(compose) == {
+        "X": {"${Y:-1}"},
+        "Y": {"1"},
+        "B": {None},
+        "Z": {"2"},
+        "W": {None},
+        "V": {None},
+        "P": {None},
+        "Q": {"3"},
+    }
 
 
 def test_the_renamed_settings_keep_their_old_names() -> None:
