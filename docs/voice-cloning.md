@@ -104,6 +104,8 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
 - XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, and
   that code could have replaced any stored `prompt.pt`. If one of those engines imported an archive you don't trust,
   don't run the migration: rebuild that host, replace its credentials, delete the stored clones and make them again.
+  Delete and remake the clones of every engine that uses the same S3 credentials too, which is what `compose.yaml` sets up
+  for Miso (when it stores clones in S3), XTTS and Qwen: that code could have written to their buckets.
 
 ## Home Assistant
 
