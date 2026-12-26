@@ -79,13 +79,27 @@ def test_every_host_variable_of_compose_is_declared() -> None:
     assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
 
 
-def test_a_declared_default_is_the_one_compose_uses() -> None:
-    wrong = {
-        setting.name: (setting.default, COMPOSE[setting.name])
-        for setting in SETTINGS
-        if setting.default is not None and COMPOSE.get(setting.name) != {setting.default}
+def _mismatched_compose_defaults(
+    settings: tuple[Setting, ...],
+    compose: dict[str, set[str | None]],
+) -> dict[str, tuple[str, set[str | None] | None]]:
+    return {
+        setting.name: (setting.default, compose.get(setting.name))
+        for setting in settings
+        if setting.default is not None and compose.get(setting.name) != {setting.default}
     }
-    assert wrong == {}
+
+
+def test_a_declared_default_is_the_one_compose_uses() -> None:
+    assert _mismatched_compose_defaults(SETTINGS, COMPOSE) == {}
+    sample = tuple(s for s in SETTINGS if s.default is not None)[:2]
+    assert len(sample) == 2
+    first, second = sample
+    partial_compose: dict[str, set[str | None]] = {second.name: {f"{second.default}-other"}}
+    assert _mismatched_compose_defaults(sample, partial_compose) == {
+        first.name: (first.default, None),
+        second.name: (second.default, {f"{second.default}-other"}),
+    }
 
 
 def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
