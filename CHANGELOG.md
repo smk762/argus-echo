@@ -112,11 +112,12 @@
   "no owner"; they now answer `500`, as XTTS does. XTTS and Qwen delete `meta.json` last, and keep it when S3 refuses
   another object, as Miso does.
 - **A Wyoming bridge with no token no longer offers owned clones**, which the engine would refuse to speak in.
-- **`/clone-voice` stores an optional consent record id.** The form field `consent_id` is written to the
-  clone's `meta.json` on Miso, XTTS and Qwen. Grok keeps no `meta.json`: the id is stored in
-  `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
-  voice to xAI. Default off, so existing clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone
-  that names none.
+- **`/clone-voice` records an optional consent record id.** The form field `consent_id` is presence- and
+  format-checked and written to the clone's `meta.json` on Miso, XTTS and Qwen. Grok keeps no `meta.json`:
+  the id is stored in `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must
+  cover sending the voice to xAI. Echo does not verify that `consent_id` exists in an external consent
+  store; it only checks presence/format and records the caller-supplied id. Default off, so existing
+  clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone request that omits `consent_id`.
 - **Watermarking is documented per engine and per route (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
   `/synthesise/stream` unmarked, so watermarking is a property of the route that produced the audio, not of the
   engine: Miso's stream route ships unmarked audio while `/synthesise` is marked, and `X-Echo-Watermark` says
