@@ -1014,14 +1014,103 @@ def _stage_user(instructions: list[str]) -> str:
     return user
 
 
+_USERADD_VALUE_OPTS = frozenset(
+    {
+        "-b",
+        "--base-dir",
+        "-c",
+        "--comment",
+        "-d",
+        "--home-dir",
+        "-e",
+        "--expiredate",
+        "-f",
+        "--inactive",
+        "-g",
+        "--gid",
+        "-G",
+        "--groups",
+        "-k",
+        "--skel",
+        "-K",
+        "--key",
+        "-p",
+        "--password",
+        "-P",
+        "--prefix",
+        "-R",
+        "--root",
+        "--chroot",
+        "-s",
+        "--shell",
+        "-Z",
+        "--selinux-user",
+    }
+)
+
+
+def _shell_commands(script: str) -> list[list[str]]:
+    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+    lex.whitespace_split = True
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for tok in lex:
+        if set(tok) <= set(";&|"):
+            if current:
+                commands.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        commands.append(current)
+    return commands
+
+
+def _run_creates_user(run_instruction: str, username: str, uid: str = "1000") -> bool:
+    body = run_instruction.removeprefix("RUN").strip()
+    while body.startswith("--"):
+        _, _, body = body.partition(" ")
+        body = body.lstrip()
+    for tokens in _shell_commands(body):
+        if not tokens or Path(tokens[0]).name != "useradd":
+            continue
+        parsed_uid: str | None = None
+        positionals: list[str] = []
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("-u", "--uid") and idx + 1 < len(tokens):
+                parsed_uid = tokens[idx + 1]
+                idx += 2
+            elif tok.startswith("--uid="):
+                parsed_uid = tok.split("=", 1)[1]
+                idx += 1
+            elif tok.startswith("-u") and len(tok) > 2:
+                parsed_uid = tok[2:]
+                idx += 1
+            elif tok in _USERADD_VALUE_OPTS and idx + 1 < len(tokens):
+                idx += 2
+            elif tok.startswith("-"):
+                idx += 1
+            else:
+                positionals.append(tok)
+                idx += 1
+        if parsed_uid == uid and positionals == [username]:
+            return True
+    return False
+
+
 def test_no_engine_image_runs_as_root() -> None:
     # A process that escapes the server as root owns the container; every image ends on an unprivileged user.
+    assert _run_creates_user("RUN useradd --uid 1000 --create-home echo", IMAGE_USER)
+    assert not _run_creates_user("RUN useradd --uid 10001 --create-home echo", IMAGE_USER)
+    assert not _run_creates_user("RUN useradd --uid 1000 --create-home otheruser", IMAGE_USER)
     for engine in ENGINE_IMAGES:
         instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
         user = _stage_user(instructions)
         assert user == IMAGE_USER, f"{engine}: the final stage runs as {user}"
         final = _final_stage(instructions)
-        assert any("useradd --uid 1000" in r for r in _runs(final)), f"{engine}: no useradd"
+        assert any(_run_creates_user(r, IMAGE_USER, "1000") for r in _runs(final)), f"{engine}: no useradd"
         assert any(_is_home_env(i) for i in final), f"{engine}: HOME isn't the user's"
 
 
@@ -1662,14 +1751,38 @@ def test_every_published_port_binds_to_loopback_by_default() -> None:
     assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]
 
 
+def _miso_docs_explain_admin_published_bind(doc: str) -> bool:
+    rows = [line for line in doc.splitlines() if line.startswith("| `ARGUS_ADMIN_INSECURE`")]
+    if len(rows) != 1:
+        return False
+    row = rows[0]
+    row_ok = (
+        "not compose's `ECHO_BIND`" in row
+        and "guard never reads" in row
+        and "never applies in a container, whatever `ECHO_BIND` is" in row
+    )
+    compose = re.search(r"^Under Docker Compose(?P<body>.*?)\n\n", doc, re.M | re.S)
+    if not compose:
+        return False
+    flat = " ".join(compose["body"].split())
+    compose_ok = (
+        "`ARGUS_ADMIN_INSECURE`" in flat
+        and "cannot check `ECHO_BIND`" in flat
+        and "reads `ARGUS_PUBLISHED_BIND` instead, which compose never sets" in flat
+        and "never applies under compose, whatever `ECHO_BIND` is" in flat
+    )
+    return row_ok and compose_ok
+
+
 def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
     # Compose publishes on ECHO_BIND; argus-cortex's admin opt-out reads ARGUS_PUBLISHED_BIND, which compose never
     # sets. Both places in the doc must say how the two relate, or an operator reads the guard as checking ECHO_BIND.
     doc = (ROOT / "docs" / "miso-config.md").read_text()
-    row = next(line for line in doc.splitlines() if line.startswith("| `ARGUS_ADMIN_INSECURE`"))
-    assert "ECHO_BIND" in row and "ARGUS_PUBLISHED_BIND" in row, row
-    compose = re.search(r"^Under Docker Compose(?P<body>.*?)\n\n", doc, re.M | re.S)
-    assert compose and "ARGUS_PUBLISHED_BIND" in compose["body"] and "ARGUS_ADMIN_INSECURE" in compose["body"]
+    assert _miso_docs_explain_admin_published_bind(doc)
+    assert not _miso_docs_explain_admin_published_bind(
+        "Under Docker Compose ARGUS_PUBLISHED_BIND and ARGUS_ADMIN_INSECURE exist.\n\n"
+        "| `ARGUS_ADMIN_INSECURE` | empty | ECHO_BIND and ARGUS_PUBLISHED_BIND are unrelated |\n"
+    )
 
 
 def _voice_policy_resources(doc: str) -> set[str]:
