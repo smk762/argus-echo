@@ -101,9 +101,9 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
   afterwards.
 - The command unpickles the stored files, which is the risk the engines no longer take. Run it only if nobody but the
   engine could have written to that storage. If you aren't sure, don't run it: delete the clones and make them again.
-- XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, though
-  it left no pickle of its own in storage. If one of those engines imported an archive you don't trust, the migration
-  doesn't undo that: rebuild that host and replace its credentials.
+- XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, and
+  that code could have replaced any stored `prompt.pt`. If one of those engines imported an archive you don't trust,
+  don't run the migration: rebuild that host, replace its credentials, delete the stored clones and make them again.
 
 ## Home Assistant
 

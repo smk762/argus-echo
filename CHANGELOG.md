@@ -32,7 +32,10 @@
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
 - Wyoming bridges publish on `WYOMING_BIND` (default loopback), and compose no longer gives them `ARGUS_ECHO_API_TOKEN`
   as their engine token (ADR 0014). **Migration:** a bridge whose engine needs a token takes its own,
-  `WYOMING_<ENGINE>_TOKEN`; without one it sends none. A bridge run by hand, outside compose, still uses
+  `WYOMING_<ENGINE>_TOKEN`; without one it sends none. The token goes over plain http, compose's default, only to
+  loopback or a host named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`). Those are empty by default, and
+  `WYOMING_GROK_PLAIN_HTTP_HOSTS` no longer defaults to `grok:8031`: set it, or the Grok bridge's token stops being
+  sent. A bridge run by hand, outside compose, still uses
   `ARGUS_ECHO_API_TOKEN` when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset,
   so whoever reaches that bridge's port spends the caller token.
 - The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
