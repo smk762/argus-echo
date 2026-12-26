@@ -1067,7 +1067,7 @@ def _require_s3_credentials() -> None:
     """Raise unless S3 is usable: both credentials, an http(s) endpoint and a bucket. Called at startup, and again
     before the first client is built for anything that skips the lifespan. An empty S3_ENDPOINT_URL used to pass
     here and fail every /synthesise after the audio was rendered (``ValueError: Invalid endpoint``, #22)."""
-    if not (S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY):
+    if not (S3_ACCESS_KEY_ID.strip() and S3_SECRET_ACCESS_KEY.strip()):
         raise RuntimeError("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY must be set; there are no defaults")
     endpoint = urlsplit(S3_ENDPOINT_URL.strip())
     if endpoint.scheme not in ("http", "https") or not endpoint.netloc:
@@ -1095,9 +1095,9 @@ def _get_s3_client():
 
         _s3_client = boto3.client(
             "s3",
-            endpoint_url=S3_ENDPOINT_URL,
-            aws_access_key_id=S3_ACCESS_KEY_ID,
-            aws_secret_access_key=S3_SECRET_ACCESS_KEY,
+            endpoint_url=S3_ENDPOINT_URL.strip(),
+            aws_access_key_id=S3_ACCESS_KEY_ID.strip(),
+            aws_secret_access_key=S3_SECRET_ACCESS_KEY.strip(),
         )
     return _s3_client
 
