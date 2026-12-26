@@ -2013,6 +2013,48 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
 
 
+def _workflow_permissions(workflow: str) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    top: dict[str, str] = {}
+    jobs: dict[str, dict[str, str]] = {}
+    in_top_perms = False
+    in_jobs = False
+    current_job: str | None = None
+    in_job_perms = False
+    for raw in workflow.splitlines():
+        stripped = raw.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        content = stripped.strip()
+        if indent == 0:
+            in_top_perms = content == "permissions:"
+            in_jobs = content == "jobs:"
+            current_job = None
+            in_job_perms = False
+        elif in_top_perms and indent == 2 and ":" in content:
+            k, v = content.split(":", 1)
+            top[k.strip()] = v.strip()
+        elif in_jobs and indent == 2 and content.endswith(":"):
+            current_job = content[:-1].strip()
+            jobs.setdefault(current_job, {})
+            in_job_perms = False
+        elif in_jobs and current_job and indent == 4:
+            in_job_perms = content == "permissions:"
+        elif in_jobs and current_job and in_job_perms and indent == 6 and ":" in content:
+            k, v = content.split(":", 1)
+            jobs[current_job][k.strip()] = v.strip()
+    return top, jobs
+
+
+def test_release_workflow_scopes_id_token_write_to_pypi_publish_jobs() -> None:
+    top, jobs = _workflow_permissions((ROOT / ".github" / "workflows" / "release.yml").read_text())
+    assert "id-token" not in top, top
+    assert top == {"contents": "read"}
+    oidc_jobs = {name for name, perms in jobs.items() if perms.get("id-token") == "write"}
+    assert oidc_jobs == {"publish-testpypi", "publish-pypi"}
+    assert "build" in jobs and "test-install" in jobs
+
+
 # Every way a stored clone could reach an unpickler: torch.load (weights_only or not, under any alias), torch.save (which
 # would write the next one), a pickle module, or numpy with allow_pickle.
 _PICKLERS = {"pickle", "_pickle", "dill", "cloudpickle", "joblib"}
