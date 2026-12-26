@@ -1053,9 +1053,11 @@ class ImportTests(_Base):
             mock.patch.object(tts_server.logger, "error") as log_error,
             self.assertRaises(tts_server.CloneRollbackError),
         ):
-            tts_server._store_imported_clone("stuck", [xvec_item()], {}, "", False)
+            tts_server._store_imported_clone("stuck", [xvec_item()], {}, "", False, owner="argus-mask")
         events = [call.args[0] for call in log_error.call_args_list if call.args]
         self.assertIn("clone_prompt_rollback_failed", events)
+        self.assertEqual(json.loads(self.s3.objects["voice_clones/stuck/meta.json"])["owner"], "argus-mask")
+        self.assertTrue(tts_server._owned_by_another("stuck", "other-consumer"))
 
 
 # ── /clone-voice: meta.json and the upload cap ────────────────────────────────

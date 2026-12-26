@@ -2524,6 +2524,16 @@ def _rollback_meta(companion_id: str, meta_key: str, prev_meta: bytes | None) ->
     _rollback_s3_object(companion_id, meta_key, prev_meta, "application/json", "clone_meta_rollback_failed")
 
 
+def _meta_owner(raw: bytes | None) -> str | None:
+    if raw is None:
+        return None
+    with contextlib.suppress(Exception):
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("owner"), str):
+            return parsed["owner"]
+    return None
+
+
 def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
     """Write ``meta.json`` and ``prompt.safetensors`` and update ``_clone_cache``. Hold ``_clone_lock(companion_id)``.
 
@@ -2532,7 +2542,8 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
     deleted when there were none): the PUT may have committed before the error. The prompt and
     ``_clone_cache`` stay as they were. If the prompt fails, both the prompt and ``meta.json`` are
     restored the same way (in case the prompt PUT committed before raising) and ``_clone_cache`` is
-    evicted so it cannot hold a stale prompt.
+    evicted so it cannot hold a stale prompt; if the prompt rollback itself fails on an owned clone
+    that had no prior matching owner record, ``meta.json`` is kept so the stuck prompt is never left unowned.
     """
     meta_key = _meta_key(companion_id)
     prompt_key = _prompt_object(s3_key)
@@ -2553,19 +2564,22 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
         with _clone_cache_lock:
             _invalidate_clone_cache_locked(s3_key)
         rb_errors: list[str] = []
-        for rb_step in (
-            functools.partial(
-                _rollback_s3_object,
+        try:
+            _rollback_s3_object(
                 companion_id,
                 prompt_key,
                 prev_prompt,
                 "application/octet-stream",
                 "clone_prompt_rollback_failed",
-            ),
-            functools.partial(_rollback_meta, companion_id, meta_key, prev_meta),
-        ):
+            )
+        except CloneRollbackError as rb_exc:
+            rb_errors.append(str(rb_exc))
+        new_owner = meta.get("owner")
+        if rb_errors and new_owner is not None and _meta_owner(prev_meta) != new_owner:
+            rb_errors.append(f"{meta_key}: kept, it records the owner")
+        else:
             try:
-                rb_step()
+                _rollback_meta(companion_id, meta_key, prev_meta)
             except CloneRollbackError as rb_exc:
                 rb_errors.append(str(rb_exc))
         if rb_errors:
