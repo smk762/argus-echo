@@ -22,10 +22,10 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.9@sha256:6b6fa841d71a48fbc9e2c55651c5ad570
     /uv /uvx /usr/local/bin/
 
 # Resolve the environment from the repo's pyproject/uv.lock first (better layer
-# caching), then add the server runtime deps.
+# caching), then add the server runtime deps. --locked: a uv.lock that no longer matches pyproject.toml fails the build.
 COPY pyproject.toml uv.lock .python-version server-constraints.txt ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --python 3.12 --no-install-project
+    uv sync --locked --python 3.12 --no-install-project
 # server-constraints.txt pins what these add beyond uv.lock (#32), so a revision implies its whole stack.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install -c server-constraints.txt setuptools fastapi "uvicorn[standard]" python-multipart structlog \
