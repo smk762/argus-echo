@@ -9,3 +9,22 @@ updates:
     # Wait a week before proposing a newly published version: a fresh release can be malicious or broken.
     cooldown:
       default-days: 7
+  # The engine images pin their base by digest, so base OS and Python patches arrive only through these PRs.
+  - package-ecosystem: docker
+    directories:
+      - /engines/*
+    # Weekly: a digest still inside the cooldown is skipped until the next run, which monthly would put a month away.
+    schedule:
+      interval: weekly
+    target-branch: dev
+    cooldown:
+      default-days: 7
+    # One PR for all engines: one PR each would pass the default limit of five open PRs and leave an engine behind.
+    groups:
+      base-images:
+        patterns: ["*"]
+        group-by: dependency-name
+    # A new Python version is a change to test on its own, not a digest bump.
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

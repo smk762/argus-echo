@@ -511,10 +511,15 @@ _GROK_SETTINGS = (
         default="./data/grok",
         section=_GROK,
     ),
-    Setting("GROK_MEDIA_TTL_S", "Seconds a stored WAV is kept; 0 keeps them.", default="86400", section=_GROK),
+    Setting(
+        "GROK_MEDIA_TTL_S",
+        "Seconds a stored WAV is kept; 0 keeps them. Not 0 with GROK_MEDIA_MAX_FILES=0.",
+        default="86400",
+        section=_GROK,
+    ),
     Setting(
         "GROK_MEDIA_MAX_FILES",
-        "Most WAVs kept, oldest removed first; 0 means no limit.",
+        "Most WAVs kept, oldest removed first; 0 means no limit. Not 0 with GROK_MEDIA_TTL_S=0.",
         default="500",
         section=_GROK,
     ),

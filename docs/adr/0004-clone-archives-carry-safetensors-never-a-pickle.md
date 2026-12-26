@@ -41,30 +41,39 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
 - An archive is `prompt.safetensors` plus `meta.json`. Scalar fields go in the safetensors metadata header with the
   engine's name and format (`engine`, `format`, and on Miso `format_version`) (#20, #42).
 - Import reads tensors only through safetensors (`safetensors.torch.load` from bytes on Miso, `safetensors.numpy` on
-  XTTS and Qwen), validates them, and re-serialises the stored clone from the validated tensors. An archive whose
-  metadata names another engine is refused (#20, #42).
+  XTTS and Qwen), validates them, and writes the stored clone as `voice_clones/<id>/prompt.safetensors` from the
+  validated tensors ([ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md); originally `torch.save`
+  before ADR 0012). An archive whose metadata names another engine is refused (#20, #42).
 - An archive holding only `prompt.pt` gets a `422` saying to re-export it, and the member is never read. If an archive
   carries both, only `prompt.safetensors` is used (#20, #42).
-- This record left storage alone: a stored clone stayed a pickled `voice_clones/<id>/prompt.pt`, written only by the
-  server and converted on download (#20, #42). [ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md)
-  replaces that: stored clones are safetensors too, and the servers unpickle nothing.
-- Enforced by `engines/miso/test_clone_pipeline.py::CloneArchiveSafetyTest` (#20), `engines/xtts/tests/test_clone_archive.py`
-  and Qwen's `test_clones.py` (#42), which check that no unpickler is reached. Although XTTS and Qwen stub `torch` in
-  lightweight unit runs (XTTS CI also runs real CPU `torch`), both import through real `safetensors.numpy` rather than
-  `torch`, their archive tests patch `torch.load` and `pickle` entry points to raise `AssertionError` while verifying a
-  legacy `prompt.pt` member is never opened, and `tests/test_repo_rules.py::test_no_engine_server_can_unpickle_a_stored_clone`
-  AST-checks all three servers to forbid `torch.load`, `torch.save` and `pickle`. Those archive tests cover the upload
-  path (`/clones/import`) only; ADR 0012 names the runtime tests for stored clones.
+- Stored clones now use the same `voice_clones/<id>/prompt.safetensors` format on Miso, XTTS and Qwen under
+  [ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md) (`voice_clones/<id>/prompt.pt` remains only
+  the opaque public `voice_clone_id` string; any pre-0.3 pickled `prompt.pt` object is refused at runtime until
+  converted by `migrate_clones.py`). When #20 and #42 first shipped, this record had left stored clones as
+  server-written `prompt.pt` pickles converted on download; ADR 0012 superseded that storage layout so no engine server
+  writes or reads pickles at all.
+- Archive-import enforcement lives in `engines/miso/test_clone_pipeline.py::CloneArchiveSafetyTest` (#20),
+  `engines/xtts/tests/test_clone_archive.py` and Qwen's `test_clones.py` (#42): although XTTS and Qwen stub `torch` in
+  lightweight unit runs (XTTS CI also runs real CPU `torch`), both parse imports through real `safetensors.numpy`
+  rather than `torch`, and their archive tests patch `torch.load` and `pickle` entry points to raise `AssertionError`
+  while verifying a legacy `prompt.pt` archive member is refused unread on `/clones/import`. Under the combined
+  ADR 0004 + ADR 0012 safetensors storage design, `tests/test_repo_rules.py::test_no_engine_server_can_unpickle_a_stored_clone`
+  AST-checks all three servers to forbid `torch.load`, `torch.save` and `pickle` across both archive and stored-clone
+  paths; ADR 0012 names the runtime tests for stored clones.
 
 ## Consequences
 
 - Good: no import path runs a pickle from an upload on any engine.
 - Bad: archives exported before these changes no longer import; they must be downloaded again from a current engine
   (#20, #42).
-- Bad: this record doesn't undo an earlier import. XTTS and Qwen 0.1 and 0.2 loaded the uploaded pickle (Miso's
-  first release already refused one) and stored `torch.save` of the validated tensors, never the uploaded bytes, so a hostile archive could run code at import time
-  but left no pickle of its own in storage. ADR 0012's migration converts those stored clones; an engine that imported
-  an untrusted archive then needs its host rebuilt and its credentials replaced.
+- Bad: this record doesn't undo an earlier import. XTTS and Qwen 0.1 and 0.2 loaded the uploaded pickle (Miso's first
+  release already refused one), so a hostile archive could run code at import time. An engine that imported an untrusted
+  archive needs its host rebuilt and its credentials replaced; converting its clones doesn't undo that.
+- Bad: every clone stored before ADR 0012 is itself a pickle, `prompt.pt`, that the server wrote with `torch.save` from
+  the validated tensors, not the uploaded bytes. Those files are a residual risk: anyone who could write to the storage,
+  code run by a hostile import included, could have replaced one. The servers no longer read them, but ADR 0012's
+  `migrate_clones.py` unpickles each to convert it, and on a `--dry-run` too. If someone else could have written there,
+  delete the clones and make them again instead of migrating.
 
 ## When to revisit
 

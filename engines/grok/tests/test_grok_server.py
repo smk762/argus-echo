@@ -272,6 +272,26 @@ def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
     assert sorted(p.name for p in tmp_path.glob("*.wav")) == [f"{2:032x}.wav", f"{3:032x}.wav"]
 
 
+@pytest.mark.parametrize(
+    ("ttl", "max_files", "starts"),
+    [("0", "0", False), ("-1", "0", False), ("0", "500", True), ("86400", "0", True)],
+)
+def test_the_engine_refuses_to_start_with_no_bound_on_stored_media(tmp_path, ttl, max_files, starts):
+    env = os.environ | {"GROK_MEDIA_TTL_S": ttl, "GROK_MEDIA_MAX_FILES": max_files, "GROK_DATA_DIR": str(tmp_path)}
+    server_dir = os.path.dirname(gs.__file__)
+    run = subprocess.run(
+        [sys.executable, "-c", "import grok_server"],
+        cwd=server_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (run.returncode == 0) is starts, run.stderr
+    if not starts:
+        assert "GROK_MEDIA_TTL_S and GROK_MEDIA_MAX_FILES are both 0 or less" in run.stderr
+
+
 def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
     monkeypatch.delenv("XAI_API_KEY", raising=False)
     for path in ("/synthesise", "/synthesise/stream"):
@@ -871,8 +891,14 @@ def test_a_failed_read_of_xais_error_body_is_a_contract_error_and_closes_the_res
 
 def test_the_engine_takes_no_gpu_and_registers_with_no_broker():
     # A hosted engine holds no VRAM: no iris resident, no broker registration, no admin lifecycle routes.
+    from argus_cortex.gpu import aregistered, coordinator_from_env
+
+    reg_symbols = (aregistered.__name__, coordinator_from_env.__name__)
+    gpu_engine = (Path(gs.__file__).resolve().parents[1] / "whisper" / "stt_server.py").read_text()
+    assert all(sym in gpu_engine for sym in reg_symbols)
+
     source = Path(gs.__file__).read_text()
-    assert "aregistered" not in source and "/admin/" not in source
+    assert all(sym not in source for sym in reg_symbols) and "/admin/" not in source
     tenant = (Path(gs.__file__).resolve().parents[2] / "gpu-tenant.yaml").read_text()
     assert "argus-echo-grok" not in tenant
 

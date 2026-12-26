@@ -55,7 +55,8 @@ Env vars:
   GROK_DATA_DIR           — where /synthesise keeps WAVs, owners.json and consent.json (default ./grok-data)
   GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
   GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
-  GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit)
+  GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit).
+                            Not both 0: the engine then refuses to start
   ECHO_VERSION / ECHO_REVISION — the image's release and git revision (build args), reported in /health as ``image``
 """
 
@@ -135,6 +136,13 @@ DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"
 PUBLIC_URL = os.getenv("GROK_PUBLIC_URL", "http://localhost:8145").strip().rstrip("/")
 MEDIA_TTL_S = _env_float("GROK_MEDIA_TTL_S", 86400)
 MEDIA_MAX_FILES = suite_settings.get_int("GROK_MEDIA_MAX_FILES", 500)
+if MEDIA_TTL_S <= 0 and MEDIA_MAX_FILES <= 0:
+    # Nothing would ever delete a WAV, so any caller who may synthesise could fill the volume, and a full volume stops
+    # the daily count (and with it all synthesis) too.
+    raise RuntimeError(
+        "GROK_MEDIA_TTL_S and GROK_MEDIA_MAX_FILES are both 0 or less, so stored WAVs would grow until the volume fills; "
+        "set at least one of them above 0"
+    )
 ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
 ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 

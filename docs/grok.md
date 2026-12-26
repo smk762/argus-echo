@@ -52,7 +52,7 @@ would let that network spend.
 
 | Route | Grok |
 | --- | --- |
-| `POST /synthesise/stream` | xAI's 16-bit PCM at 24 kHz, sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives. Headers name `engine: grok`, `model` as the voice id, the clone, and `renderer: xai` (a third party rendered the audio) |
+| `POST /synthesise/stream` | xAI's little-endian 16-bit signed PCM (`s16le`) at 24 kHz, converted chunk by chunk (`int16 / 32768.0`) to little-endian `float32` in `[-1, 1)` and sent as the contract's `pcm_f32le` (24 kHz, mono) as it arrives. Headers name `engine: grok`, `model` as the voice id, the clone, and `renderer: xai` (a third party rendered the audio) |
 | `POST /synthesise` | The same audio stored as a WAV under `GROK_DATA_DIR` and served at `GET /media/{name}`; `audio_url` starts with `GROK_PUBLIC_URL`. `{name}` is a uuid4 hex (`uuid.uuid4().hex` plus `.wav`). The JSON names `engine`, `model` (the voice id), `clone` and `renderer: xai`. `GET /media/{name}` takes no token: the name is the capability, so anyone who has `audio_url` can fetch the WAV. There is no directory listing. Files are removed after `GROK_MEDIA_TTL_S` and beyond `GROK_MEDIA_MAX_FILES`. That limit is one count for the engine, not one per consumer: fetch the WAV soon after the answer, because another consumer's requests can push it out before `GROK_MEDIA_TTL_S` |
 | `GET /speakers` | xAI's built-in voices (`GET /v1/tts/voices`), cached for `GROK_VOICES_TTL_S`. Loads nothing, so `argus-echo check` lists them |
 | `GET /clones` | The team's custom voices (`GET /v1/custom-voices`), console-made ones included |
@@ -187,8 +187,8 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_MAX_CLIP_MB` | `25` | `/clone-voice` upload cap |
 | `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) and where the day's character count (`daily-chars`) is stored. The volume has to outlive the process, or a restart clears the budget |
 | `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url`. Set it to the URL clients use when `ECHO_BIND` is not loopback |
-| `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept (`0` keeps them) |
-| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit). When both this and `GROK_MEDIA_TTL_S` are `0`, WAV files grow without bound until the volume fills |
+| `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept, in seconds (`0` keeps them) |
+| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit). The engine refuses to start when both this and `GROK_MEDIA_TTL_S` are `0`: WAVs would grow until the volume filled, and the day's character count, on the same volume, could not be recorded |
 
 ## Licences
 

@@ -1014,14 +1014,103 @@ def _stage_user(instructions: list[str]) -> str:
     return user
 
 
+_USERADD_VALUE_OPTS = frozenset(
+    {
+        "-b",
+        "--base-dir",
+        "-c",
+        "--comment",
+        "-d",
+        "--home-dir",
+        "-e",
+        "--expiredate",
+        "-f",
+        "--inactive",
+        "-g",
+        "--gid",
+        "-G",
+        "--groups",
+        "-k",
+        "--skel",
+        "-K",
+        "--key",
+        "-p",
+        "--password",
+        "-P",
+        "--prefix",
+        "-R",
+        "--root",
+        "--chroot",
+        "-s",
+        "--shell",
+        "-Z",
+        "--selinux-user",
+    }
+)
+
+
+def _shell_commands(script: str) -> list[list[str]]:
+    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+    lex.whitespace_split = True
+    commands: list[list[str]] = []
+    current: list[str] = []
+    for tok in lex:
+        if set(tok) <= set(";&|"):
+            if current:
+                commands.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        commands.append(current)
+    return commands
+
+
+def _run_creates_user(run_instruction: str, username: str, uid: str = "1000") -> bool:
+    body = run_instruction.removeprefix("RUN").strip()
+    while body.startswith("--"):
+        _, _, body = body.partition(" ")
+        body = body.lstrip()
+    for tokens in _shell_commands(body):
+        if not tokens or Path(tokens[0]).name != "useradd":
+            continue
+        parsed_uid: str | None = None
+        positionals: list[str] = []
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("-u", "--uid") and idx + 1 < len(tokens):
+                parsed_uid = tokens[idx + 1]
+                idx += 2
+            elif tok.startswith("--uid="):
+                parsed_uid = tok.split("=", 1)[1]
+                idx += 1
+            elif tok.startswith("-u") and len(tok) > 2:
+                parsed_uid = tok[2:]
+                idx += 1
+            elif tok in _USERADD_VALUE_OPTS and idx + 1 < len(tokens):
+                idx += 2
+            elif tok.startswith("-"):
+                idx += 1
+            else:
+                positionals.append(tok)
+                idx += 1
+        if parsed_uid == uid and positionals == [username]:
+            return True
+    return False
+
+
 def test_no_engine_image_runs_as_root() -> None:
     # A process that escapes the server as root owns the container; every image ends on an unprivileged user.
+    assert _run_creates_user("RUN useradd --uid 1000 --create-home echo", IMAGE_USER)
+    assert not _run_creates_user("RUN useradd --uid 10001 --create-home echo", IMAGE_USER)
+    assert not _run_creates_user("RUN useradd --uid 1000 --create-home otheruser", IMAGE_USER)
     for engine in ENGINE_IMAGES:
         instructions = _instructions((ENGINES / engine / "Dockerfile").read_text())
         user = _stage_user(instructions)
         assert user == IMAGE_USER, f"{engine}: the final stage runs as {user}"
         final = _final_stage(instructions)
-        assert any("useradd --uid 1000" in r for r in _runs(final)), f"{engine}: no useradd"
+        assert any(_run_creates_user(r, IMAGE_USER, "1000") for r in _runs(final)), f"{engine}: no useradd"
         assert any(_is_home_env(i) for i in final), f"{engine}: HOME isn't the user's"
 
 
@@ -1225,8 +1314,10 @@ def _admin_value_blanks_when_unset(value: str) -> bool:
     value = value.strip()
     if value == "":
         return False
-    if value in {'""', "''"}:
-        return True
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1]
+        if value == "":
+            return True
     match = re.fullmatch(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\})", value)
     if match is None:
         return False
@@ -1265,6 +1356,16 @@ def test_compose_does_not_blank_default_admin_env() -> None:
     assert _blank_admin_env("      - ARGUS_ADMIN_TOKEN\n      - ARGUS_ADMIN_INSECURE\n") == []
     assert _blank_admin_env("      ARGUS_PEER: miso\n") == []
     assert _blank_admin_env((ROOT / "compose.yaml").read_text()) == []
+
+
+def test_compose_blank_admin_env_sees_quoted_blank_interpolations() -> None:
+    # Compose sets the container variable to empty when the host one is unset, quotes or not.
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "${ARGUS_ADMIN_TOKEN:-}"\n')
+    assert _blank_admin_env("      ARGUS_ADMIN_INSECURE: '${ARGUS_ADMIN_INSECURE}'\n")
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "$ARGUS_ADMIN_TOKEN"\n')
+    assert _blank_admin_env('      - ARGUS_ADMIN_INSECURE="${ARGUS_ADMIN_INSECURE-}"\n')
+    # A quoted non-blank default still sets a real value, so it is not flagged.
+    assert _blank_admin_env('      ARGUS_ADMIN_TOKEN: "${ARGUS_ADMIN_TOKEN:-secret}"\n') == []
 
 
 #: Each TTS engine's server, and the clone routes that create, export, replace or delete a stored voice.
@@ -1417,6 +1518,34 @@ def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
     # uv resolves and installs every package in the image, so the uv itself is fixed by version and digest.
     copies = [i for i in _instructions((ENGINES / "miso" / "Dockerfile").read_text()) if "astral-sh/uv" in i]
     assert copies and all(i.startswith("COPY") and _PINNED_FROM.search(i) for i in copies), copies
+
+
+def _unpinned_bases(dockerfile: str) -> list[str]:
+    """Each FROM whose image is neither pinned by tag and digest nor a stage named earlier in the file."""
+    stages: set[str] = set()
+    found = []
+    for words in (i.split() for i in _instructions(dockerfile) if _keyword(i) == "FROM"):
+        image, *alias = [w for w in words[1:] if not w.startswith("--")]
+        if image.lower() not in stages and not re.fullmatch(r"[^\s@]+:[^\s@/]+@sha256:[0-9a-f]{64}", image):
+            found.append(image)
+        if len(alias) == 2:
+            stages.add(alias[1].lower())
+    return found
+
+
+def test_every_engine_image_pins_its_base_by_digest() -> None:
+    # A tag moves: two builds of one revision could sit on different OS and Python layers. Dependabot proposes new digests.
+    images = [e / "Dockerfile" for e in sorted(ENGINES.iterdir()) if (e / "Dockerfile").is_file()]
+    assert images
+    assert {str(d): found for d in images if (found := _unpinned_bases(d.read_text()))} == {}
+
+
+def test_the_base_image_scan_bites() -> None:
+    pinned = f"python:3.13-slim@sha256:{'a' * 64}"
+    assert _unpinned_bases("FROM python:3.13-slim\n") == ["python:3.13-slim"]
+    assert _unpinned_bases("from python\n") == ["python"]
+    assert _unpinned_bases(f"FROM {pinned} AS build\nFROM --platform=linux/amd64 build\n") == []
+    assert _unpinned_bases(f"FROM {pinned} AS build\nFROM debian:13\n") == ["debian:13"]
 
 
 def test_the_installer_scan_bites() -> None:
@@ -1634,14 +1763,38 @@ def test_every_published_port_binds_to_loopback_by_default() -> None:
     assert run_it and "ECHO_BIND" in run_it["body"] and "127.0.0.1" in run_it["body"]
 
 
+def _miso_docs_explain_admin_published_bind(doc: str) -> bool:
+    rows = [line for line in doc.splitlines() if line.startswith("| `ARGUS_ADMIN_INSECURE`")]
+    if len(rows) != 1:
+        return False
+    row = rows[0]
+    row_ok = (
+        "not compose's `ECHO_BIND`" in row
+        and "guard never reads" in row
+        and "never applies in a container, whatever `ECHO_BIND` is" in row
+    )
+    compose = re.search(r"^Under Docker Compose(?P<body>.*?)\n\n", doc, re.M | re.S)
+    if not compose:
+        return False
+    flat = " ".join(compose["body"].split())
+    compose_ok = (
+        "`ARGUS_ADMIN_INSECURE`" in flat
+        and "cannot check `ECHO_BIND`" in flat
+        and "reads `ARGUS_PUBLISHED_BIND` instead, which compose never sets" in flat
+        and "never applies under compose, whatever `ECHO_BIND` is" in flat
+    )
+    return row_ok and compose_ok
+
+
 def test_the_miso_docs_tell_argus_published_bind_from_echo_bind() -> None:
     # Compose publishes on ECHO_BIND; argus-cortex's admin opt-out reads ARGUS_PUBLISHED_BIND, which compose never
     # sets. Both places in the doc must say how the two relate, or an operator reads the guard as checking ECHO_BIND.
     doc = (ROOT / "docs" / "miso-config.md").read_text()
-    row = next(line for line in doc.splitlines() if line.startswith("| `ARGUS_ADMIN_INSECURE`"))
-    assert "ECHO_BIND" in row and "ARGUS_PUBLISHED_BIND" in row, row
-    compose = re.search(r"^Under Docker Compose(?P<body>.*?)\n\n", doc, re.M | re.S)
-    assert compose and "ARGUS_PUBLISHED_BIND" in compose["body"] and "ARGUS_ADMIN_INSECURE" in compose["body"]
+    assert _miso_docs_explain_admin_published_bind(doc)
+    assert not _miso_docs_explain_admin_published_bind(
+        "Under Docker Compose ARGUS_PUBLISHED_BIND and ARGUS_ADMIN_INSECURE exist.\n\n"
+        "| `ARGUS_ADMIN_INSECURE` | empty | ECHO_BIND and ARGUS_PUBLISHED_BIND are unrelated |\n"
+    )
 
 
 def _voice_policy_resources(doc: str) -> set[str]:
@@ -2011,6 +2164,48 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
     assert len(publishes) == 2
     for step in publishes:
         assert "skip-existing: ${{ github.run_attempt > 1 }}" in step, step
+
+
+def _workflow_permissions(workflow: str) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    top: dict[str, str] = {}
+    jobs: dict[str, dict[str, str]] = {}
+    in_top_perms = False
+    in_jobs = False
+    current_job: str | None = None
+    in_job_perms = False
+    for raw in workflow.splitlines():
+        stripped = raw.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        content = stripped.strip()
+        if indent == 0:
+            in_top_perms = content == "permissions:"
+            in_jobs = content == "jobs:"
+            current_job = None
+            in_job_perms = False
+        elif in_top_perms and indent == 2 and ":" in content:
+            k, v = content.split(":", 1)
+            top[k.strip()] = v.strip()
+        elif in_jobs and indent == 2 and content.endswith(":"):
+            current_job = content[:-1].strip()
+            jobs.setdefault(current_job, {})
+            in_job_perms = False
+        elif in_jobs and current_job and indent == 4:
+            in_job_perms = content == "permissions:"
+        elif in_jobs and current_job and in_job_perms and indent == 6 and ":" in content:
+            k, v = content.split(":", 1)
+            jobs[current_job][k.strip()] = v.strip()
+    return top, jobs
+
+
+def test_release_workflow_scopes_id_token_write_to_pypi_publish_jobs() -> None:
+    top, jobs = _workflow_permissions((ROOT / ".github" / "workflows" / "release.yml").read_text())
+    assert "id-token" not in top, top
+    assert top == {"contents": "read"}
+    oidc_jobs = {name for name, perms in jobs.items() if perms.get("id-token") == "write"}
+    assert oidc_jobs == {"publish-testpypi", "publish-pypi"}
+    assert "build" in jobs and "test-install" in jobs
 
 
 # Every way a stored clone could reach an unpickler: torch.load (weights_only or not, under any alias), torch.save (which

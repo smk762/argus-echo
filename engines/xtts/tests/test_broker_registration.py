@@ -89,3 +89,43 @@ def test_an_allow_listed_plain_http_broker_gets_the_tokens(monkeypatch):
     _, _, headers, _ = seen[0]
     assert headers["authorization"] == "Bearer bt"
     assert headers["x-argus-admin-token"] == "at"
+
+
+def test_whitespace_only_s3_credentials_fail_startup_check_and_client_strips_values(monkeypatch):
+    import boto3
+    import pytest
+
+    monkeypatch.setattr(SERVER, "S3_ENDPOINT_URL", "  http://minio.local:9000  ")
+    monkeypatch.setattr(SERVER, "S3_BUCKET_NAME", "voice")
+    monkeypatch.setattr(SERVER, "S3_PUBLIC_URL", "")
+    monkeypatch.setattr(SERVER, "_s3_client", None)
+
+    for key_id, secret in (("   ", "valid-secret"), ("valid-key", "\t\n")):
+        monkeypatch.setattr(SERVER, "S3_ACCESS_KEY_ID", key_id)
+        monkeypatch.setattr(SERVER, "S3_SECRET_ACCESS_KEY", secret)
+
+        async def startup():
+            async with SERVER.lifespan(SERVER.app):
+                pass
+
+        with pytest.raises(RuntimeError, match="S3_ACCESS_KEY_ID"):
+            asyncio.run(startup())
+
+    captured = {}
+
+    def fake_client(service, **kwargs):
+        captured["service"] = service
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(boto3, "client", fake_client)
+    monkeypatch.setattr(SERVER, "S3_ACCESS_KEY_ID", "  padded-key  ")
+    monkeypatch.setattr(SERVER, "S3_SECRET_ACCESS_KEY", "  padded-secret\n")
+    monkeypatch.setattr(SERVER, "_s3_client", None)
+    SERVER._get_s3_client()
+    assert captured == {
+        "service": "s3",
+        "endpoint_url": "http://minio.local:9000",
+        "aws_access_key_id": "padded-key",
+        "aws_secret_access_key": "padded-secret",
+    }
