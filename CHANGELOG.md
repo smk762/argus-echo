@@ -9,6 +9,58 @@
   by default but the relay doesn't check. `argus-echo check --speak` reports it. **Watermarking is a per-route
   property, not per engine**: the header describes the stream that carried it, and Miso's stream route is unmarked.
 
+### Changed
+
+- Every engine image pins its Python base image by digest. Dependabot looks for new digests weekly.
+- **Echo's access settings are named `ARGUS_ECHO_*`** (argus-cortex ADR-0010): `ARGUS_ECHO_API_TOKEN`,
+  `ARGUS_ECHO_CLONE_TOKENS`, `ARGUS_ECHO_CLONE_INSECURE`, `ARGUS_ECHO_REQUIRE_CONSENT` and
+  `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`. The old names (`ECHO_*`, `GROK_SYNTHESIS_INSECURE`) still work and log a
+  deprecation once; the new name wins when both are set. Error messages name the new ones. **Migration:** rename them in
+  `.env` when it suits. In the suite file, keep `ECHO_API_TOKEN` while argus-mask or agent-composer reads it. An image
+  built before this ignores the new names: this compose file passes both, a stack of your own must too.
+- `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
+  tokens. A change there took a restart.
+- A Wyoming bridge run by hand falls back to `ARGUS_ECHO_API_TOKEN`, from its environment or the suite file, when it has
+  no token of its own (see Fixed, below). In 0.4.0 the TTS bridge read only `TTS_TOKEN`, and the ASR bridge sent no
+  token. In compose a bridge gets neither the variable nor the file.
+- `.env.example` is generated from `argus_echo.settings`, every line commented out, and adds `GROK_API_BASE`,
+  `MISO_STT_TOKEN` and `ARGUS_PLAIN_HTTP_KEY_HOSTS`, which compose already read.
+- **Miso's CPU-only idle docs say how a negative keep-alive combines.** They gave the idle time before
+  unloading as the two keep-alives added together, so an operator on a `MISO_DEVICE=cpu` host read
+  `MISO_KEEP_ALIVE_GPU=-1` with `MISO_KEEP_ALIVE_CPU=300` as a real 299 s idle timeout instead of never
+  unloading. The sum now applies only to values of `0` or more; anything negative means never unload.
+- **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
+  checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
+  `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
+- **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
+  `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
+  `X-Echo-Model` is the response's `model` value: Qwen's speaking slot (`base` or `custom_voice`), Miso's
+  `MISO_MODEL`, XTTS's checkpoint (or `xtts-v2` for stock), or Grok's voice id. Grok's `renderer` is `xai`.
+  Existing `X-Echo-Checkpoint` / `X-Echo-Weights` stay.
+- **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
+  `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
+  still uses a private temporary file that is deleted afterwards.
+- **Qwen is held to the root ruff rules** (check and format), like whisper, wyoming and grok (#8).
+- **Breaking: a Miso server started by hand listens on `127.0.0.1`.** `python miso_server.py` and `run_server.sh`
+  bound every interface while `UVICORN_HOST` was unset, and synthesis is unauthenticated. The image now sets
+  `UVICORN_HOST=0.0.0.0` itself, so containers are unchanged. **Migration:** a hand-started server that other
+  machines call sets `UVICORN_HOST=0.0.0.0` (in `run.env` for `run_server.sh`).
+- **Python 3.11 is dropped; the engine images run on Python 3.13** (#198). The package needs 3.12 or newer and is
+  tested on 3.12 and 3.13. The Grok, Whisper, XTTS, Qwen and Wyoming images are built on `python:3.13-slim`. XTTS
+  and Qwen keep every pinned version; XTTS adds the backports of the stdlib modules 3.13 removed
+  (`audioop-lts`, `standard-aifc`, `standard-chunk`, `standard-sunau`), and both now pin `setuptools`, which torch
+  needs and the base image stopped bringing in 3.12. The Wyoming bridge installs `audioop-lts`, so resampling
+  keeps the C `audioop`. Miso stays on 3.12: its environment is locked for `>=3.12,<3.13`. `engines.yml` tests each
+  engine on the Python its image runs.
+  Seeded XTTS and Qwen audio is byte-identical between the 3.12 and 3.13 images (#232, measured on an RTX 4060;
+  docs/api.md#reproducibility).
+- **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
+  every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
+  checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
+  copies.
+- `gpu-tenant.yaml` records that Qwen 1.7b with `both` was tried on dragon's RTX 4060 and did not fit: Base
+  loaded, CustomVoice OOMed, peak 7176 MiB on the process (#6). Qwen `vram_mb` stays 5800, the 0.6b `both` figure.
+
 ### Fixed
 
 - XTTS no longer rewrites its stock `model.pth`. coqui-tts saves that legacy file back over itself the first time it
@@ -59,40 +111,18 @@
 - `gpu-tenant.yaml` declares 18700 MiB for Miso (was 18500). Its measured peak, 18.1 GB, doesn't say GB or GiB; read
   as GiB it is 18534 MiB, over the old budget. **Migration:** a deployment with its own copy of the manifest should
   raise Miso's `vram_mb` too.
-
-### Changed
-
-- Every engine image pins its Python base image by digest. Dependabot looks for new digests weekly.
-- **Echo's access settings are named `ARGUS_ECHO_*`** (argus-cortex ADR-0010): `ARGUS_ECHO_API_TOKEN`,
-  `ARGUS_ECHO_CLONE_TOKENS`, `ARGUS_ECHO_CLONE_INSECURE`, `ARGUS_ECHO_REQUIRE_CONSENT` and
-  `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`. The old names (`ECHO_*`, `GROK_SYNTHESIS_INSECURE`) still work and log a
-  deprecation once; the new name wins when both are set. Error messages name the new ones. **Migration:** rename them in
-  `.env` when it suits. In the suite file, keep `ECHO_API_TOKEN` while argus-mask or agent-composer reads it. An image
-  built before this ignores the new names: this compose file passes both, a stack of your own must too.
-- `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
-  tokens. A change there took a restart.
-- A Wyoming bridge run by hand falls back to `ARGUS_ECHO_API_TOKEN`, from its environment or the suite file, when it has
-  no token of its own (see Fixed, above). In 0.4.0 the TTS bridge read only `TTS_TOKEN`, and the ASR bridge sent no
-  token. In compose a bridge gets neither the variable nor the file.
-- `.env.example` is generated from `argus_echo.settings`, every line commented out, and adds `GROK_API_BASE`,
-  `MISO_STT_TOKEN` and `ARGUS_PLAIN_HTTP_KEY_HOSTS`, which compose already read.
-- **Miso's CPU-only idle docs say how a negative keep-alive combines.** They gave the idle time before
-  unloading as the two keep-alives added together, so an operator on a `MISO_DEVICE=cpu` host read
-  `MISO_KEEP_ALIVE_GPU=-1` with `MISO_KEEP_ALIVE_CPU=300` as a real 299 s idle timeout instead of never
-  unloading. The sum now applies only to values of `0` or more; anything negative means never unload.
-- **`argus-echo check` says when it falls back to `tts`.** An engine whose `/health` names no capabilities is still
-  checked as text to speech, but the report now has a `capabilities` line saying that is a fallback and why, and the
-  `/health` line reads `capabilities=none named` instead of `capabilities=tts`.
-- **Synthesis names the engine, model and clone.** `/synthesise` returns `engine`, `model`, `clone` and
-  `renderer`; `/synthesise/stream` sends `X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone` and `X-Echo-Renderer`.
-  `X-Echo-Model` is the response's `model` value: Qwen's speaking slot (`base` or `custom_voice`), Miso's
-  `MISO_MODEL`, XTTS's checkpoint (or `xtts-v2` for stock), or Grok's voice id. Grok's `renderer` is `xai`.
-  Existing `X-Echo-Checkpoint` / `X-Echo-Weights` stay.
-- **STT retention is explicit.** The whisper engine stores no transcribed audio and no transcript.
-  `/transcribe` already said so; `/transcriptions` and `/transcribe/stream` now say the same. MP4/M4A decode
-  still uses a private temporary file that is deleted afterwards.
+- **The Miso image starts again.** Its Dockerfile did not copy `stt_opt_in.py`, which the server imports, so an image
+  built since that file was added stopped with `ModuleNotFoundError`. A repo test now checks that every image copies
+  the engine modules its server imports.
+- XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
+  and every later request ran on them; now `/health` says `error` and the next request loads the model again.
+  A move that dies on a CUDA error other than out-of-memory makes `/health` `503 gpu_error`, as one in synthesis does.
+- Miso's `/clones/import` answers `404` only when another consumer owns the id. A file missing from its storage was
+  also reported as `404`; it is a `500`.
 
 ### Security
+
+The access settings below go by their `ARGUS_ECHO_*` names. The old names are deprecated aliases (see Changed, above).
 
 - **Breaking: stored clones are `prompt.safetensors`, and Miso, XTTS and Qwen no longer unpickle a clone** (ADR 0012).
   0.3.0 stopped unpickling uploaded archives but still loaded each stored `prompt.pt` with
@@ -105,16 +135,16 @@
   instead. If an XTTS or Qwen engine
   before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, and
   delete its clones and make them again instead of migrating them.
-- **Optional caller bearer `ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
+- **Optional caller bearer `ARGUS_ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
   `/analyze-clips`, and Whisper's STT writes stay open on a loopback bind while the token is unset, and answer
   `503` when the published bind is not loopback until a token is set. Once set, the token is required on
-  loopback too. On Miso, XTTS and Qwen, a named consumer's `ECHO_CLONE_TOKENS` bearer is also accepted on those
+  loopback too. On Miso, XTTS and Qwen, a named consumer's `ARGUS_ECHO_CLONE_TOKENS` bearer is also accepted on those
   routes so callers speaking in owned clones can authenticate with a single `Authorization` header. Reads,
   `/admin/*` and the clone routes (and Grok's synthesis) keep their existing rules. Compose passes `ECHO_BIND` as
   `ARGUS_PUBLISHED_BIND`. In compose, a Wyoming bridge sends only the token set for it in
-  `WYOMING_<ENGINE>_TOKEN` and never falls back to `ECHO_API_TOKEN` (see Fixed, above).
+  `WYOMING_<ENGINE>_TOKEN` and never falls back to `ARGUS_ECHO_API_TOKEN` (see Fixed, above).
 - **Breaking: XTTS and Qwen speak in an owned clone's voice only for its owner**, as Miso does. `/synthesise` and
-  `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ECHO_CLONE_TOKENS` bearer; any other
+  `/synthesise/stream` with an owned clone's `voice_clone_id` need the owner's `ARGUS_ECHO_CLONE_TOKENS` bearer; any other
   caller gets the `422` a missing clone gets. A clone with no recorded owner stays open. `voice_clone_id` must be the
   clone's own key, `voice_clones/<id>/prompt.pt`, or its bare id. **Migration:** a client that speaks in its own clones sends its
   token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
@@ -132,7 +162,7 @@
   the id is stored in `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must
   cover sending the voice to xAI. Echo does not verify that `consent_id` exists in an external consent
   store; it only checks presence/format and records the caller-supplied id. Default off, so existing
-  clients keep working. `ECHO_REQUIRE_CONSENT=1` refuses a clone request that omits `consent_id`.
+  clients keep working. `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone request that omits `consent_id`.
 - **Watermarking is documented per engine and per route (#7).** Miso keeps SilentCipher on `/synthesise` and leaves
   `/synthesise/stream` unmarked, so watermarking is a property of the route that produced the audio, not of the
   engine: Miso's stream route ships unmarked audio while `/synthesise` is marked, and `X-Echo-Watermark` says
@@ -155,10 +185,10 @@
   no request did). Left out, it is now the caller with no bearer, who gets no owned clone. `GET /clones`, which
   takes no token, leaves a `ref_text` or `reference_text` field out of each `meta.json` it lists: this server
   never wrote one there, but a `meta.json` from an older writer could carry the clone's reference transcript.
-- **Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ECHO_CLONE_INSECURE=1`, named
+- **Grok's synthesis has its own development opt-out, `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`** (ADR 0011). `ARGUS_ECHO_CLONE_INSECURE=1`, named
   for cloning, also opened Grok's billed `POST /synthesise` and `POST /synthesise/stream` while no
-  `ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
-  `GROK_SYNTHESIS_INSECURE=1` (same values and loopback rule). A local Grok setup that relied on the clone flag for
+  `ARGUS_ECHO_CLONE_TOKENS` was set. It now opens only the clone routes; synthesis stays `503` unless
+  `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE=1` (same values and loopback rule). A local Grok setup that relied on the clone flag for
   synthesis must set the new one. `/health` `synthesis_token_required` follows the new variable.
 - **Grok's daily character budget survives a restart** (ADR 0009). The per-UTC-day count of characters sent to xAI lived only
   in process memory, so a crash, redeploy or restart (a deploy, or anything that can restart the container) reset
@@ -170,11 +200,11 @@
   already spent, so a corrupt file cannot reset the cap. The check and the charge run under a lock file in that
   directory; a request that cannot take the lock is `503` too, never run without it. **Migration:** none. Deleting that file, or pointing
   `GROK_DATA_DIR` at an empty directory, starts the day again.
-- **`ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
+- **`ARGUS_ECHO_CLONE_INSECURE=1` counts only on a loopback bind** (ADR 0010). On every TTS engine it opened the clone routes (and
   Grok's synthesis) on any bind, a container on `0.0.0.0` included. Like `ARGUS_ADMIN_INSECURE`, it now needs the
   server listening on loopback (`UVICORN_HOST`) and `ARGUS_PUBLISHED_BIND` set and loopback; otherwise the routes
-  stay closed (`503`) until `ECHO_CLONE_TOKENS` names a consumer. Compose no longer passes
-  `ECHO_CLONE_INSECURE` through: it can't apply in a container.
+  stay closed (`503`) until `ARGUS_ECHO_CLONE_TOKENS` names a consumer. Compose no longer passes
+  `ARGUS_ECHO_CLONE_INSECURE` through: it can't apply in a container.
 - **A Grok voice is its owner's.** Grok's `DELETE /clones/{voice_id}` took any consumer's token, so one consumer
   could delete a voice another made. Grok now records the consumer that made each voice through `/clone-voice` in
   `GROK_DATA_DIR/owners.json` and answers `404` to every other caller on `DELETE`, under a lock, as Miso, XTTS and
@@ -183,40 +213,6 @@
   record never opens the team's voices to every consumer. If the owner can't be recorded, `/clone-voice` answers
   `500` and deletes the voice it made at xAI (best effort). **Migration:** delete a voice with no record in the
   xAI console, or add `"<voice_id>": "<consumer>"` to `GROK_DATA_DIR/owners.json` to give it to a consumer.
-
-### Changed
-
-- **Qwen is held to the root ruff rules** (check and format), like whisper, wyoming and grok (#8).
-- **Breaking: a Miso server started by hand listens on `127.0.0.1`.** `python miso_server.py` and `run_server.sh`
-  bound every interface while `UVICORN_HOST` was unset, and synthesis is unauthenticated. The image now sets
-  `UVICORN_HOST=0.0.0.0` itself, so containers are unchanged. **Migration:** a hand-started server that other
-  machines call sets `UVICORN_HOST=0.0.0.0` (in `run.env` for `run_server.sh`).
-- **Python 3.11 is dropped; the engine images run on Python 3.13** (#198). The package needs 3.12 or newer and is
-  tested on 3.12 and 3.13. The Grok, Whisper, XTTS, Qwen and Wyoming images are built on `python:3.13-slim`. XTTS
-  and Qwen keep every pinned version; XTTS adds the backports of the stdlib modules 3.13 removed
-  (`audioop-lts`, `standard-aifc`, `standard-chunk`, `standard-sunau`), and both now pin `setuptools`, which torch
-  needs and the base image stopped bringing in 3.12. The Wyoming bridge installs `audioop-lts`, so resampling
-  keeps the C `audioop`. Miso stays on 3.12: its environment is locked for `>=3.12,<3.13`. `engines.yml` tests each
-  engine on the Python its image runs.
-  Seeded XTTS and Qwen audio is byte-identical between the 3.12 and 3.13 images (#232, measured on an RTX 4060;
-  docs/api.md#reproducibility).
-- **argus-cortex 0.23, argus-ci v1.4.0, Python 3.12 floor.** cortex 0.23 needs Python 3.12+, so the package, CI and
-  every engine image move off 3.11 (Miso's environment is now `>=3.12,<3.13`). The XTTS and Qwen engines hash
-  checkpoints with `argus_cortex.hashing.sha256_cached` and the XTTS weight check with `sha256_file` instead of local
-  copies.
-- `gpu-tenant.yaml` records that Qwen 1.7b with `both` was tried on dragon's RTX 4060 and did not fit: Base
-  loaded, CustomVoice OOMed, peak 7176 MiB on the process (#6). Qwen `vram_mb` stays 5800, the 0.6b `both` figure.
-
-### Fixed
-
-- **The Miso image starts again.** Its Dockerfile did not copy `stt_opt_in.py`, which the server imports, so an image
-  built since that file was added stopped with `ModuleNotFoundError`. A repo test now checks that every image copies
-  the engine modules its server imports.
-- XTTS drops the model when a move to the CPU fails part-way. The state stayed `gpu` with the weights on two devices,
-  and every later request ran on them; now `/health` says `error` and the next request loads the model again.
-  A move that dies on a CUDA error other than out-of-memory makes `/health` `503 gpu_error`, as one in synthesis does.
-- Miso's `/clones/import` answers `404` only when another consumer owns the id. A file missing from its storage was
-  also reported as `404`; it is a `500`.
 
 ## [0.4.0] - 2026-12-14
 
