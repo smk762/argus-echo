@@ -2489,28 +2489,33 @@ def _read_s3_bytes(key: str) -> bytes | None:
     return buf.getvalue()
 
 
+class CloneRollbackError(RuntimeError):
+    """S3 rollback failed after a clone write error, leaving stored clone objects potentially inconsistent."""
+
+
 def _rollback_s3_object(companion_id: str, key: str, prev_bytes: bytes | None, content_type: str, event: str) -> None:
     """Restore *key* to *prev_bytes*, or delete it when there were none. A PUT that timed out may still
-    have committed, so a failed upload is rolled back whether or not the client saw 200."""
-    try:
-        if prev_bytes is not None:
-            _upload_to_s3(prev_bytes, key, content_type)
-        else:
+    have committed, so a failed upload is rolled back whether or not the client saw 200.
+
+    Retries once on transient S3 errors; raises ``CloneRollbackError`` if rollback still fails.
+    """
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            if prev_bytes is not None:
+                _upload_to_s3(prev_bytes, key, content_type)
+                return
             resp = _get_s3_client().delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": key}]}) or {}
-            if resp.get("Errors"):
-                logger.warning(
-                    event,
-                    companion_id=companion_id,
-                    key=key,
-                    errors=resp["Errors"],
-                )
-    except Exception as rollback_exc:
-        logger.warning(
-            event,
-            companion_id=companion_id,
-            key=key,
-            error=str(rollback_exc),
-        )
+            errors = resp.get("Errors")
+            if not errors:
+                return
+            last_err = RuntimeError(f"S3 refused rollback delete for {key}: {errors}")
+        except Exception as rollback_exc:
+            last_err = rollback_exc
+        if attempt == 0:
+            logger.warning(f"{event}_retry", companion_id=companion_id, key=key, error=str(last_err))
+    logger.error(event, companion_id=companion_id, key=key, error=str(last_err))
+    raise CloneRollbackError(f"{event} ({key}): {last_err}") from last_err
 
 
 def _rollback_meta(companion_id: str, meta_key: str, prev_meta: bytes | None) -> None:
@@ -2536,18 +2541,35 @@ def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, me
 
     try:
         _put_meta(companion_id, meta)
-    except Exception:
-        _rollback_meta(companion_id, meta_key, prev_meta)
+    except Exception as exc:
+        try:
+            _rollback_meta(companion_id, meta_key, prev_meta)
+        except CloneRollbackError as rb_exc:
+            raise CloneRollbackError(f"{exc}; rollback failed: {rb_exc}") from exc
         raise
     try:
         _upload_to_s3(prompt_bytes, prompt_key, "application/octet-stream")
-    except Exception:
+    except Exception as exc:
         with _clone_cache_lock:
             _invalidate_clone_cache_locked(s3_key)
-        _rollback_s3_object(
-            companion_id, prompt_key, prev_prompt, "application/octet-stream", "clone_prompt_rollback_failed"
-        )
-        _rollback_meta(companion_id, meta_key, prev_meta)
+        rb_errors: list[str] = []
+        for rb_step in (
+            functools.partial(
+                _rollback_s3_object,
+                companion_id,
+                prompt_key,
+                prev_prompt,
+                "application/octet-stream",
+                "clone_prompt_rollback_failed",
+            ),
+            functools.partial(_rollback_meta, companion_id, meta_key, prev_meta),
+        ):
+            try:
+                rb_step()
+            except CloneRollbackError as rb_exc:
+                rb_errors.append(str(rb_exc))
+        if rb_errors:
+            raise CloneRollbackError(f"{exc}; rollback failed: {'; '.join(rb_errors)}") from exc
         raise
 
     with _clone_cache_lock:
@@ -2855,9 +2877,12 @@ def _delete_clone(companion_id: str) -> int:
     ``meta.json`` goes last, and stays if anything else could not be deleted: it records the owner, and a prompt left
     without it would be an unowned clone, open to every caller. The next delete finishes the job.
     Returns the number of objects removed and evicts the clone's cached prompt.
-    Raises ``FileNotFoundError`` when nothing exists under the prefix, and
+    Raises ``ValueError`` when ``companion_id`` is outside ``_COMPANION_ID_RE``,
+    ``FileNotFoundError`` when nothing exists under the prefix, and
     ``RuntimeError`` when S3 refuses some of the objects.
     """
+    if not isinstance(companion_id, str) or not _COMPANION_ID_RE.fullmatch(companion_id):
+        raise ValueError(_COMPANION_ID_ERROR)
     clone_key = _clone_key(companion_id)
     with _clone_cache_lock:
         _invalidate_clone_cache_locked(clone_key)

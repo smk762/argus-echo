@@ -653,6 +653,21 @@ class DownloadDeleteTests(_Base):
         self.assertEqual(sorted(self.s3.objects), ["voice_clones/alice2/prompt.safetensors"])  # the prefix is exact
         self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
 
+    def test_delete_clone_rejects_empty_or_path_widening_companion_id(self):
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        self.store("bob", [icl_item()], {"name": "Bob"})
+        expected_keys = sorted(self.s3.objects)
+        tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+
+        self.assertIn(self.client.delete("/clones/").status_code, (404, 405))
+        self.assertEqual(self.client.delete("/clones/alice/bob").status_code, 404)
+        for bad_id in ("", "alice/..", "../alice", "alice/bob", "a..b"):
+            with self.subTest(bad_id=bad_id), self.assertRaises(ValueError):
+                tts_server._delete_clone(bad_id)
+
+        self.assertEqual(sorted(self.s3.objects), expected_keys)
+        self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+
     def test_deleting_a_clone_that_is_already_gone_still_evicts_its_cached_prompt(self):
         # The objects were removed without this server's delete (a lifecycle rule, another process). The 404 used to
         # be raised before the eviction, so synthesis went on using the cached prompt of a clone that was gone.
@@ -1001,6 +1016,46 @@ class ImportTests(_Base):
         self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
         self.assertNotIn(key, tts_server._clone_cache)
         self.assertTrue(tts_server._get_clone_prompt(key)[0].icl_mode)
+
+    def test_rollback_retries_transient_s3_error_and_raises_on_persistent_failure(self):
+        real_put = self.s3.put_object
+        real_delete = self.s3.delete_objects
+        prompt_puts = 0
+        delete_calls = 0
+
+        def commit_then_fail_prompt(Bucket, Key, Body, ContentType=None):
+            nonlocal prompt_puts
+            real_put(Bucket, Key, Body, ContentType=ContentType)
+            if Key.endswith("/prompt.safetensors") and prompt_puts == 0:
+                prompt_puts += 1
+                raise RuntimeError("prompt write timed out after commit")
+
+        def transient_delete_failure(Bucket, Delete):
+            nonlocal delete_calls
+            delete_calls += 1
+            if delete_calls == 1:
+                raise ClientError({"Error": {"Code": "SlowDown", "Message": "Rate exceeded"}}, "DeleteObjects")
+            return real_delete(Bucket, Delete)
+
+        with (
+            mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_prompt),
+            mock.patch.object(self.s3, "delete_objects", side_effect=transient_delete_failure),
+        ):
+            r = self._import(archive(packed([xvec_item()]), {"companion_id": "transient", "name": "Transient"}))
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+        self.assertGreaterEqual(delete_calls, 2)
+
+        prompt_puts = 0
+        self.s3.refuse_delete.add("voice_clones/stuck/prompt.safetensors")
+        with (
+            mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_prompt),
+            mock.patch.object(tts_server.logger, "error") as log_error,
+            self.assertRaises(tts_server.CloneRollbackError),
+        ):
+            tts_server._store_imported_clone("stuck", [xvec_item()], {}, "", False)
+        events = [call.args[0] for call in log_error.call_args_list if call.args]
+        self.assertIn("clone_prompt_rollback_failed", events)
 
 
 # ── /clone-voice: meta.json and the upload cap ────────────────────────────────
