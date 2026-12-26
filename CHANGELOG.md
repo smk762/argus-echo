@@ -30,13 +30,14 @@
 - Miso `DELETE /clones/{id}` returns a generic 500 message and a `request_id`; the detail stays in the log.
 - GPU memory stats on Miso, XTTS and Qwen read allocated, reserved and total from the current device.
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
-- Wyoming bridges publish on `WYOMING_BIND` (default loopback), and compose no longer gives them `ARGUS_ECHO_API_TOKEN`
-  as their engine token (ADR 0014). **Migration:** a bridge whose engine needs a token is given one in
+- Wyoming bridges publish on `WYOMING_BIND` (default loopback), not `ECHO_BIND`, and compose never gives them
+  `ARGUS_ECHO_API_TOKEN` as their engine token (ADR 0014). **Migration:** if you widened `ECHO_BIND` to reach a bridge
+  from another machine, set `WYOMING_BIND` too. A bridge whose engine needs a token is given one in
   `WYOMING_<ENGINE>_TOKEN`; without it the bridge sends none. Whisper accepts only the `ARGUS_ECHO_API_TOKEN` value, so
   put that in `WYOMING_WHISPER_TOKEN`. The token goes over plain http, compose's default, only to loopback or a host
   named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`). Those are empty by default, and
   `WYOMING_GROK_PLAIN_HTTP_HOSTS` no longer defaults to `grok:8031`: set it, or the Grok bridge's token stops being
-  sent. A bridge run by hand, outside compose, still uses `ARGUS_ECHO_API_TOKEN` (or its old name, `ECHO_API_TOKEN`)
+  sent. A bridge run by hand, outside compose, now sends `ARGUS_ECHO_API_TOKEN` (or its old name, `ECHO_API_TOKEN`)
   when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset or blank, so whoever
   reaches that bridge's port spends the caller token.
 - The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
@@ -66,8 +67,9 @@
   built before this ignores the new names: this compose file passes both, a stack of your own must too.
 - `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
   tokens. A change there took a restart.
-- A Wyoming bridge run by hand reads `ARGUS_ECHO_API_TOKEN` from the suite file too. It read only the environment. In
-  compose a bridge gets neither the variable nor the file.
+- A Wyoming bridge run by hand falls back to `ARGUS_ECHO_API_TOKEN`, from its environment or the suite file, when it has
+  no token of its own (see Fixed, above). In 0.4.0 the TTS bridge read only `TTS_TOKEN`, and the ASR bridge sent no
+  token. In compose a bridge gets neither the variable nor the file.
 - `.env.example` is generated from `argus_echo.settings`, every line commented out, and adds `GROK_API_BASE`,
   `MISO_STT_TOKEN` and `ARGUS_PLAIN_HTTP_KEY_HOSTS`, which compose already read.
 - **Miso's CPU-only idle docs say how a negative keep-alive combines.** They gave the idle time before
@@ -97,7 +99,8 @@
   owner and sound. An older version can't read a converted clone: use `--keep` if you may go back. The command
   unpickles the old files, so if anyone else could have written to that storage, delete the clones and make them again
   instead. If an XTTS or Qwen engine
-  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it.
+  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, and
+  delete its clones and make them again instead of migrating them.
 - **Optional caller bearer `ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
   `/analyze-clips`, and Whisper's STT writes stay open on a loopback bind while the token is unset, and answer
   `503` when the published bind is not loopback until a token is set. Once set, the token is required on
