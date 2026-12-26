@@ -78,8 +78,8 @@ answers `422` until it is converted. Do this once per engine, after pulling the 
 
 ```bash
 docker compose --profile xtts stop xtts
-docker compose --profile xtts run --rm xtts python migrate_clones.py --dry-run   # says what would change
-docker compose --profile xtts run --rm xtts python migrate_clones.py
+docker compose --profile xtts run --rm xtts python migrate_clones.py --dry-run   # lists them; opens none
+docker compose --profile xtts run --rm xtts python migrate_clones.py --storage-is-trusted
 docker compose --profile xtts up -d xtts
 ```
 
@@ -88,7 +88,7 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
 - Every clone keeps its `voice_clone_id`, name, owner and sound. Clients change nothing.
 - Each `prompt.pt` is deleted only after its `prompt.safetensors` has been written and read back. A clone that can't be
   converted is reported and left alone, and the command exits `1`. It is safe to run again.
-- **An older version can't read a converted clone.** Pass `--keep` to leave the pickles in place while you might go
+- **An older version can't read a converted clone.** Add `--keep` to leave the pickles in place while you might go
   back, and run it again without `--keep` afterwards. If you do go back, run the command again when you next upgrade:
   a clone made again on the older version is then the newer of the two files, and the command keeps the newer one. It
   goes by the dates in storage, so don't copy the storage somewhere that resets them in between. Anything else that
@@ -99,8 +99,10 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
   run the command.
 - A Qwen clone from before Qwen wrote `meta.json` is listed with its file's date, so it shows the migration's date
   afterwards.
-- The command unpickles the stored files, which is the risk the engines no longer take. Run it only if nobody but the
-  engine could have written to that storage. If you aren't sure, don't run it: delete the clones and make them again.
+- Converting unpickles the stored files, which is the risk the engines no longer take. Do it only if nobody but the
+  engine could have written to that storage. `--storage-is-trusted` is you saying so, and the command refuses to
+  convert without it. If you aren't sure, don't: delete the clones and make them again.
+- `--dry-run` opens no pickle, so it is safe on any storage. It can't say whether a clone will convert.
 - XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, and
   that code could have replaced any stored `prompt.pt`. If one of those engines imported an archive you don't trust,
   don't run the migration: rebuild that host, replace its credentials, delete the stored clones and make them again.

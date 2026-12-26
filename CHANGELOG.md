@@ -18,7 +18,8 @@
   the pinned file; update a client that pins the old one.
 - The Wyoming ASR bridge answers an utterance over its audio cap with an empty transcript. It transcribed the first
   part and returned it as the whole utterance.
-- `migrate_clones.py --dry-run` (XTTS, Miso, Qwen) says a pickle `would be deleted`, not `deleted`.
+- `migrate_clones.py --dry-run` (XTTS, Miso, Qwen) says a pickle `would be deleted`, not `deleted`, and no longer
+  unpickles anything, so it can't say whether a clone will convert.
 - XTTS's `503 GPU OOM` no longer carries `detail` or `gpu`, and its clone download and import `500`s (and Miso's
   import `500`) no longer carry the exception text. All give a `request_id` that names the log line. **Migration:**
   read the cause from the engine's log.
@@ -98,11 +99,11 @@
   0.3.0 stopped unpickling uploaded archives but still loaded each stored `prompt.pt` with
   `torch.load(weights_only=True)`, which has known bypasses, so write access to clone storage could run code in the
   engine. **Migration, once per engine:** clones stored by any earlier version answer `422` until you stop the engine
-  and run `migrate_clones.py` from its image
+  and run `migrate_clones.py --storage-is-trusted` from its image
   ([docs/voice-cloning.md](docs/voice-cloning.md#migrate-stored-clones)). They keep their `voice_clone_id`, name,
   owner and sound. An older version can't read a converted clone: use `--keep` if you may go back. The command
-  unpickles the old files, so if anyone else could have written to that storage, delete the clones and make them again
-  instead. If an XTTS or Qwen engine
+  unpickles the old files, so it refuses to run without that flag: if anyone else could have written to that storage,
+  delete the clones and make them again instead. If an XTTS or Qwen engine
   before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, and
   delete its clones and make them again instead of migrating them.
 - **Optional caller bearer `ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,

@@ -16,6 +16,7 @@ import migrate_clones
 import miso_server as srv
 
 AUDIO = torch.linspace(-0.5, 0.5, 2400)
+TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
 
 
 class _Boom:
@@ -50,13 +51,13 @@ class MigrateTest(unittest.TestCase):
         with self.assertRaises(srv.CloneNotMigratedError):
             srv._load_clone("voice_clones/old/prompt.pt")
         meta = self.storage.get("voice_clones/old/meta.json")
-        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(self.keys(), ["voice_clones/old/meta.json", "voice_clones/old/prompt.safetensors"])
         self.assertEqual(self.storage.get("voice_clones/old/meta.json"), meta)
         prompt = srv._load_clone("voice_clones/old/prompt.pt")  # the id clients hold
         self.assertTrue(torch.equal(prompt["ref_audio"], AUDIO))
         self.assertEqual((prompt["ref_text"], prompt["speaker"], prompt["sample_rate"]), ("old words", 3, srv.SAMPLE_RATE))
-        self.assertEqual(migrate_clones.main([]), 0)  # again: nothing to do
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)  # again: nothing to do
 
     def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(self):
         before = self.keys()
@@ -64,24 +65,46 @@ class MigrateTest(unittest.TestCase):
             self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
         self.assertIn("pickle would be deleted", out.getvalue())
         self.assertEqual(self.keys(), before)
-        self.assertEqual(migrate_clones.main(["--keep"]), 0)
+        self.assertEqual(migrate_clones.main(["--keep", TRUSTED]), 0)
         self.assertEqual(self.keys(), sorted([*before, "voice_clones/old/prompt.safetensors"]))
         self.assertEqual(self.storage.get("voice_clones/old/prompt.pt"), self.old)
+
+    def test_a_dry_run_never_opens_a_pickle(self):
+        with (
+            mock.patch.object(torch, "load", side_effect=AssertionError("a dry run unpickled a clone")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        self.assertIn("not opened, so it may still fail", out.getvalue())
+
+    def test_a_real_run_needs_the_storage_to_be_called_trusted(self):
+        before = self.keys()
+        for args in ([], ["--keep"]):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(torch, "load", side_effect=AssertionError("unpickled")),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as stop,
+            ):
+                migrate_clones.main(args)
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--storage-is-trusted", err.getvalue())
+        self.assertEqual(self.keys(), before)
 
     def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(self):
         newer = srv._prompt_to_safetensors({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0})
         self.storage.put("voice_clones/old/prompt.safetensors", newer)
         with mock.patch.object(torch, "load", side_effect=AssertionError("unpickled for nothing")):
-            self.assertEqual(migrate_clones.main([]), 0)
+            self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
         self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
 
     def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(self):
         # --keep, back to an older version, the clone made again there, then the upgrade a second time.
-        self.assertEqual(migrate_clones.main(["--keep"]), 0)
+        self.assertEqual(migrate_clones.main(["--keep", TRUSTED]), 0)
         self.storage.put("voice_clones/old/prompt.pt", _pickled({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0}))
         os.utime(self.storage._path("voice_clones/old/prompt.safetensors"), (1, 1))  # not the same clock tick
-        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(srv._load_clone("voice_clones/old/prompt.pt")["ref_text"], "new")
         self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
 
@@ -99,7 +122,7 @@ class MigrateTest(unittest.TestCase):
     def test_a_run_says_where_it_looked_and_how_many_it_found(self):
         self.storage.delete("voice_clones/old/prompt.pt")
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(migrate_clones.main([]), 0)
+            self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertIn(f"0 stored pickle(s) in {self.storage.root}", out.getvalue())
 
     def test_what_cannot_be_converted_is_left_and_fails_the_run(self):
@@ -107,7 +130,7 @@ class MigrateTest(unittest.TestCase):
         self.storage.put("voice_clones/evil/prompt.pt", evil)
         self.storage.put("voice_clones/other/prompt.pt", _pickled({"gpt_cond_latent": AUDIO}))
         with mock.patch("os.system") as system:
-            self.assertEqual(migrate_clones.main([]), 1)
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
         system.assert_not_called()
         self.assertEqual(
             self.keys(),
@@ -123,7 +146,7 @@ class MigrateTest(unittest.TestCase):
         real_get = self.storage.get
         truncated = lambda key: real_get(key)[:-4] if key.endswith(".safetensors") else real_get(key)  # noqa: E731
         with mock.patch.object(self.storage, "get", side_effect=truncated):
-            self.assertEqual(migrate_clones.main([]), 1)
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
         self.assertEqual(real_get("voice_clones/old/prompt.pt"), self.old)
 
 

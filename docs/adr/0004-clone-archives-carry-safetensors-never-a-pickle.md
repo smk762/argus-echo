@@ -72,8 +72,8 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
 - Bad: every clone stored before ADR 0012 is itself a pickle, `prompt.pt`, that the server wrote with `torch.save` from
   the validated tensors, not the uploaded bytes. Those files are a residual risk: anyone who could write to the storage,
   code run by a hostile import included, could have replaced one. The servers no longer read them, but ADR 0012's
-  `migrate_clones.py` unpickles each to convert it, and on a `--dry-run` too. If someone else could have written there,
-  delete the clones and make them again instead of migrating.
+  `migrate_clones.py` unpickles each to convert it. It refuses to without `--storage-is-trusted`, and its `--dry-run`
+  opens none. If someone else could have written there, delete the clones and make them again instead of migrating.
 
 ## When to revisit
 
