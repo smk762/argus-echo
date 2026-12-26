@@ -245,7 +245,7 @@ failed preprocessing, nor one that starts past `MISO_REF_MAX_SECONDS`.
 Status: `422` with no clips, more than `MISO_MAX_CLIPS` (10), no usable audio after
 preprocessing, under 2 s of speech (6 s or more is recommended), or a
 `reference_text` that no longer matches the stored audio when `MISO_STT_URL` is
-unset; `503` while the model is loading. When the transcript comes from `MISO_STT_URL` and that fails, the
+unset; `503` (`Model still loading`) only while another request is loading the model (`/clone-voice` does not load the model itself). When the transcript comes from `MISO_STT_URL` and that fails, the
 clone is refused and nothing is stored: `503` (STT busy, loading or unreachable;
 `Retry-After` passed on, else 5), `504` (no answer within `MISO_STT_TIMEOUT_S` for a
 clip) or `502` (any other STT error, an answer without `text`, or an empty transcript
