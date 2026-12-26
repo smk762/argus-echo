@@ -187,8 +187,8 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | `GROK_MAX_CLIP_MB` | `25` | `/clone-voice` upload cap |
 | `GROK_DATA_DIR` | `/data` in the image | Where `/synthesise` WAVs are kept (compose mounts `./data/grok`) and where the day's character count (`daily-chars`) is stored. The volume has to outlive the process, or a restart clears the budget |
 | `GROK_PUBLIC_URL` | `http://localhost:8145` | Base of `audio_url`. Set it to the URL clients use when `ECHO_BIND` is not loopback |
-| `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept (`0` keeps them) |
-| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit). When both this and `GROK_MEDIA_TTL_S` are `0`, WAV files grow without bound until the volume fills |
+| `GROK_MEDIA_TTL_S` | `86400` | How long a WAV is kept, in seconds (`0` keeps them) |
+| `GROK_MEDIA_MAX_FILES` | `500` | Most WAVs kept, oldest removed first (`0` means no limit). The engine refuses to start when both this and `GROK_MEDIA_TTL_S` are `0`: WAVs would grow until the volume filled, and the day's character count, on the same volume, could not be recorded |
 
 ## Licences
 

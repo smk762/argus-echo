@@ -113,6 +113,6 @@ def test_every_guide_is_linked_from_the_readme():
     assert not missing, f"link these from the README's Docs table: {missing}"
 
 
-def test_grok_media_unbounded_storage_is_documented():
+def test_groks_refusal_of_unbounded_media_is_documented():
     text = (ROOT / "docs/grok.md").read_text()
-    assert "When both this and `GROK_MEDIA_TTL_S` are `0`, WAV files grow without bound" in text
+    assert "The engine refuses to start when both this and `GROK_MEDIA_TTL_S` are `0`" in text

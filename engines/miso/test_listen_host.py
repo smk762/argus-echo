@@ -56,6 +56,19 @@ class ListenHostTest(unittest.TestCase):
                 with mock.patch.object(srv.socket, "gethostbyname", return_value="127.0.1.1"):
                     self.assertEqual(srv._default_public_url(), f"http://{expected}:{srv.PORT}")
 
+    def test_an_ipv6_public_host_is_bracketed_once(self):
+        cases = (
+            ("2001:db8::5", "[2001:db8::5]"),
+            ("[2001:db8::5]", "[2001:db8::5]"),
+            ("miso.example", "miso.example"),
+            ("192.0.2.7", "192.0.2.7"),
+        )
+        for public_host, expected in cases:
+            with self.subTest(public_host=public_host), mock.patch.dict(os.environ):
+                os.environ.pop("MISO_PUBLIC_URL", None)
+                os.environ["MISO_PUBLIC_HOST"] = public_host
+                self.assertEqual(srv._default_public_url(), f"http://{expected}:{srv.PORT}")
+
     def test_a_wildcard_bind_skips_a_loopback_hostname_result(self):
         fake_sock = mock.MagicMock()
         fake_sock.__enter__.return_value = fake_sock
