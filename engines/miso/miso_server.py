@@ -448,7 +448,7 @@ def _default_public_url() -> str:
         bind = bind[1:-1]
     if not host and bind not in ("", "0.0.0.0", "::"):
         # A specific bind is the address this server answers on; the hostname may be another interface.
-        host = f"[{bind}]" if ":" in bind else bind
+        host = bind
     if not host:
         try:
             resolved = socket.gethostbyname(socket.gethostname())
@@ -458,8 +458,9 @@ def _default_public_url() -> str:
             host = resolved
         else:
             # Debian's 127.0.1.1 (and any other loopback) is unreachable for remote callers on a wildcard bind.
-            detected = _detect_outbound_ip()
-            host = (f"[{detected}]" if ":" in detected else detected) if detected else "127.0.0.1"
+            host = _detect_outbound_ip() or "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"  # an IPv6 literal, wherever it came from: unbracketed, its colons run into the port's
     return f"http://{host}:{PORT}"
 
 

@@ -27,6 +27,9 @@
 - Qwen's stream lease is handed off only after the start log, so a failing log handler still releases it.
 - Miso reports a corrupt stored clone as malformed even when the parser raises something other than `ValueError`.
 - Miso's fallback `audio_url` uses a specific bind address, and skips a loopback hostname result on a wildcard bind.
+- Miso brackets an IPv6 `MISO_PUBLIC_HOST` in the fallback `audio_url`, as it did an IPv6 bind address.
+- Grok refuses to start when `GROK_MEDIA_TTL_S` and `GROK_MEDIA_MAX_FILES` are both `0`. Nothing then deleted a stored
+  WAV, so any caller who may synthesise could fill the volume. **Migration:** set at least one above `0`.
 - Miso `DELETE /clones/{id}` returns a generic 500 message and a `request_id`; the detail stays in the log.
 - GPU memory stats on Miso, XTTS and Qwen read allocated, reserved and total from the current device.
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
@@ -50,6 +53,7 @@
 
 ### Changed
 
+- Every engine image pins its Python base image by digest. Dependabot looks for new digests weekly.
 - **Echo's access settings are named `ARGUS_ECHO_*`** (argus-cortex ADR-0010): `ARGUS_ECHO_API_TOKEN`,
   `ARGUS_ECHO_CLONE_TOKENS`, `ARGUS_ECHO_CLONE_INSECURE`, `ARGUS_ECHO_REQUIRE_CONSENT` and
   `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`. The old names (`ECHO_*`, `GROK_SYNTHESIS_INSECURE`) still work and log a

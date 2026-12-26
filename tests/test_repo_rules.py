@@ -1419,6 +1419,34 @@ def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
     assert copies and all(i.startswith("COPY") and _PINNED_FROM.search(i) for i in copies), copies
 
 
+def _unpinned_bases(dockerfile: str) -> list[str]:
+    """Each FROM whose image is neither pinned by tag and digest nor a stage named earlier in the file."""
+    stages: set[str] = set()
+    found = []
+    for words in (i.split() for i in _instructions(dockerfile) if _keyword(i) == "FROM"):
+        image, *alias = [w for w in words[1:] if not w.startswith("--")]
+        if image.lower() not in stages and not re.fullmatch(r"[^\s@]+:[^\s@/]+@sha256:[0-9a-f]{64}", image):
+            found.append(image)
+        if len(alias) == 2:
+            stages.add(alias[1].lower())
+    return found
+
+
+def test_every_engine_image_pins_its_base_by_digest() -> None:
+    # A tag moves: two builds of one revision could sit on different OS and Python layers. Dependabot proposes new digests.
+    images = [e / "Dockerfile" for e in sorted(ENGINES.iterdir()) if (e / "Dockerfile").is_file()]
+    assert images
+    assert {str(d): found for d in images if (found := _unpinned_bases(d.read_text()))} == {}
+
+
+def test_the_base_image_scan_bites() -> None:
+    pinned = f"python:3.13-slim@sha256:{'a' * 64}"
+    assert _unpinned_bases("FROM python:3.13-slim\n") == ["python:3.13-slim"]
+    assert _unpinned_bases("from python\n") == ["python"]
+    assert _unpinned_bases(f"FROM {pinned} AS build\nFROM --platform=linux/amd64 build\n") == []
+    assert _unpinned_bases(f"FROM {pinned} AS build\nFROM debian:13\n") == ["debian:13"]
+
+
 def test_the_installer_scan_bites() -> None:
     assert _piped_installers("RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n")
     assert _piped_installers("RUN apt-get update && wget -qO- https://x.example/i.sh | bash\n")

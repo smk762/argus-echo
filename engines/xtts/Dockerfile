@@ -7,7 +7,7 @@
 #
 # The XTTS-v2 weights are under the Coqui Public Model License (non-commercial);
 # building this image accepts it (COQUI_TOS_AGREED below).
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 WORKDIR /app
 
