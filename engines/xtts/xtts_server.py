@@ -3331,11 +3331,13 @@ def _free_vram_mb() -> Optional[int]:
 def _resident_gpu() -> dict:
     """``gpu`` block for /health and the admin responses."""
     torch = sys.modules.get("torch")
+    context: Optional[bool]
     try:
         context = torch is not None and torch.cuda.is_initialized()
         mem = _gpu_memory_info() if context else None
-    except Exception:
-        context, mem = False, None
+    except Exception as exc:
+        logger.warning("xtts_gpu_probe_failed", error=str(exc))
+        context, mem = None, None
     return {
         **(mem or {}),
         # The process holds a CUDA context (a few hundred MB that torch can't see or free; only a restart returns it).
