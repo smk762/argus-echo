@@ -53,7 +53,7 @@
 
 ### Changed
 
-- Every engine image pins its Python base image by digest. Dependabot proposes new digests monthly.
+- Every engine image pins its Python base image by digest. Dependabot looks for new digests weekly.
 - **Echo's access settings are named `ARGUS_ECHO_*`** (argus-cortex ADR-0010): `ARGUS_ECHO_API_TOKEN`,
   `ARGUS_ECHO_CLONE_TOKENS`, `ARGUS_ECHO_CLONE_INSECURE`, `ARGUS_ECHO_REQUIRE_CONSENT` and
   `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`. The old names (`ECHO_*`, `GROK_SYNTHESIS_INSECURE`) still work and log a

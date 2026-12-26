@@ -13,11 +13,17 @@ updates:
   - package-ecosystem: docker
     directories:
       - /engines/*
+    # Weekly: a digest still inside the cooldown is skipped until the next run, which monthly would put a month away.
     schedule:
-      interval: monthly
+      interval: weekly
     target-branch: dev
     cooldown:
       default-days: 7
+    # One PR for all engines: one PR each would pass the default limit of five open PRs and leave an engine behind.
+    groups:
+      base-images:
+        patterns: ["*"]
+        group-by: dependency-name
     # A new Python version is a change to test on its own, not a digest bump.
     ignore:
       - dependency-name: python
