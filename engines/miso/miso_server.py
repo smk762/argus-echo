@@ -424,12 +424,28 @@ def _bind_host() -> str:
     return os.environ.get("UVICORN_HOST", "").strip() or "127.0.0.1"
 
 
+def _detect_outbound_ip() -> str:
+    """Non-loopback interface address chosen by the kernel for outbound traffic, or '' when offline."""
+    for family, target in ((socket.AF_INET, ("192.0.2.1", 80)), (socket.AF_INET6, ("2001:db8::1", 80))):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as probe:
+                probe.connect(target)
+                addr = str(probe.getsockname()[0]).split("%", 1)[0]
+                if addr and not is_loopback_host(addr):
+                    return addr
+        except OSError:
+            continue
+    return ""
+
+
 def _default_public_url() -> str:
     explicit = os.getenv("MISO_PUBLIC_URL", "").strip().rstrip("/")
     if explicit:
         return explicit
     host = os.getenv("MISO_PUBLIC_HOST", "").strip()
-    bind = _bind_host()
+    bind = _bind_host().strip()
+    if bind.startswith("[") and bind.endswith("]"):
+        bind = bind[1:-1]
     if not host and bind not in ("", "0.0.0.0", "::"):
         # A specific bind is the address this server answers on; the hostname may be another interface.
         host = f"[{bind}]" if ":" in bind else bind
@@ -438,8 +454,12 @@ def _default_public_url() -> str:
             resolved = socket.gethostbyname(socket.gethostname())
         except Exception:
             resolved = ""
-        # Debian's 127.0.1.1 (and any other loopback) is unreachable for a wildcard bind.
-        host = resolved if resolved and not is_loopback_host(resolved) else "127.0.0.1"
+        if resolved and not is_loopback_host(resolved):
+            host = resolved
+        else:
+            # Debian's 127.0.1.1 (and any other loopback) is unreachable for remote callers on a wildcard bind.
+            detected = _detect_outbound_ip()
+            host = (f"[{detected}]" if ":" in detected else detected) if detected else "127.0.0.1"
     return f"http://{host}:{PORT}"
 
 
