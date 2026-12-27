@@ -12,7 +12,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
@@ -54,8 +56,10 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(set(fields), {"voice_clone_id", "speaker", "language", "speed", "seed"})
         # A loaded model's own size wins over TTS_MODEL_SIZE, as for the 422 it drives.
         custom = types.SimpleNamespace(model=types.SimpleNamespace(tts_model_size="1b7"))
-        with mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"), \
-                mock.patch.object(tts_server._mgr, "_custom_model", custom):
+        with (
+            mock.patch.object(tts_server, "MODEL_SIZE", "0.6b"),
+            mock.patch.object(tts_server._mgr, "_custom_model", custom),
+        ):
             fields = TestClient(tts_server.app).get("/health").json()["honoured_fields"]
         self.assertIn("voice_description", fields)
 

@@ -47,43 +47,50 @@ Env vars:
 """
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import gc
+import hashlib
 import io
 import json
 import math
 import os
+import random
 import re
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 import weakref
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
-import hashlib
-import random
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator, Optional
 from urllib.parse import quote, urlsplit
 
 import structlog
-from argus_cortex.auth import admin_bearer, check_bearer
-from argus_cortex.gpu import aregistered, coordinator_from_env
-from argus_cortex.fs import PathRefused, safe_join
-from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
-from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
-from starlette.requests import ClientDisconnect, HTTPConnection
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from argus_cortex.auth import admin_bearer, check_bearer
+from argus_cortex.fs import PathRefused, safe_join
+from argus_cortex.gpu import aregistered, coordinator_from_env
+
+# sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
+# idle unload) is not hashed again.
+from argus_cortex.hashing import sha256_cached as _sha256
+from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
+from argus_cortex.net import is_loopback_host
+from argus_cortex.service import DependencyCheck, install_health
+from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect, HTTPConnection, Request
 
 logger = structlog.get_logger(__name__)
 
@@ -116,8 +123,8 @@ CHECKPOINT_ROOT: str = os.getenv("TTS_CHECKPOINT_ROOT", "").strip()
 RNG_WAIT_S: float = float(os.getenv("TTS_RNG_WAIT_S", "60"))
 GENERATION_THREADS: int = max(1, int(os.getenv("TTS_GENERATION_THREADS", "8")))
 # The image's identity, baked in at build time (release.yml); None for a local build.
-ECHO_VERSION: Optional[str] = os.getenv("ECHO_VERSION", "").strip() or None
-ECHO_REVISION: Optional[str] = os.getenv("ECHO_REVISION", "").strip() or None
+ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
+ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
 # No default credentials: a deployment that forgot them must not run on MinIO's
 # well-known root account. See _require_s3_credentials().
@@ -156,6 +163,17 @@ MODEL_IDS = {
         "custom_voice": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
     },
 }
+# Hub commits for the stock weights. Override with TTS_MODEL_REVISION_<SIZE>_<SLOT> if you pin a different snapshot.
+MODEL_REVISIONS = {
+    "1.7b": {
+        "base": "fd4b254389122332181a7c3db7f27e918eec64e3",
+        "custom_voice": "0c0e3051f131929182e2c023b9537f8b1c68adfe",
+    },
+    "0.6b": {
+        "base": "5d83992436eae1d760afd27aff78a71d676296fc",
+        "custom_voice": "85e237c12c027371202489a0ec509ded67b5e4b5",
+    },
+}
 
 EMOTION_TO_INSTRUCTION: dict[str, str] = {
     "happy": "speak happily and enthusiastically",
@@ -168,33 +186,70 @@ EMOTION_TO_INSTRUCTION: dict[str, str] = {
 
 ISO_TO_LANGUAGE: dict[str, str] = {
     "auto": "auto",
-    "zh": "chinese", "en": "english", "fr": "french", "de": "german",
-    "it": "italian", "ja": "japanese", "ko": "korean", "pt": "portuguese",
-    "ru": "russian", "es": "spanish",
-    "chinese": "chinese", "english": "english", "french": "french",
-    "german": "german", "italian": "italian", "japanese": "japanese",
-    "korean": "korean", "portuguese": "portuguese", "russian": "russian",
+    "zh": "chinese",
+    "en": "english",
+    "fr": "french",
+    "de": "german",
+    "it": "italian",
+    "ja": "japanese",
+    "ko": "korean",
+    "pt": "portuguese",
+    "ru": "russian",
+    "es": "spanish",
+    "chinese": "chinese",
+    "english": "english",
+    "french": "french",
+    "german": "german",
+    "italian": "italian",
+    "japanese": "japanese",
+    "korean": "korean",
+    "portuguese": "portuguese",
+    "russian": "russian",
     "spanish": "spanish",
 }
 
 # Reverse mapping: full language name → ISO 639-1 code
 _LANGUAGE_TO_ISO: dict[str, str] = {
-    "auto": "auto", "chinese": "zh", "english": "en", "french": "fr",
-    "german": "de", "italian": "it", "japanese": "ja", "korean": "ko",
-    "portuguese": "pt", "russian": "ru", "spanish": "es",
+    "auto": "auto",
+    "chinese": "zh",
+    "english": "en",
+    "french": "fr",
+    "german": "de",
+    "italian": "it",
+    "japanese": "ja",
+    "korean": "ko",
+    "portuguese": "pt",
+    "russian": "ru",
+    "spanish": "es",
 }
 
 # Native language (ISO 639-1) of each Qwen3-TTS CustomVoice speaker, from the model card. The model doesn't
 # report it; GET /speakers says null for a speaker missing here rather than guess. Keys are lowercase.
 SPEAKER_NATIVE_LANGUAGE: dict[str, str] = {
-    "vivian": "zh", "serena": "zh", "uncle_fu": "zh", "dylan": "zh", "eric": "zh",
-    "ryan": "en", "aiden": "en", "ono_anna": "ja", "sohee": "ko",
+    "vivian": "zh",
+    "serena": "zh",
+    "uncle_fu": "zh",
+    "dylan": "zh",
+    "eric": "zh",
+    "ryan": "en",
+    "aiden": "en",
+    "ono_anna": "ja",
+    "sohee": "ko",
 }
 
 # The optional /synthesise fields Qwen applies, listed in /health as `honoured_fields`; it accepts and ignores the
 # contract's other one (device). The instruction fields drop out on the 0.6B CustomVoice model, which ignores
 # instructions (see _honoured_fields).
-HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "voice_description", "instruction", "emotion", "speed", "seed"]
+HONOURED_FIELDS = [
+    "voice_clone_id",
+    "speaker",
+    "language",
+    "voice_description",
+    "instruction",
+    "emotion",
+    "speed",
+    "seed",
+]
 _INSTRUCTION_FIELDS = ("voice_description", "instruction", "emotion")
 
 _CLONE_CACHE_MAX = 50
@@ -207,7 +262,7 @@ _ENGINE = "qwen-tts"
 _COMPANION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _COMPANION_ID_ERROR = "companion_id must be 1-64 characters of A-Z, a-z, 0-9, '_' or '-'"
 
-# A Qwen prompt.pt is tens of KB (a speaker embedding plus, in ICL mode,
+# A Qwen prompt is tens of KB (a speaker embedding plus, in ICL mode,
 # the reference's codec tokens); these caps leave ample room.
 _MAX_PROMPT_BYTES = 16 * 1024 * 1024
 _MAX_META_BYTES = 64 * 1024
@@ -342,47 +397,25 @@ def _stock_dir(model_id: str) -> Path:
     return Path(snapshot_download(model_id, local_files_only=True))
 
 
-# sha256 by (resolved path, size, mtime): a reload of unchanged files (after an idle unload) is not hashed again.
-_hash_cache: dict[tuple[str, int, int], str] = {}
-_hash_cache_lock = threading.Lock()
-
-
-def _sha256(path: Path) -> str:
-    st = path.stat()
-    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
-    with _hash_cache_lock:
-        if key in _hash_cache:
-            return _hash_cache[key]
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            digest.update(block)
-    value = digest.hexdigest()
-    with _hash_cache_lock:
-        _hash_cache[key] = value
-    return value
-
-
 def _weight_files(paths: dict[str, Path]) -> list[dict]:
     """``[{name, sha256, bytes}]`` for the files a load read. Blocking: called in the load's worker thread."""
     return [
-        {"name": name, "sha256": _sha256(path), "bytes": path.stat().st_size}
-        for name, path in sorted(paths.items())
+        {"name": name, "sha256": _sha256(path), "bytes": path.stat().st_size} for name, path in sorted(paths.items())
     ]
 
 
-def _fingerprint(files: Optional[list[dict]]) -> Optional[str]:
+def _fingerprint(files: list[dict] | None) -> str | None:
     """One sha256 for a set of weight files, recomputable from ``/health``'s ``weights.files`` (docs/api.md, "Weights
     fingerprint"): one line ``<name>:<sha256>`` per file, ``name`` exactly as listed (slot prefix kept), the lines
     sorted byte-wise as UTF-8, each ending in ``\\n`` (the last one too), sha256 of those bytes, lowercase hex. A
     slot's fingerprint is this over the files named ``<slot>/...``. Identical to the XTTS engine's."""
     if files is None:
         return None
-    lines = sorted((f"{f['name']}:{f['sha256']}\n".encode() for f in files))
+    lines = sorted(f"{f['name']}:{f['sha256']}\n".encode() for f in files)
     return hashlib.sha256(b"".join(lines)).hexdigest()
 
 
-def _slot_fingerprint(files: Optional[list[dict]], slot: str) -> Optional[str]:
+def _slot_fingerprint(files: list[dict] | None, slot: str) -> str | None:
     if files is None:
         return None
     return _fingerprint([f for f in files if f["name"].startswith(f"{slot}/")])
@@ -413,7 +446,7 @@ class _RngGate:
         self._waiting = 0
 
     @contextlib.contextmanager
-    def shared(self, timeout: Optional[float] = None):
+    def shared(self, timeout: float | None = None):
         with self._cond:
             if not self._cond.wait_for(lambda: not self._exclusive and not self._waiting, timeout):
                 raise RngBusy(f"waited {timeout:g}s for a seeded generation to finish")
@@ -426,7 +459,7 @@ class _RngGate:
                 self._cond.notify_all()
 
     @contextlib.contextmanager
-    def exclusive(self, timeout: Optional[float] = None):
+    def exclusive(self, timeout: float | None = None):
         with self._cond:
             self._waiting += 1
             try:
@@ -451,7 +484,7 @@ _rng_gate = _RngGate()
 _GENERATION_POOL = ThreadPoolExecutor(max_workers=GENERATION_THREADS, thread_name_prefix="tts-gen")
 
 
-def _rng_timeout() -> Optional[float]:
+def _rng_timeout() -> float | None:
     return RNG_WAIT_S if RNG_WAIT_S > 0 else None
 
 
@@ -467,10 +500,8 @@ async def _to_the_end(fut):
         return await asyncio.shield(fut)
     except asyncio.CancelledError:
         while not fut.done():
-            try:
-                await asyncio.wait({fut})
-            except asyncio.CancelledError:
-                pass  # cancelled again: the thread still holds the models
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({fut})  # cancelled again: the thread still holds the models
         if not fut.cancelled() and fut.exception() is not None:
             exc = fut.exception()
             logger.warning("tts_cancelled_work_failed", error=str(exc), exc_info=exc)
@@ -493,6 +524,8 @@ async def _in_generation_thread(fn, *args):
 def _seed_rngs(seed: int) -> None:
     """Seed every RNG generation can draw from: python's, numpy's and torch's (``manual_seed`` seeds the CPU
     generator and every CUDA device's)."""
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0 or seed > SEED_MAX:
+        raise ValueError(f"seed must be an integer in 0..{SEED_MAX}")
     random.seed(seed)
     with contextlib.suppress(ImportError):
         import numpy as np
@@ -504,7 +537,7 @@ def _seed_rngs(seed: int) -> None:
 
 
 @contextlib.contextmanager
-def _sampling(seed: Optional[int]):
+def _sampling(seed: int | None):
     """Around one generation (in its worker thread): seeded and alone, or unseeded and shared. See _RngGate."""
     if seed is None:
         with _rng_gate.shared(_rng_timeout()):
@@ -515,7 +548,7 @@ def _sampling(seed: Optional[int]):
         yield
 
 
-def _seeded(render, seed: Optional[int]):
+def _seeded(render, seed: int | None):
     """``render(text)`` as ``run(text, index=0)``: each call sampled under the gate, a seeded one from
     ``seed + index``. ``/synthesise`` renders once (index 0); ``/synthesise/stream`` renders sentence *index* with
     its own seed, so it reseeds before every sentence and needn't keep the RNG between them."""
@@ -701,18 +734,18 @@ class TTSModelManager:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
         self._state = ModelState.UNLOADED
-        self._error: Optional[str] = None
+        self._error: str | None = None
         self._base_model = None
         self._custom_model = None
         self._last_used: float = 0.0
         self._lock = asyncio.Lock()
-        self._evict_task: Optional[asyncio.Task] = None
+        self._evict_task: asyncio.Task | None = None
         # The first load runs as its own task so a cancelled caller (client gone,
         # timeout) can't strand the state in LOADING: the task sets GPU/ERROR itself.
-        self._load_task: Optional[asyncio.Task] = None
+        self._load_task: asyncio.Task | None = None
         # Likewise a GPU<->CPU move: its task sets the new state once the weights
         # have moved, so a cancelled caller can't leave _state naming the old device.
-        self._move_task: Optional[asyncio.Task] = None
+        self._move_task: asyncio.Task | None = None
         self._in_use = 0
         self._idle = asyncio.Event()
         self._idle.set()
@@ -720,23 +753,27 @@ class TTSModelManager:
         # the model of its slot (base or custom_voice); the other slot loads stock per TTS_LOAD_MODELS. /admin/load
         # and /admin/unload change it, and so does a load of it that fails (stock is selected again, so a broken
         # checkpoint isn't retried by every request); an idle unload keeps it, so the next load reads the same weights.
-        self._checkpoint: Optional[tuple[str, Path, str]] = None
+        self._checkpoint: tuple[str, Path, str] | None = None
         # [{name, sha256, bytes}] of the files the last load of the selected weights read; None until one has.
         # Computed with them: the fingerprint of all of them, and per loaded slot {checkpoint (its name if that slot
         # was loaded from it, else None), fingerprint}. Evicting to the CPU and promoting again moves the same
         # weights, so it keeps all of this; a load (re)sets it, and a failed move (which frees the models) clears it.
-        self._weight_files: Optional[list[dict]] = None
-        self._weights_fingerprint: Optional[str] = None
-        self._slots: Optional[dict[str, dict]] = None
+        self._weight_files: list[dict] | None = None
+        self._weights_fingerprint: str | None = None
+        self._slots: dict[str, dict] | None = None
 
-    def _set_weights(self, files: Optional[list[dict]], slots: Optional[dict[str, Optional[str]]] = None) -> None:
+    def _set_weights(self, files: list[dict] | None, slots: dict[str, str | None] | None = None) -> None:
         """Record what a load read (``slots``: slot -> the checkpoint name it was loaded from, or None for stock)."""
         self._weight_files = files
         self._weights_fingerprint = _fingerprint(files)
-        self._slots = None if files is None else {
-            slot: {"checkpoint": name, "fingerprint": _slot_fingerprint(files, slot)}
-            for slot, name in sorted((slots or {}).items())
-        }
+        self._slots = (
+            None
+            if files is None
+            else {
+                slot: {"checkpoint": name, "fingerprint": _slot_fingerprint(files, slot)}
+                for slot, name in sorted((slots or {}).items())
+            }
+        )
 
     @property
     def state(self) -> ModelState:
@@ -753,7 +790,7 @@ class TTSModelManager:
             "models": self._slots,
         }
 
-    def identity(self, slot: Optional[str]) -> dict:
+    def identity(self, slot: str | None) -> dict:
         """Which weights a request generates with, given the model slot it uses. Call it while holding a lease, so
         it names the weights that lease holds (``/admin/load`` is refused while any lease is held)."""
         info = (self._slots or {}).get(slot) or {}
@@ -780,40 +817,55 @@ class TTSModelManager:
         # Single-device map on the real target. See the class docstring.
         device_map = device if str(device).startswith("cuda") else "cpu"
 
-        def _load_one(model_id: str):
+        def _load_one(model_id: str, revision: str | None = None):
             # Prefer torch's built-in SDPA attention over the slow "manual PyTorch"
             # path used when flash-attn is absent. Fall back if the model rejects
             # the kwarg (custom model may not honor HF's attn dispatch).
+            extra = {"revision": revision} if revision else {}
             try:
                 return Qwen3TTSModel.from_pretrained(
-                    model_id, device_map=device_map, dtype=dtype,
+                    model_id,
+                    device_map=device_map,
+                    dtype=dtype,
                     attn_implementation="sdpa",
+                    **extra,
                 )
             except (TypeError, ValueError) as exc:
                 logger.warning("tts_sdpa_unsupported", error=str(exc))
                 return Qwen3TTSModel.from_pretrained(
-                    model_id, device_map=device_map, dtype=dtype,
+                    model_id,
+                    device_map=device_map,
+                    dtype=dtype,
+                    **extra,
                 )
 
         # Each slot loads the selected checkpoint if it is that slot's, else the stock model if TTS_LOAD_MODELS
         # asks for it.
         checkpoint = self._checkpoint
         self._set_weights(None)  # until this load hashes what it read
-        sources: dict[str, tuple[str, Optional[Path]]] = {}  # slot -> (what to load, its directory if local)
+        sources: dict[str, tuple[str, Path | None]] = {}  # slot -> (what to load, its directory if local)
         for slot in CHECKPOINT_SLOTS:
             if checkpoint is not None and checkpoint[2] == slot:
                 sources[slot] = (os.fspath(checkpoint[1]), checkpoint[1])
             elif LOAD_MODELS in ("both", slot):
                 sources[slot] = (ids[slot], None)
 
+        def _stock_revision(slot: str, directory) -> str | None:
+            if directory is not None:
+                return None  # a local checkpoint directory is not a Hub id
+            env = os.getenv(f"TTS_MODEL_REVISION_{MODEL_SIZE.upper()}_{slot.upper()}", "").strip()
+            return env or MODEL_REVISIONS[MODEL_SIZE][slot]
+
         if "base" in sources:
             logger.info("loading_qwen3_tts_base", model=sources["base"][0], target=device_map)
-            self._base_model = _load_one(sources["base"][0])
+            self._base_model = _load_one(sources["base"][0], _stock_revision("base", sources["base"][1]))
             logger.info("qwen3_tts_base_loaded", device=device_map)
 
         if "custom_voice" in sources:
             logger.info("loading_qwen3_tts_custom_voice", model=sources["custom_voice"][0], target=device_map)
-            self._custom_model = _load_one(sources["custom_voice"][0])
+            self._custom_model = _load_one(
+                sources["custom_voice"][0], _stock_revision("custom_voice", sources["custom_voice"][1])
+            )
             logger.info("qwen3_tts_custom_voice_loaded", device=device_map)
 
         # The files those loads read, hashed here (the load's worker thread) once per load, never per request. A
@@ -834,16 +886,20 @@ class TTSModelManager:
         # Qwen3TTSModel is a plain wrapper with no .to(); the real nn.Module lives
         # on `.model`. Move that, then sync the wrapper's cached `.device` so
         # generate() places inputs on the same device as the weights.
-        for wrapper in (self._base_model, self._custom_model):
-            if wrapper is None:
-                continue
-            inner = getattr(wrapper, "model", None)
-            if inner is not None and hasattr(inner, "to"):
-                inner.to(target)
-                wrapper.device = getattr(inner, "device", target)
-            elif hasattr(wrapper, "to") and callable(wrapper.to):
-                wrapper.to(target)
-            _move_speech_tokenizer(inner if inner is not None else wrapper, target)
+        wrapper = inner = None
+        try:
+            for wrapper in (self._base_model, self._custom_model):
+                if wrapper is None:
+                    continue
+                inner = getattr(wrapper, "model", None)
+                if inner is not None and hasattr(inner, "to"):
+                    inner.to(target)
+                    wrapper.device = getattr(inner, "device", target)
+                elif hasattr(wrapper, "to") and callable(wrapper.to):
+                    wrapper.to(target)
+                _move_speech_tokenizer(inner if inner is not None else wrapper, target)
+        finally:
+            wrapper = inner = None
 
         if device == "cpu":
             _release_cuda_cache()
@@ -891,24 +947,36 @@ class TTSModelManager:
         where the weights are."""
 
         async def run() -> None:
+            failure: Exception | None = None
             try:
-                await asyncio.to_thread(self._move_to_device, device)
-            except Exception as exc:
-                # Part of the weights may have moved: neither device's state is
-                # true any more, and no idle timer is armed. Drop the models so
-                # nothing stays resident; the next request loads them afresh.
-                self._free_models()
-                self._set_weights(None)  # nothing is loaded: /health must not report a fingerprint
-                self._state = ModelState.ERROR
-                self._error = str(exc)
-                logger.error("tts_move_failed", target=device, error=str(exc))
-                raise
-            self._state = state
-            if self._in_use == 0 and not self._lock.locked():
-                # Its caller was cancelled and nobody else holds the lock: arm
-                # the idle timer it would have armed, so the next stage still runs.
-                self._last_used = time.time()
-                self._arm_evict()
+                try:
+                    await asyncio.to_thread(self._move_to_device, device)
+                except Exception as exc:
+                    # Part of the weights may have moved: neither device's state is
+                    # true any more, and no idle timer is armed. Clear frame locals
+                    # first so exc's traceback does not pin the models while
+                    # _free_models() returns their memory.
+                    traceback.clear_frames(exc.__traceback__)
+                    failure = exc
+                if failure is not None:
+                    self._free_models()
+                    self._set_weights(None)  # nothing is loaded: /health must not report a fingerprint
+                    self._state = ModelState.ERROR
+                    self._error = str(failure)
+                    logger.error("tts_move_failed", target=device, error=str(failure))
+                    try:
+                        raise failure.with_traceback(None)
+                    finally:
+                        failure = None
+                self._state = state
+                if self._in_use == 0 and not self._lock.locked():
+                    # Its caller was cancelled and nobody else holds the lock: arm
+                    # the idle timer it would have armed, so the next stage still runs.
+                    self._last_used = time.time()
+                    self._arm_evict()
+            finally:
+                if self._move_task is asyncio.current_task():
+                    self._move_task = None
 
         self._move_task = asyncio.create_task(run())
         self._move_task.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -918,7 +986,9 @@ class TTSModelManager:
         """Let an orphaned move finish (and set its state) before reading the state."""
         task = self._move_task
         if task is not None and not task.done():
-            with contextlib.suppress(Exception):  # only waiting for the orphaned task; its own handler records any failure
+            with contextlib.suppress(
+                Exception
+            ):  # only waiting for the orphaned task; its own handler records any failure
                 await asyncio.shield(task)
 
     async def _make_ready(self) -> None:
@@ -1019,6 +1089,7 @@ class TTSModelManager:
             if model is not None:
                 del model
                 setattr(self, attr, None)
+        gc.collect()
         _release_cuda_cache()
 
     def _unload_locked(self) -> None:
@@ -1033,8 +1104,7 @@ class TTSModelManager:
         async with self._lock:
             await self._idle.wait()
             await self._await_load_quietly()
-            if (self._evict_task and not self._evict_task.done()
-                    and self._evict_task is not asyncio.current_task()):
+            if self._evict_task and not self._evict_task.done() and self._evict_task is not asyncio.current_task():
                 self._evict_task.cancel()
             self._unload_locked()
             if to_stock and self._checkpoint is not None:
@@ -1042,7 +1112,7 @@ class TTSModelManager:
                 self._checkpoint = None
                 self._set_weights(None)
 
-    async def load_weights(self, checkpoint: Optional[tuple[str, Path, str]]) -> bool:
+    async def load_weights(self, checkpoint: tuple[str, Path, str] | None) -> bool:
         """``/admin/load``: replace the loaded models by *checkpoint* (``(name, directory, slot)``; None = stock),
         loaded onto ``TTS_DEVICE`` now and hashed. False while a lease is held (busy): nothing changes.
 
@@ -1123,6 +1193,22 @@ _mgr = TTSModelManager()
 _s3_client = None
 _clone_cache: OrderedDict = OrderedDict()
 _clone_cache_lock = threading.Lock()
+_clone_cache_seq = 0
+_clone_invalidated_floor = 0
+_clone_invalidated_at: OrderedDict[str, int] = OrderedDict()
+_CLONE_TOMBSTONE_MAX = 1024
+
+
+def _invalidate_clone_cache_locked(clone_key: str) -> None:
+    global _clone_cache_seq, _clone_invalidated_floor
+    _clone_cache_seq += 1
+    _clone_cache.pop(clone_key, None)
+    _clone_invalidated_at[clone_key] = _clone_cache_seq
+    _clone_invalidated_at.move_to_end(clone_key)
+    while len(_clone_invalidated_at) > _CLONE_TOMBSTONE_MAX:
+        _, seq = _clone_invalidated_at.popitem(last=False)
+        if seq > _clone_invalidated_floor:
+            _clone_invalidated_floor = seq
 
 
 def _require_s3_credentials() -> None:
@@ -1172,83 +1258,98 @@ def _upload_to_s3(data: bytes, key: str, content_type: str = "audio/wav") -> str
 
 def _prompt_item_cls():
     """qwen_tts's ``VoiceClonePromptItem``: what ``create_voice_clone_prompt``
-    returns (as a one-item list) and what a stored ``prompt.pt`` pickles."""
+    returns (as a one-item list)."""
     from qwen_tts.inference.qwen3_tts_model import VoiceClonePromptItem
 
     return VoiceClonePromptItem
 
 
-def _load_prompt(data) -> list:
-    """Deserialize and validate a stored Qwen clone (``prompt.pt``).
-
-    Clone blobs come from S3 or an uploaded archive, so they're untrusted.
-    ``weights_only=True`` restricts unpickling to tensors, plain containers and
-    the one class allowed here, ``VoiceClonePromptItem`` (a dataclass of tensors,
-    bools and a string), so nothing can run code. Without that allowance a
-    ``prompt.pt`` written by ``/clone-voice`` does not load at all under
-    ``weights_only``. Returns ``[VoiceClonePromptItem]`` rebuilt from the
-    validated fields; raises ``ValueError``."""
-    import torch
-
-    cls = _prompt_item_cls()
-    buf = data if hasattr(data, "read") else io.BytesIO(data)
-    # The allowance is scoped to this call (torch >= 2.5; the image pins 2.6.0). Older torch has only
-    # add_safe_globals, which widens the weights_only allowlist for the whole process: refuse instead.
-    safe_globals = getattr(torch.serialization, "safe_globals", None)
-    if safe_globals is None:
-        raise ValueError("prompt.pt can't be loaded safely: torch >= 2.5 is required (torch.serialization.safe_globals)")
-    try:
-        with safe_globals([cls]):
-            loaded = torch.load(buf, map_location="cpu", weights_only=True)
-    except Exception as exc:
-        raise ValueError("prompt.pt is not a Qwen clone (it does not load as one)") from exc
-    return _validate_prompt(loaded, cls)
-
-
 def _validate_prompt(loaded, cls) -> list:
     """``loaded`` must be one ``VoiceClonePromptItem`` in a list, as
-    ``create_voice_clone_prompt`` makes for one reference clip. Another engine's
-    ``prompt.pt`` (a dict of tensors) fails here."""
+    ``create_voice_clone_prompt`` makes for one reference clip."""
     import numpy as np
     import torch
 
     if not (isinstance(loaded, list) and len(loaded) == 1 and isinstance(loaded[0], cls)):
-        raise ValueError("prompt.pt must hold one Qwen VoiceClonePromptItem (is it another engine's clone?)")
+        raise ValueError("the clone must hold one Qwen VoiceClonePromptItem (is it another engine's clone?)")
     item = loaded[0]
 
     spk = item.ref_spk_embedding
-    if not (torch.is_tensor(spk) and spk.is_floating_point() and spk.dim() == 1
-            and 0 < spk.numel() <= _MAX_SPK_EMBEDDING):
-        raise ValueError("prompt.pt's ref_spk_embedding must be a 1-D float tensor")
+    if not (
+        torch.is_tensor(spk) and spk.is_floating_point() and spk.dim() == 1 and 0 < spk.numel() <= _MAX_SPK_EMBEDDING
+    ):
+        raise ValueError("the clone's ref_spk_embedding must be a 1-D float tensor")
     if not np.isfinite(_to_array(spk)[0]).all():
-        raise ValueError("prompt.pt's ref_spk_embedding must be finite (no NaN or infinity)")
+        raise ValueError("the clone's ref_spk_embedding must be finite (no NaN or infinity)")
     xvec, icl = item.x_vector_only_mode, item.icl_mode
     if not (isinstance(xvec, bool) and isinstance(icl, bool) and xvec != icl):
-        raise ValueError("prompt.pt must set exactly one of x_vector_only_mode and icl_mode")
+        raise ValueError("the clone must set exactly one of x_vector_only_mode and icl_mode")
     text = item.ref_text
     if text is not None and not (isinstance(text, str) and len(text) <= _MAX_REF_TEXT_CHARS):
-        raise ValueError("prompt.pt's ref_text must be a string")
+        raise ValueError("the clone's ref_text must be a string")
 
     code = None  # x-vector mode uses only the embedding, as create_voice_clone_prompt stores it
     if icl:
         code = item.ref_code
-        if not (torch.is_tensor(code) and not code.is_floating_point() and not code.is_complex()
-                and code.dtype != torch.bool and code.dim() == 2 and 0 < code.numel() <= _MAX_REF_CODE_NUMEL):
-            raise ValueError("an ICL prompt.pt needs its ref_code as a 2-D integer tensor")
+        if not (
+            torch.is_tensor(code)
+            and not code.is_floating_point()
+            and not code.is_complex()
+            and code.dtype != torch.bool
+            and code.dim() == 2
+            and 0 < code.numel() <= _MAX_REF_CODE_NUMEL
+        ):
+            raise ValueError("an ICL clone needs its ref_code as a 2-D integer tensor")
         if code.shape[-1] != _CODEC_CODEBOOKS:
-            raise ValueError(f"an ICL prompt.pt's ref_code must have {_CODEC_CODEBOOKS} codebooks")
+            raise ValueError(f"an ICL clone's ref_code must have {_CODEC_CODEBOOKS} codebooks")
         values = _to_array(code)[0]
         if values.min() < 0 or values.max() >= _CODEC_CODEBOOK_SIZE:
-            raise ValueError(f"an ICL prompt.pt's ref_code values must be in [0, {_CODEC_CODEBOOK_SIZE})")
+            raise ValueError(f"an ICL clone's ref_code values must be in [0, {_CODEC_CODEBOOK_SIZE})")
         if not text:
-            raise ValueError("an ICL prompt.pt needs its ref_text")
+            raise ValueError("an ICL clone needs its ref_text")
         code = code.detach().cpu()
-    return [cls(ref_code=code, ref_spk_embedding=spk.detach().cpu(), x_vector_only_mode=xvec, icl_mode=icl,
-                ref_text=text)]
+    return [
+        cls(ref_code=code, ref_spk_embedding=spk.detach().cpu(), x_vector_only_mode=xvec, icl_mode=icl, ref_text=text)
+    ]
 
 
 class RequestRefused(ValueError):
     """The server's own refusal of a request (422): unlike any other ValueError, its text is written for the client."""
+
+
+def _prompt_object(clone_key: str) -> str:
+    """Where a clone's prompt is stored, for its key (its voice_clone_id, ``voice_clones/<id>/prompt.pt``)."""
+    return clone_key.removesuffix("prompt.pt") + "prompt.safetensors"
+
+
+class CloneNotMigratedError(RequestRefused):
+    """A stored clone is still the pickle an older version wrote, which this server does not read."""
+
+    def __init__(self, clone_id: str):
+        super().__init__(
+            f"Voice clone {clone_id} is stored in the old pickled format, which is no longer read. "
+            "Run migrate_clones.py (docs/voice-cloning.md#migrate-stored-clones)"
+        )
+
+
+def _clone_stored(clone_key: str) -> bool:
+    """Whether a clone is stored, migrated or not."""
+    return _s3_object_exists(_prompt_object(clone_key)) or _s3_object_exists(clone_key)
+
+
+def _s3_error_code(exc: Exception) -> str:
+    """The S3 error code on a botocore ClientError; empty when *exc* has no response dict."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    return str(error.get("Code", "")) if isinstance(error, dict) else ""
+
+
+def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
+    """Raise ``CloneNotMigratedError`` if a clone whose prompt could not be read is still an older version's pickle."""
+    missing = _s3_error_code(exc) in ("404", "NoSuchKey", "NotFound")
+    if missing and _s3_object_exists(clone_id):
+        logger.error("clone_not_migrated", clone_id=clone_id)
+        raise CloneNotMigratedError(clone_id) from exc
 
 
 def _get_clone_prompt(clone_id: str):
@@ -1256,32 +1357,59 @@ def _get_clone_prompt(clone_id: str):
         if clone_id in _clone_cache:
             _clone_cache.move_to_end(clone_id)
             return _clone_cache[clone_id]
+        load_seq = _clone_cache_seq
 
     from botocore.exceptions import ClientError
 
     client = _get_s3_client()
     buf = io.BytesIO()
     try:
-        client.download_fileobj(S3_BUCKET_NAME, clone_id, buf)
+        client.download_fileobj(S3_BUCKET_NAME, _prompt_object(clone_id), buf)
     except ClientError as exc:
-        error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
+        error_code = _s3_error_code(exc) or "Unknown"
+        _refuse_unmigrated(clone_id, exc)
         logger.error("clone_prompt_s3_error", clone_id=clone_id, error_code=error_code)
         if error_code in ("404", "NoSuchKey", "NotFound"):
             raise RequestRefused(f"Voice clone prompt not found: {clone_id}") from exc
         raise
-    buf.seek(0)
     try:
-        prompt = _load_prompt(buf)
+        prompt = _prompt_from_safetensors(buf.getvalue())
     except ValueError as exc:
         logger.error("clone_prompt_invalid", clone_id=clone_id, error=str(exc))
         raise RequestRefused(f"Voice clone is not a valid Qwen clone: {clone_id}") from exc
 
     with _clone_cache_lock:
-        _clone_cache[clone_id] = prompt
-        if len(_clone_cache) > _CLONE_CACHE_MAX:
-            _clone_cache.popitem(last=False)
+        invalidated_seq = max(_clone_invalidated_floor, _clone_invalidated_at.get(clone_id, 0))
+        if invalidated_seq <= load_seq:
+            _clone_cache[clone_id] = prompt
+            _clone_cache.move_to_end(clone_id)
+            if len(_clone_cache) > _CLONE_CACHE_MAX:
+                _clone_cache.popitem(last=False)
 
     return prompt
+
+
+_CLONE_KEY_RE = re.compile(r"voice_clones/([A-Za-z0-9_-]{1,64})/prompt\.pt")
+
+
+def _load_clone_for(clone_id: str, consumer: str | None):
+    """A stored clone's prompt for a synthesis caller: the owner check and the load, as one step under the clone's
+    write lock, so the prompt is the one whose owner was checked (cached or not). An owned clone speaks only for its
+    owner; anyone else gets what a missing clone gets, so the answer doesn't say it exists. A clone with no recorded
+    owner stays open to every caller (docs/api.md#clone-owners). ``consumer`` is None for a caller with no valid
+    bearer. ``clone_id`` is the clone's key or its bare companion id, which means that key from here on: the owner check,
+    the cache and the refusal are the same for both. Any other spelling is refused, as it would name a prompt whose
+    owner wasn't looked up."""
+    match = _CLONE_KEY_RE.fullmatch(clone_id)
+    companion_id = match[1] if match else clone_id
+    if not _COMPANION_ID_RE.fullmatch(companion_id):
+        raise RequestRefused(f"Voice clone prompt not found: {clone_id}")
+    clone_key = _clone_key(companion_id)
+    with _clone_lock(companion_id):
+        if _owned_by_another(companion_id, consumer):
+            logger.warning("clone_synthesis_refused", voice_clone_id=companion_id)
+            raise RequestRefused(f"Voice clone prompt not found: {clone_key}")
+        return _get_clone_prompt(clone_key)
 
 
 def _gpu_memory_info() -> dict | None:
@@ -1289,9 +1417,10 @@ def _gpu_memory_info() -> dict | None:
         import torch
 
         if torch.cuda.is_available():
-            allocated = torch.cuda.memory_allocated() / 1024**2
-            reserved = torch.cuda.memory_reserved() / 1024**2
-            total = torch.cuda.get_device_properties(0).total_memory / 1024**2
+            dev = torch.cuda.current_device()
+            allocated = torch.cuda.memory_allocated(dev) / 1024**2
+            reserved = torch.cuda.memory_reserved(dev) / 1024**2
+            total = torch.cuda.get_device_properties(dev).total_memory / 1024**2
             return {
                 "allocated_mb": round(allocated, 1),
                 "reserved_mb": round(reserved, 1),
@@ -1322,7 +1451,94 @@ async def lifespan(app: FastAPI):
         await _mgr.unload()
 
 
-app = FastAPI(title="Voice Stack — Qwen3-TTS", version="1.1.0", lifespan=lifespan)
+# Routes that already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS keep that check.
+_CALLER_EXEMPT = frozenset(
+    {
+        "/admin/evict",
+        "/admin/unload",
+        "/admin/wake",
+        "/admin/load",
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}",
+    }
+)
+
+# ── Caller bearer: optional on loopback, required off it ─────────────────────
+# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
+# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
+# and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
+# and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
+# required on loopback too. Read per request. The same block is in every argus-echo engine
+# (tests/test_repo_rules.py checks they match).
+_CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_caller_token_open_logged = False
+
+
+def _caller_token() -> str:
+    return (API_TOKEN.get() or "").strip()
+
+
+def _caller_bind_is_loopback() -> bool:
+    # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
+    # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
+    # server with no published bind uses UVICORN_HOST (unset counts as every interface).
+    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
+    if published:
+        return is_loopback_host(published)
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    return is_loopback_host(listen)
+
+
+def _caller_token_required() -> bool:
+    return bool(_caller_token()) or not _caller_bind_is_loopback()
+
+
+def _caller_consumer_tokens_configured() -> bool:
+    clone_tokens = globals().get("_clone_tokens")
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
+
+
+def _caller_matches_consumer(header: str | None) -> bool:
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
+
+
+async def _require_caller(conn: HTTPConnection) -> None:
+    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
+    on engines that define one) when it is required."""
+    global _caller_token_open_logged
+    if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
+        return
+    path = getattr(conn.scope.get("route"), "path", None)
+    if path in _CALLER_EXEMPT:
+        return
+    if not _caller_token_required():
+        if not _caller_token_open_logged:
+            _caller_token_open_logged = True
+            logger.info("caller_token_unset", routes="open because the bind is loopback")
+        return
+    token = _caller_token()
+    if not token and not _caller_consumer_tokens_configured():
+        raise StarletteHTTPException(
+            status_code=503,
+            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
+        )
+    header = conn.headers.get("authorization")
+    ok_api = bool(token) and check_bearer(header, token)
+    ok_consumer = _caller_matches_consumer(header)
+    if not (ok_api or ok_consumer):
+        raise StarletteHTTPException(
+            status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
+        )
+
+
+# ── end of the caller bearer ─────────────────────────────────────────────────
+
+app = FastAPI(
+    title="Voice Stack — Qwen3-TTS", version="1.1.0", lifespan=lifespan, dependencies=[Depends(_require_caller)]
+)
 
 # Request body caps per upload route: FastAPI parses a body (multipart spooled to
 # disk) before any dependency runs, so without this a caller with no token can
@@ -1353,7 +1569,10 @@ class _UploadBodyCap:
         if cap_for is None or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         cap = cap_for()
-        raw = dict(scope["headers"]).get(b"content-length")
+        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
+        if len(lengths) > 1:
+            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+        raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():
@@ -1362,6 +1581,8 @@ class _UploadBodyCap:
                 return await self._refuse(scope, receive, send, cap)
         seen = 0
         over = False
+        # A start already forwarded cannot be followed by the 413's start.
+        started = False
 
         async def counted():
             nonlocal seen, over
@@ -1374,14 +1595,21 @@ class _UploadBodyCap:
             return message
 
         async def guarded(message):
-            if not over:
-                await send(message)
+            nonlocal started
+            if over:
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
 
-        try:
+        with contextlib.suppress(_BodyOverCap):
             await self.app(scope, counted, guarded)
-        except _BodyOverCap:
-            pass
         if over:
+            if started:
+                # Raising aborts the response: the server drops the connection, and
+                # the body is left unfinished. A 413 would be a second start.
+                logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
+                raise _BodyOverCap("response already started")
             await self._refuse(scope, receive, send, cap)
 
     @staticmethod
@@ -1394,24 +1622,23 @@ class _UploadBodyCap:
 app.add_middleware(_UploadBodyCap)
 
 
-
 # ── Request / Response models ─────────────────────────────────────────────────
 
 
 class SynthesiseRequest(BaseModel):
     text: str
-    voice_clone_id: Optional[str] = None
-    speaker: Optional[str] = None
-    voice_description: Optional[str] = None
-    instruction: Optional[str] = None
+    voice_clone_id: str | None = None
+    speaker: str | None = None
+    voice_description: str | None = None
+    instruction: str | None = None
     emotion: str = "neutral"
     language: str = Field(default="en")
     # Speaking rate, time-stretched after synthesis: 0.7 to 1.5, clamped (see _effective_speed).
-    speed: Optional[float] = None
-    device: Optional[str] = None  # XTTS-only ("cpu": no GPU promotion); Qwen ignores it
+    speed: float | None = None
+    device: str | None = None  # XTTS-only ("cpu": no GPU promotion); Qwen ignores it
     # Seeds the sampler (python, numpy, torch CPU and CUDA). /synthesise seeds once; /synthesise/stream seeds
     # sentence i (from 0) with seed + i. See docs/api.md for what that does and doesn't make reproducible.
-    seed: Optional[int] = Field(default=None, ge=0, le=SEED_MAX)
+    seed: int | None = Field(default=None, ge=0, le=SEED_MAX)
 
 
 # ── POST /synthesise ──────────────────────────────────────────────────────────
@@ -1427,26 +1654,27 @@ def _max_new_tokens_for(text: str) -> int:
     return max(192, min(est, TTS_MAX_NEW_TOKENS_CEILING))
 
 
-async def _generate_audio(req: SynthesiseRequest, identity: Optional[dict] = None):
+async def _generate_audio(req: SynthesiseRequest, identity: dict | None = None, consumer: str | None = None):
     """Render speech. Returns ``(float32 samples, sample_rate)`` or a JSONResponse error.
 
     Uses Base model if voice_clone_id is provided (voice cloning path).
     Uses CustomVoice model otherwise (predefined speaker + instruction path).
     ``identity``, when given, is filled with the model and weights that render it (see ``_generate_audio_leased``).
+    ``consumer`` is the caller's ARGUS_ECHO_CLONE_TOKENS name: an owned clone needs its owner's.
     """
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
 
     async with _mgr.use():
-        return await _generate_audio_leased(req, identity)
+        return await _generate_audio_leased(req, identity, consumer)
 
 
-async def _generate_audio_leased(req: SynthesiseRequest, identity: Optional[dict] = None):
+async def _generate_audio_leased(req: SynthesiseRequest, identity: dict | None = None, consumer: str | None = None):
     """Body of ``_generate_audio``; the caller holds a ``_mgr.use()`` lease. ``identity``, when given, is filled
     with ``_mgr.identity(slot)`` for the slot the request's path uses, read under that lease: ``/admin/load`` is
     refused while it is held, so these are the weights that generate the audio."""
     request_id = uuid.uuid4().hex[:12]  # ties a client-visible error to its log line
-    render = await _plan_generation(req, request_id)
+    render = await _plan_generation(req, request_id, consumer)
     if isinstance(render, JSONResponse):
         return render
     if identity is not None:
@@ -1468,16 +1696,16 @@ def _generation_error(exc: Exception, request_id: str) -> JSONResponse:
     if isinstance(exc, RngBusy):
         logger.warning("tts_rng_busy", request_id=request_id, reason=str(exc))
         return JSONResponse(
-            status_code=503, content={"error": f"busy: {exc}", "request_id": request_id}, headers={"Retry-After": "5"}
+            status_code=503,
+            content={"error": "busy: sampler in use", "request_id": request_id},
+            headers={"Retry-After": "5"},
         )
     # torch.cuda.OutOfMemoryError is a RuntimeError saying "CUDA out of memory". Any other CUDA error (a device-side
     # assert, an illegal access) is not transient: it goes to the 500 below, not a retryable 503.
     if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
         gpu_info = _gpu_memory_info()
         logger.error("tts_gpu_oom", request_id=request_id, error=str(exc), gpu=gpu_info)
-        return JSONResponse(
-            status_code=503, content={"error": "GPU OOM", "request_id": request_id, "gpu": gpu_info}
-        )
+        return JSONResponse(status_code=503, content={"error": "GPU OOM", "request_id": request_id, "gpu": gpu_info})
     if isinstance(exc, RequestRefused):
         logger.warning("tts_request_refused", request_id=request_id, error=str(exc))
         return JSONResponse(status_code=422, content={"error": str(exc), "request_id": request_id})
@@ -1513,13 +1741,14 @@ def _instruct_ignored(custom) -> bool:
     return MODEL_SIZE == "0.6b"
 
 
-async def _plan_generation(req: SynthesiseRequest, request_id: str):
+async def _plan_generation(req: SynthesiseRequest, request_id: str, consumer: str | None = None):
     """Validate ``req`` and choose its model, before any audio is rendered.
 
     Returns ``render(text) -> (audio_arrays, sample_rate)``, a blocking call that
     speaks ``text`` in the request's voice, or a JSONResponse for a request that
     can't be served. A clone's prompt is loaded here, so a bad ``voice_clone_id``
-    is an error before ``/synthesise/stream`` sends its 200. The caller holds a lease.
+    is an error before ``/synthesise/stream`` sends its 200, and so is another consumer's clone (``consumer`` is the
+    caller's ARGUS_ECHO_CLONE_TOKENS name, None without one). The caller holds a lease.
 
     Uses the Base model for a ``voice_clone_id`` (voice cloning) and the
     CustomVoice model otherwise (built-in speaker + instruction; a ``voice_description`` steers a speaker the
@@ -1534,23 +1763,26 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str):
         return JSONResponse(
             status_code=422,
             content={
-                "error": f"Unsupported language: {req.language!r}. "
-                f"Supported: {sorted(set(ISO_TO_LANGUAGE.values()))}"
+                "error": f"Unsupported language: {req.language!r}. Supported: {sorted(set(ISO_TO_LANGUAGE.values()))}"
             },
         )
 
     if req.voice_clone_id:
         base = _mgr.base_model
         if base is None:
-            return JSONResponse(status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"})
+            return JSONResponse(
+                status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"}
+            )
         try:
-            clone_prompt = await _thread(_get_clone_prompt, req.voice_clone_id)
+            clone_prompt = await _thread(_load_clone_for, req.voice_clone_id, consumer)
         except Exception as exc:
             return _generation_error(exc, request_id)
 
         def render(text: str):
             return base.generate_voice_clone(
-                text, voice_clone_prompt=clone_prompt, language=language,
+                text,
+                voice_clone_prompt=clone_prompt,
+                language=language,
                 max_new_tokens=_max_new_tokens_for(text),
             )
 
@@ -1597,8 +1829,10 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str):
 
         def render(text: str):
             return custom.generate_custom_voice(
-                text=text, speaker=fallback_speaker,
-                instruct=design_instruct, language=language,
+                text=text,
+                speaker=fallback_speaker,
+                instruct=design_instruct,
+                language=language,
                 max_new_tokens=_max_new_tokens_for(text),
             )
 
@@ -1653,12 +1887,13 @@ def _encode_wav(audio, sample_rate: int) -> tuple[bytes, float]:
 
 
 @app.post("/synthesise")
-async def synthesise(req: SynthesiseRequest):
+async def synthesise(req: SynthesiseRequest, request: Request = None):
     """Generate speech from text and store a WAV. Returns ``{audio_url, duration, ...}``, with the model slot and
     the weights (checkpoint, fingerprint) that rendered it."""
     t_req = time.monotonic()
     identity: dict = {}
-    rendered = await _generate_audio(req, identity)
+    consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
+    rendered = await _generate_audio(req, identity, consumer)
     if isinstance(rendered, JSONResponse):
         return rendered
     audio, sample_rate = rendered
@@ -1687,6 +1922,9 @@ async def synthesise(req: SynthesiseRequest):
         "model": identity.get("model"),
         "checkpoint": identity.get("checkpoint"),
         "weights_fingerprint": identity.get("weights_fingerprint"),
+        "engine": _ENGINE,
+        "clone": req.voice_clone_id or None,
+        "renderer": "local",
     }
 
 
@@ -1743,7 +1981,7 @@ class _SentenceStream:
         self._first = first
         self.sample_rate = sample_rate
         self._request_id = request_id
-        self._inflight: Optional[asyncio.Future] = None
+        self._inflight: asyncio.Future | None = None
         self._stop = False
         self._closed = False
 
@@ -1846,7 +2084,7 @@ class _PCMStreamResponse(StreamingResponse):
 
 
 @app.post("/synthesise/stream")
-async def synthesise_stream(req: SynthesiseRequest):
+async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     """Stream the utterance as raw mono float32 PCM, one sentence at a time.
 
     The text is split into sentences, and each sentence's PCM is sent as soon as
@@ -1865,7 +2103,8 @@ async def synthesise_stream(req: SynthesiseRequest):
     await _mgr.acquire()
     handed_off = False
     try:
-        render = await _plan_generation(req, request_id)
+        consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
+        render = await _plan_generation(req, request_id, consumer)
         if isinstance(render, JSONResponse):
             return render
         # The weights this lease holds, for the slot this path uses: /admin/load is 409 until the stream ends.
@@ -1884,14 +2123,18 @@ async def synthesise_stream(req: SynthesiseRequest):
                 "X-Sample-Rate": str(sample_rate),
                 "X-Audio-Format": "pcm_f32le",
                 "X-Channels": "1",
+                "X-Echo-Watermark": "none",
                 "Connection": "close",
-                "X-Echo-Model": identity["model"] or "",
+                "X-Echo-Model": quote(identity["model"] or ""),
                 "X-Echo-Checkpoint": quote(identity["checkpoint"] or ""),  # percent-encoded; empty for stock
                 "X-Echo-Weights": identity["weights_fingerprint"] or "",
+                "X-Echo-Engine": _ENGINE,
+                "X-Echo-Clone": quote(req.voice_clone_id or ""),
+                "X-Echo-Renderer": "local",
             },
         )
-        handed_off = True
         logger.info("tts_stream_started", request_id=request_id, sentences=len(sentences), language=req.language)
+        handed_off = True
         return response
     finally:
         if not handed_off:
@@ -1902,7 +2145,7 @@ async def synthesise_stream(req: SynthesiseRequest):
 
 
 def _clone_key(companion_id: str) -> str:
-    """S3 key of a companion's clone prompt; ``companion_id`` must be validated."""
+    """A companion's ``voice_clone_id``; ``companion_id`` must be validated. Its prompt is at ``_prompt_object`` of it."""
     return f"voice_clones/{companion_id}/prompt.pt"
 
 
@@ -1912,7 +2155,7 @@ def _s3_object_exists(key: str) -> bool:
     try:
         _get_s3_client().head_object(Bucket=S3_BUCKET_NAME, Key=key)
     except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code", ""))
+        code = _s3_error_code(exc)
         if code in ("404", "NoSuchKey", "NotFound"):
             return False
         raise
@@ -1922,67 +2165,87 @@ def _s3_object_exists(key: str) -> bool:
 # One lock per companion_id spans the existence check through the upload, so two
 # concurrent replace=false clones of the same id can't both pass the check. The
 # sidecar runs a single uvicorn worker, so an in-process lock is enough.
-_clone_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+_clone_locks: "weakref.WeakValueDictionary[str, threading.Lock]" = weakref.WeakValueDictionary()
+_clone_locks_guard = threading.Lock()
+_clone_voice_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
 
 
-def _clone_lock(companion_id: str) -> asyncio.Lock:
-    lock = _clone_locks.get(companion_id)
+def _clone_lock(companion_id: str) -> threading.Lock:
+    with _clone_locks_guard:
+        lock = _clone_locks.get(companion_id)
+        if lock is None:
+            lock = threading.Lock()
+            _clone_locks[companion_id] = lock
+        return lock
+
+
+def _clone_voice_lock(companion_id: str) -> asyncio.Lock:
+    lock = _clone_voice_locks.get(companion_id)
     if lock is None:
         lock = asyncio.Lock()
-        _clone_locks[companion_id] = lock
+        _clone_voice_locks[companion_id] = lock
     return lock
 
 
 def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     """Whether the clone stored under ``companion_id`` records an owner other than ``consumer``. An owned clone
     answers 404 to every other caller on download, replace and delete (docs/api.md#clone-owners). A clone with no
-    recorded owner (made before owners were recorded, or under ECHO_CLONE_INSECURE) is open to every consumer, as is
-    one whose meta.json is missing or unreadable. Hold ``_clone_lock(companion_id)``, so the answer still holds when
+    recorded owner (made before owners were recorded, or under ARGUS_ECHO_CLONE_INSECURE) is open to every consumer, as is
+    one with no meta.json. A corrupt one fails closed by raising ``RuntimeError`` (a 500, as on XTTS). Hold ``_clone_lock(companion_id)``, so the answer still holds when
     the caller acts on it."""
     from botocore.exceptions import ClientError
 
-    buf = io.BytesIO()
+    buf = _CappedBuffer(_MAX_META_BYTES, "meta.json")
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
     except ClientError as exc:
-        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+        if _s3_error_code(exc) in ("404", "NoSuchKey", "NotFound"):
             return False
         raise  # S3 failing is not "no owner": the route answers 500
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
     try:
         meta = json.loads(buf.getvalue().decode("utf-8"))
-    except ValueError:
-        return False
-    owner = meta.get("owner") if isinstance(meta, dict) else None
+    except ValueError as exc:
+        raise RuntimeError(f"corrupt clone metadata for {companion_id}") from exc
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"clone metadata for {companion_id} must be a JSON object")
+    owner = meta.get("owner")
     return owner is not None and owner != consumer
 
 
 # ── Clone routes: named consumer tokens ──────────────────────────────────────
 # The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
-# token is one of ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
+# token is one of ARGUS_ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
 # such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
 # token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
-# With no token configured the routes are closed (503) unless ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development; a configured token wins over it. A wrong or missing token is 401. Read per request, so
+# With no token configured the routes are closed (503) unless ARGUS_ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
+# local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
 # rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
 # checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
-_CLONE_TOKENS_VAR = "ECHO_CLONE_TOKENS"
 _CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _CLONE_TOKEN_MIN_LEN = 16
 _clone_tokens_warned: set[str] = set()
 
 
 def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed.
-    return os.environ.get("ECHO_CLONE_INSECURE", "").strip().lower() in ("1", "true", "yes")
+    # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
+    # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
+    # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
+    if (CLONE_INSECURE.get() or "").lower() not in ("1", "true", "yes"):
+        return False
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
+    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
+    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
 
 
 def _clone_tokens() -> list[tuple[str, str]]:
-    """The usable ``(consumer, token)`` pairs of ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
+    """The usable ``(consumer, token)`` pairs of ARGUS_ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
     lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
     listed earlier; each is warned about once, by its position, never its content."""
     pairs: list[tuple[str, str]] = []
     taken: set[str] = set()
-    entries = [e for e in re.split(r"[\s,]+", suite_settings.get(_CLONE_TOKENS_VAR) or "") if e]
+    entries = [e for e in re.split(r"[\s,]+", CLONE_TOKENS.get() or "") if e]
     for number, entry in enumerate(entries, start=1):
         name, sep, token = entry.partition(":")
         problem = None
@@ -1993,7 +2256,7 @@ def _clone_tokens() -> list[tuple[str, str]]:
         if problem:
             if f"{number}:{problem}" not in _clone_tokens_warned:
                 _clone_tokens_warned.add(f"{number}:{problem}")
-                logger.warning("clone_token_entry_skipped", variable=_CLONE_TOKENS_VAR, entry=number, reason=problem)
+                logger.warning("clone_token_entry_skipped", variable=CLONE_TOKENS.name, entry=number, reason=problem)
             continue
         taken.add(token)
         pairs.append((name, token))
@@ -2001,7 +2264,7 @@ def _clone_tokens() -> list[tuple[str, str]]:
 
 
 async def _clone_consumer(conn: HTTPConnection) -> str | None:
-    """The consumer calling a clone route, or None when ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
+    """The consumer calling a clone route, or None when ARGUS_ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
     route = f"{conn.scope.get('method', '')} {conn.url.path}"
     tokens = _clone_tokens()
     if not tokens:
@@ -2009,7 +2272,7 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
             logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
             return None
         raise StarletteHTTPException(
-            status_code=503, detail=f"{_CLONE_TOKENS_VAR} is not configured, so this route is closed"
+            status_code=503, detail=f"{CLONE_TOKENS.name} is not configured, so this route is closed"
         )
     header = conn.headers.get("authorization")
     consumer = None
@@ -2027,6 +2290,45 @@ async def _clone_consumer(conn: HTTPConnection) -> str | None:
 
 # ── end of the clone routes' guard ───────────────────────────────────────────
 
+# ── Clone consent: optional record id, required when ARGUS_ECHO_REQUIRE_CONSENT is set
+# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
+# record's id as the form field `consent_id` and stores it with the clone. Echo does not
+# look the record up. Default off, so existing clients keep working. ARGUS_ECHO_REQUIRE_CONSENT=1
+# (1, true or yes) refuses a clone that names none.
+
+_CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ARGUS_ECHO_REQUIRE_CONSENT is set"
+_CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
+
+
+def _require_consent() -> bool:
+    return (REQUIRE_CONSENT.get() or "").lower() in ("1", "true", "yes")
+
+
+def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
+    """``(consent_id, error)``. ``error`` is set when the form is refused."""
+    value = (raw or "").strip()
+    if not value:
+        if _require_consent():
+            return None, _CONSENT_REQUIRED_ERROR
+        return None, None
+    if not _CONSENT_ID_RE.fullmatch(value):
+        return None, _CONSENT_ID_ERROR
+    return value, None
+
+
+# ── end of the clone consent
+
+
+def _bearer_consumer(header: str | None) -> str | None:
+    """The ARGUS_ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
+    Every token is compared, so the time taken doesn't say which one matched."""
+    consumer = None
+    for name, token in _clone_tokens():
+        if check_bearer(header, token) and consumer is None:
+            consumer = name
+    return consumer
+
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
@@ -2035,6 +2337,7 @@ async def clone_voice(
     companion_id: str = Form(...),
     replace: bool = Form(False),
     voice_name: str = Form(""),
+    consent_id: str = Form(""),
     consumer: str | None = Depends(_clone_consumer),
 ):
     """Extract voice clone prompt from reference audio and store in S3.
@@ -2045,8 +2348,11 @@ async def clone_voice(
     The clip is read through argus-cortex's ``read_upload``: over
     ``TTS_CLIP_MAX_BYTES`` is a 413. It is decoded before the model is touched
     (``_decode_clip``): not WAV or FLAC, or unreadable, is a 400; longer than
-    ``TTS_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.pt`` and a ``meta.json``.
+    ``TTS_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.safetensors`` and a ``meta.json``.
     """
+    consent_id, consent_error = _consent_from_form(consent_id)
+    if consent_error:
+        return JSONResponse(status_code=422, content={"error": consent_error})
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     s3_key = _clone_key(companion_id)
@@ -2061,11 +2367,19 @@ async def clone_voice(
         return _upload_refused(exc)
     del audio_bytes
 
-    lock = _clone_lock(companion_id)
-    async with lock:
-        if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+    def _check_before_lease() -> str | None:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
+                return "owned"
+            if not replace and _clone_stored(s3_key):
+                return "exists"
+            return None
+
+    async with _clone_voice_lock(companion_id):
+        refusal = await asyncio.to_thread(_check_before_lease)
+        if refusal == "owned":
             return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
-        if not replace and await asyncio.to_thread(_s3_object_exists, s3_key):
+        if refusal == "exists":
             return JSONResponse(
                 status_code=409,
                 content={"error": f"Voice clone {companion_id!r} already exists; send replace=true to overwrite"},
@@ -2073,7 +2387,13 @@ async def clone_voice(
 
         async with _mgr.use():
             return await _clone_voice_leased(
-                clip, reference_text, companion_id, s3_key, voice_name=voice_name, owner=consumer
+                clip,
+                reference_text,
+                companion_id,
+                s3_key,
+                voice_name=voice_name,
+                owner=consumer,
+                consent_id=consent_id,
             )
 
 
@@ -2083,7 +2403,13 @@ def _upload_refused(exc: ValueError) -> JSONResponse:
 
 
 async def _clone_voice_leased(
-    clip, reference_text: str, companion_id: str, s3_key: str, voice_name: str = "", owner: str | None = None
+    clip,
+    reference_text: str,
+    companion_id: str,
+    s3_key: str,
+    voice_name: str = "",
+    owner: str | None = None,
+    consent_id: str | None = None,
 ):
     """Body of ``clone_voice``; the caller holds a ``_mgr.use()`` lease. ``clip`` is ``_decode_clip``'s
     ``(mono float32 samples, sample_rate)``."""
@@ -2107,17 +2433,13 @@ async def _clone_voice_leased(
         )
     except RuntimeError as exc:
         err_str = str(exc).lower()
-        if "out of memory" in err_str or "cuda" in err_str:
+        if "out of memory" in err_str:
             gpu_info = _gpu_memory_info()
             logger.error("tts_clone_gpu_oom", error=str(exc), gpu=gpu_info)
             return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})
         raise
 
-    import torch
-
-    buf = io.BytesIO()
-    torch.save(clone_prompt, buf)
-    prompt_bytes = buf.getvalue()
+    prompt_bytes = _prompt_to_safetensors(clone_prompt)
 
     meta = {
         "voice_clone_id": s3_key,
@@ -2128,9 +2450,19 @@ async def _clone_voice_leased(
         "has_transcript": bool(reference_text),
         "engine": _ENGINE,
         "owner": owner,
+        "consent_id": consent_id,
         "created_at": time.time(),
     }
-    await asyncio.to_thread(_store_clone_objects, companion_id, s3_key, prompt_bytes, meta, clone_prompt)
+
+    def _store_checked() -> bool:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, owner):
+                return False
+            _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, clone_prompt)
+            return True
+
+    if not await asyncio.to_thread(_store_checked):
+        return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
 
     logger.info("voice_cloned", companion_id=companion_id, duration=duration, s3_key=s3_key)
     return {**meta, "duration": duration}
@@ -2144,7 +2476,7 @@ def _put_meta(companion_id: str, meta: dict) -> None:
     _upload_to_s3(json.dumps(meta).encode("utf-8"), _meta_key(companion_id), "application/json")
 
 
-def _read_s3_bytes(key: str) -> Optional[bytes]:
+def _read_s3_bytes(key: str) -> bytes | None:
     """Raw bytes of an S3 object, or None when it does not exist."""
     from botocore.exceptions import ClientError
 
@@ -2152,61 +2484,105 @@ def _read_s3_bytes(key: str) -> Optional[bytes]:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
     except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code", ""))
+        code = _s3_error_code(exc)
         if code in ("404", "NoSuchKey", "NotFound"):
             return None
         raise
     return buf.getvalue()
 
 
-def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
-    """Write ``meta.json`` and ``prompt.pt`` and update ``_clone_cache``. Hold ``_clone_lock(companion_id)``.
+class CloneRollbackError(RuntimeError):
+    """S3 rollback failed after a clone write error, leaving stored clone objects potentially inconsistent."""
 
-    ``meta.json`` is uploaded before ``prompt.pt`` so ``prompt.pt`` is the commit point (``GET /clones`` and
-    existence checks key on ``prompt.pt``). If ``meta.json`` fails, ``prompt.pt`` and ``_clone_cache`` are
-    untouched. If ``prompt.pt`` fails, ``meta.json`` is restored to its previous bytes (or deleted when there
-    were none) and ``_clone_cache`` is evicted so it cannot hold a stale prompt.
+
+def _rollback_s3_object(companion_id: str, key: str, prev_bytes: bytes | None, content_type: str, event: str) -> None:
+    """Restore *key* to *prev_bytes*, or delete it when there were none. A PUT that timed out may still
+    have committed, so a failed upload is rolled back whether or not the client saw 200.
+
+    Retries once on transient S3 errors; raises ``CloneRollbackError`` if rollback still fails.
+    """
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            if prev_bytes is not None:
+                _upload_to_s3(prev_bytes, key, content_type)
+                return
+            resp = _get_s3_client().delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": key}]}) or {}
+            errors = resp.get("Errors")
+            if not errors:
+                return
+            last_err = RuntimeError(f"S3 refused rollback delete for {key}: {errors}")
+        except Exception as rollback_exc:
+            last_err = rollback_exc
+        if attempt == 0:
+            logger.warning(f"{event}_retry", companion_id=companion_id, key=key, error=str(last_err))
+    logger.error(event, companion_id=companion_id, key=key, error=str(last_err))
+    raise CloneRollbackError(f"{event} ({key}): {last_err}") from last_err
+
+
+def _rollback_meta(companion_id: str, meta_key: str, prev_meta: bytes | None) -> None:
+    """Restore ``meta.json`` to *prev_meta*, or delete it when there was none. A PUT that timed out may still
+    have committed, so a failed ``_put_meta`` is rolled back the same way as a failed prompt."""
+    _rollback_s3_object(companion_id, meta_key, prev_meta, "application/json", "clone_meta_rollback_failed")
+
+
+def _store_clone_objects(companion_id: str, s3_key: str, prompt_bytes: bytes, meta: dict, clone_prompt) -> None:
+    """Write ``meta.json`` and ``prompt.safetensors`` and update ``_clone_cache``. Hold ``_clone_lock(companion_id)``.
+
+    ``meta.json`` is uploaded before the prompt, which is the commit point (``GET /clones`` and
+    existence checks key on it). If ``meta.json`` fails, it is restored to its previous bytes (or
+    deleted when there were none): the PUT may have committed before the error. The prompt and
+    ``_clone_cache`` stay as they were. If the prompt fails, both the prompt and ``meta.json`` are
+    restored the same way (in case the prompt PUT committed before raising) and ``_clone_cache`` is
+    evicted so it cannot hold a stale prompt.
     """
     meta_key = _meta_key(companion_id)
+    prompt_key = _prompt_object(s3_key)
     prev_meta = _read_s3_bytes(meta_key)
+    prev_prompt = _read_s3_bytes(prompt_key)
 
-    _put_meta(companion_id, meta)
     try:
-        _upload_to_s3(prompt_bytes, s3_key, "application/octet-stream")
-    except Exception:
-        with _clone_cache_lock:
-            _clone_cache.pop(s3_key, None)
+        _put_meta(companion_id, meta)
+    except Exception as exc:
         try:
-            if prev_meta is not None:
-                _upload_to_s3(prev_meta, meta_key, "application/json")
-            else:
-                resp = _get_s3_client().delete_objects(
-                    Bucket=S3_BUCKET_NAME, Delete={"Objects": [{"Key": meta_key}]}
-                ) or {}
-                if resp.get("Errors"):
-                    logger.warning(
-                        "clone_meta_rollback_failed",
-                        companion_id=companion_id,
-                        key=meta_key,
-                        errors=resp["Errors"],
-                    )
-        except Exception as rollback_exc:
-            logger.warning(
-                "clone_meta_rollback_failed",
-                companion_id=companion_id,
-                key=meta_key,
-                error=str(rollback_exc),
-            )
+            _rollback_meta(companion_id, meta_key, prev_meta)
+        except CloneRollbackError as rb_exc:
+            raise CloneRollbackError(f"{exc}; rollback failed: {rb_exc}") from exc
+        raise
+    try:
+        _upload_to_s3(prompt_bytes, prompt_key, "application/octet-stream")
+    except Exception as exc:
+        with _clone_cache_lock:
+            _invalidate_clone_cache_locked(s3_key)
+        rb_errors: list[str] = []
+        for rb_step in (
+            functools.partial(
+                _rollback_s3_object,
+                companion_id,
+                prompt_key,
+                prev_prompt,
+                "application/octet-stream",
+                "clone_prompt_rollback_failed",
+            ),
+            functools.partial(_rollback_meta, companion_id, meta_key, prev_meta),
+        ):
+            try:
+                rb_step()
+            except CloneRollbackError as rb_exc:
+                rb_errors.append(str(rb_exc))
+        if rb_errors:
+            raise CloneRollbackError(f"{exc}; rollback failed: {'; '.join(rb_errors)}") from exc
         raise
 
     with _clone_cache_lock:
+        _invalidate_clone_cache_locked(s3_key)
         _clone_cache[s3_key] = clone_prompt
         _clone_cache.move_to_end(s3_key)
         if len(_clone_cache) > _CLONE_CACHE_MAX:
             _clone_cache.popitem(last=False)
 
 
-def _default_meta(companion_id: str, created_at: Optional[float] = None) -> dict:
+def _default_meta(companion_id: str, created_at: float | None = None) -> dict:
     """What ``GET /clones`` reports for a clone stored without a ``meta.json``
     (every clone made before Qwen wrote one)."""
     return {
@@ -2220,16 +2596,33 @@ def _default_meta(companion_id: str, created_at: Optional[float] = None) -> dict
     }
 
 
-def _read_meta(client, companion_id: str) -> Optional[dict]:
+class _CappedBuffer(io.BytesIO):
+    """A download target that refuses to hold more than ``limit`` bytes.
+
+    The write that would pass the limit raises, which ends the transfer: an oversized object is not read into memory
+    first and measured afterwards. Every write is checked against where it lands, so a multipart download that
+    writes its parts out of order (seek, then write) is bounded too; the position after the last write says nothing
+    about the object's size."""
+
+    def __init__(self, limit: int, what: str) -> None:
+        super().__init__()
+        self._limit = limit
+        self._what = what
+
+    def write(self, data) -> int:
+        if self.tell() + len(data) > self._limit:
+            raise ValueError(f"{self._what} is unexpectedly large")
+        return super().write(data)
+
+
+def _read_meta(client, companion_id: str) -> dict | None:
     """A clone's ``meta.json`` as a dict, or None if it is missing or unreadable."""
     from botocore.exceptions import ClientError
 
     key = _meta_key(companion_id)
-    buf = io.BytesIO()
+    buf = _CappedBuffer(_MAX_META_BYTES, "meta.json")
     try:
         client.download_fileobj(S3_BUCKET_NAME, key, buf)
-        if buf.tell() > _MAX_META_BYTES:
-            raise ValueError("meta.json is unexpectedly large")
         meta = json.loads(buf.getvalue().decode("utf-8"))
         if not isinstance(meta, dict):
             raise ValueError("meta.json is not an object")
@@ -2241,15 +2634,19 @@ def _read_meta(client, companion_id: str) -> Optional[dict]:
 
 # ── GET /clones ───────────────────────────────────────────────────────────────
 
+# GET /clones takes no token, so the consumer that owns a clone is not listed with it: its id is the lookup key
+# for the gated download, delete, replace and synthesis routes.
+_UNLISTED_META_FIELDS = frozenset({"owner"})
+
 
 def _list_clones() -> list[dict]:
     """Every stored clone, newest first.
 
-    A clone is a ``voice_clones/<id>/prompt.pt``; its ``meta.json`` supplies the
-    listing entry when there is one. Clones made before Qwen wrote a
+    A clone is a ``voice_clones/<id>/prompt.safetensors`` (or ``prompt.pt``, not yet migrated); its
+    ``meta.json`` supplies the listing entry when there is one. Clones made before Qwen wrote a
     ``meta.json`` are listed from the prompt alone, with its upload time."""
     client = _get_s3_client()
-    prompts: dict[str, Optional[float]] = {}
+    prompts: dict[str, float | None] = {}
     with_meta: set[str] = set()
     paginator = client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=S3_BUCKET_NAME, Prefix="voice_clones/"):
@@ -2257,7 +2654,7 @@ def _list_clones() -> list[dict]:
             parts = obj["Key"].split("/")
             if len(parts) != 3 or not _COMPANION_ID_RE.fullmatch(parts[1]):
                 continue
-            if parts[2] == "prompt.pt":
+            if parts[2] in ("prompt.safetensors", "prompt.pt"):
                 modified = obj.get("LastModified")
                 prompts[parts[1]] = modified.timestamp() if hasattr(modified, "timestamp") else None
             elif parts[2] == "meta.json":
@@ -2272,7 +2669,7 @@ def _list_clones() -> list[dict]:
             meta.setdefault("voice_clone_id", _clone_key(companion_id))
             meta.setdefault("companion_id", companion_id)
             meta.setdefault("engine", _ENGINE)
-        clones.append(meta)
+        clones.append({k: v for k, v in meta.items() if k not in _UNLISTED_META_FIELDS})
 
     def _created(c: dict) -> float:
         # One type for the sort key: a string or missing created_at sorts last.
@@ -2304,7 +2701,11 @@ async def list_clones():
 # safetensors file is a JSON header plus raw tensor bytes, so parsing one never runs code. A legacy prompt.pt (a
 # torch pickle) in an uploaded archive is refused unread: torch.load(weights_only=True) on untrusted bytes is
 # GHSA-63cw-57p8-fm3p on the torch this image installs (cu124 stops at 2.6.0; fixed in 2.10), and an allowlist
-# doesn't change that. Stored clones stay prompt.pt: this server wrote them.
+# doesn't change that.
+#
+# A stored clone is the same prompt.safetensors, beside its meta.json, so this server has no unpickler to reach
+# (ADR 0012). voice_clones/<id>/prompt.pt is still the clone's public voice_clone_id, but an object at that key is a
+# pickle an older version wrote: never read here, only converted by migrate_clones.py.
 _ARCHIVE_PROMPT = "prompt.safetensors"
 _LEGACY_ARCHIVE_PROMPT = "prompt.pt"
 _ARCHIVE_FORMAT = "qwen-clone"
@@ -2330,7 +2731,7 @@ def _from_array(array, dtype: str):
 
 
 def _prompt_to_safetensors(items: list) -> bytes:
-    """Serialise one validated prompt item as the archive's prompt.safetensors."""
+    """Serialise one prompt item as prompt.safetensors, stored and archived alike."""
     from safetensors.numpy import save
 
     item = items[0]
@@ -2371,8 +2772,8 @@ def _safetensors_metadata(data: bytes) -> dict:
 
 
 def _prompt_from_safetensors(data: bytes) -> list:
-    """Parse an uploaded prompt.safetensors into ``[VoiceClonePromptItem]``, validated as a stored clone is
-    (_validate_prompt). Only safetensors' own parser touches the bytes (into numpy arrays): no pickle, no
+    """Parse a prompt.safetensors, uploaded or stored, into ``[VoiceClonePromptItem]``, validated by
+    _validate_prompt. Only safetensors' own parser touches the bytes (into numpy arrays): no pickle, no
     torch.load. Raises ``ValueError``."""
     import numpy as np
     from safetensors.numpy import load
@@ -2389,7 +2790,7 @@ def _prompt_from_safetensors(data: bytes) -> list:
     def _flag(name: str) -> bool:
         value = metadata.get(name)
         if value not in ("true", "false"):
-            raise ValueError(f"prompt.safetensors needs {name} as \"true\" or \"false\"")
+            raise ValueError(f'prompt.safetensors needs {name} as "true" or "false"')
         return value == "true"
 
     spk = arrays.get("ref_spk_embedding")
@@ -2418,8 +2819,7 @@ def _prompt_from_safetensors(data: bytes) -> list:
 
 def _build_clone_zip(companion_id: str) -> bytes:
     """Bundle a stored clone as prompt.safetensors and meta.json. A clone stored without a ``meta.json`` gets a
-    generated one, so the archive names its engine. The stored prompt.pt was written by this server and loads
-    through _load_prompt; old and new clones alike leave as safetensors."""
+    generated one, so the archive names its engine. The stored prompt is validated on the way."""
     import zipfile
 
     from botocore.exceptions import ClientError
@@ -2427,10 +2827,11 @@ def _build_clone_zip(companion_id: str) -> bytes:
     client = _get_s3_client()
     prompt_buf = io.BytesIO()
     try:
-        client.download_fileobj(S3_BUCKET_NAME, _clone_key(companion_id), prompt_buf)
+        client.download_fileobj(S3_BUCKET_NAME, _prompt_object(_clone_key(companion_id)), prompt_buf)
     except ClientError as exc:
+        _refuse_unmigrated(_clone_key(companion_id), exc)
         raise FileNotFoundError(f"Voice clone not found: {companion_id}") from exc
-    prompt_bytes = _prompt_to_safetensors(_load_prompt(prompt_buf.getvalue()))
+    prompt_bytes = _prompt_to_safetensors(_prompt_from_safetensors(prompt_buf.getvalue()))
 
     meta = _read_meta(client, companion_id) or _default_meta(companion_id)
     meta.setdefault("engine", _ENGINE)
@@ -2447,13 +2848,19 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
     """Download a clone's prompt and metadata as ``<companion_id>.zip``. Another consumer's clone is a 404."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
-    try:
-        async with _clone_lock(companion_id):
-            if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+
+    def _download_checked() -> bytes:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
                 raise FileNotFoundError(f"Voice clone not found: {companion_id}")
-            data = await asyncio.to_thread(_build_clone_zip, companion_id)
+            return _build_clone_zip(companion_id)
+
+    try:
+        data = await asyncio.to_thread(_download_checked)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
+    except CloneNotMigratedError as exc:
+        return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
         request_id = uuid.uuid4().hex[:12]
         logger.error("clone_download_error", request_id=request_id, companion_id=companion_id, error=str(exc))
@@ -2469,10 +2876,19 @@ async def download_clone(companion_id: str, consumer: str | None = Depends(_clon
 def _delete_clone(companion_id: str) -> int:
     """Delete every S3 object under ``voice_clones/{companion_id}/``.
 
+    ``meta.json`` goes last, and stays if anything else could not be deleted: it records the owner, and a prompt left
+    without it would be an unowned clone, open to every caller. The next delete finishes the job.
     Returns the number of objects removed and evicts the clone's cached prompt.
-    Raises ``FileNotFoundError`` when nothing exists under the prefix, and
+    Raises ``ValueError`` when ``companion_id`` is outside ``_COMPANION_ID_RE``,
+    ``FileNotFoundError`` when nothing exists under the prefix, and
     ``RuntimeError`` when S3 refuses some of the objects.
     """
+    if not isinstance(companion_id, str) or not _COMPANION_ID_RE.fullmatch(companion_id):
+        raise ValueError(_COMPANION_ID_ERROR)
+    clone_key = _clone_key(companion_id)
+    with _clone_cache_lock:
+        _invalidate_clone_cache_locked(clone_key)
+
     client = _get_s3_client()
     prefix = f"voice_clones/{companion_id}/"
     keys: list[dict] = []
@@ -2482,37 +2898,58 @@ def _delete_clone(companion_id: str) -> int:
             keys.append({"Key": obj["Key"]})
 
     if not keys:
+        # Nothing is stored (removed outside this server, or by a delete that failed after S3 had acted): a cached
+        # prompt must not go on speaking for a clone that is gone.
+        with _clone_cache_lock:
+            _invalidate_clone_cache_locked(clone_key)
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
 
     deleted = 0
     failed: list[str] = []
     try:
-        for i in range(0, len(keys), 1000):  # S3 delete_objects caps at 1000/call
-            batch = keys[i : i + 1000]
+        meta = [k for k in keys if k["Key"] == _meta_key(companion_id)]
+        rest = [k for k in keys if k not in meta]
+        # S3 delete_objects caps at 1000/call
+        for batch in [*(rest[i : i + 1000] for i in range(0, len(rest), 1000)), meta]:
+            if batch is meta and failed:
+                failed += [f"{k['Key']}: kept, it records the owner" for k in meta]
+                break
+            if not batch:
+                continue
             # A per-key failure is not an exception: it comes back in "Errors".
-            resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
+            try:
+                resp = client.delete_objects(Bucket=S3_BUCKET_NAME, Delete={"Objects": batch}) or {}
+            except Exception as exc:
+                failed += [f"{k['Key']}: {exc}" for k in batch]
+                continue
             deleted += len(resp.get("Deleted") or [])
             failed += [f"{e.get('Key')}: {e.get('Code')}" for e in resp.get("Errors") or []]
     finally:
         with _clone_cache_lock:
-            _clone_cache.pop(_clone_key(companion_id), None)
+            _invalidate_clone_cache_locked(clone_key)
     if failed:
         logger.error("clone_delete_partial", companion_id=companion_id, deleted=deleted, failed=failed)
-        raise RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
+        err = RuntimeError(f"{len(failed)} of {len(keys)} objects were not deleted ({'; '.join(failed[:5])})")
+        err.deleted = deleted
+        raise err
     return deleted
 
 
 @app.delete("/clones/{companion_id}", dependencies=[Depends(_clone_consumer)])
 async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_consumer)):
-    """Permanently delete a stored voice clone (``prompt.pt`` + ``meta.json``). Another consumer's clone is a 404.
+    """Permanently delete a stored voice clone (its prompt and ``meta.json``). Another consumer's clone is a 404.
     A partial delete (some objects refused by S3) is a 500, never ``deleted``."""
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
-    try:
-        async with _clone_lock(companion_id):
-            if await asyncio.to_thread(_owned_by_another, companion_id, consumer):
+
+    def _delete_checked() -> int:
+        with _clone_lock(companion_id):
+            if _owned_by_another(companion_id, consumer):
                 raise FileNotFoundError(f"Voice clone not found: {companion_id}")
-            objects = await asyncio.to_thread(_delete_clone, companion_id)
+            return _delete_clone(companion_id)
+
+    try:
+        objects = await asyncio.to_thread(_delete_checked)
     except FileNotFoundError as exc:
         return JSONResponse(status_code=404, content={"error": str(exc)})
     except Exception as exc:
@@ -2633,18 +3070,14 @@ def _store_imported_clone(
 ) -> dict:
     """Store a validated import. ``CloneExistsError`` if the id is taken and not ``replace``; ``FileNotFoundError``
     if another consumer owns it, whatever ``replace`` says. The caller holds the id's clone lock."""
-    import torch
-
     s3_key = _clone_key(companion_id)
     if _owned_by_another(companion_id, owner):
         raise FileNotFoundError(f"Voice clone not found: {companion_id}")
-    if not replace and _s3_object_exists(s3_key):
+    if not replace and _clone_stored(s3_key):
         raise CloneExistsError(f"Voice clone {companion_id!r} already exists; send replace=true to overwrite")
 
-    # Re-serialised from the validated items, so the stored prompt.pt holds only what validation passed.
-    buf = io.BytesIO()
-    torch.save(items, buf)
-    prompt_bytes = buf.getvalue()
+    # Re-serialised from the validated items, so the stored prompt holds only what validation passed.
+    prompt_bytes = _prompt_to_safetensors(items)
 
     def _number(value, default):
         # json.loads takes Infinity (and NaN), which a JSON response can't carry: keep only finite counts.
@@ -2658,6 +3091,8 @@ def _store_imported_clone(
     # A lone surrogate (valid JSON, "\ud800") can't be encoded, so it would break every response naming the clone.
     src_name = src_name.encode("utf-8", "ignore").decode("utf-8").strip()[:200] if isinstance(src_name, str) else ""
     name = (name_override or "").strip() or src_name or companion_id
+    # name_override skipped the round-trip above, and so can companion_id: bound whichever name was chosen.
+    name = name.encode("utf-8", "ignore").decode("utf-8").strip()[:200] if isinstance(name, str) else ""
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -2695,10 +3130,12 @@ async def import_clone(
         return _upload_refused(exc)
     try:
         target, items, src_meta = await asyncio.to_thread(_parse_clone_archive, data, companion_id, voice_name)
-        async with _clone_lock(target):
-            return await asyncio.to_thread(
-                _store_imported_clone, target, items, src_meta, voice_name, replace, owner=consumer
-            )
+
+        def _import_checked() -> dict:
+            with _clone_lock(target):
+                return _store_imported_clone(target, items, src_meta, voice_name, replace, owner=consumer)
+
+        return await asyncio.to_thread(_import_checked)
     except CloneExistsError as exc:
         return JSONResponse(status_code=409, content={"error": str(exc)})
     except FileNotFoundError as exc:  # another consumer's clone
@@ -2732,9 +3169,7 @@ def _decode_clip(data: bytes):
     ``CLIP_MAX_SECONDS``): ``TooLarge`` past a cap, ``BadInput`` for anything else it refuses."""
     import numpy as np
 
-    clip = open_audio(
-        data, max_seconds=CLIP_MAX_SECONDS, allowed_rates=CLIP_RATES, max_bytes=CLIP_MAX_BYTES, mono=True
-    )
+    clip = open_audio(data, max_seconds=CLIP_MAX_SECONDS, allowed_rates=CLIP_RATES, max_bytes=CLIP_MAX_BYTES, mono=True)
     return np.ascontiguousarray(clip.samples, dtype=np.float32), clip.sample_rate
 
 
@@ -2841,7 +3276,7 @@ def _analyze_clips(blobs: list[bytes], names: list[str], base) -> dict:
 
     items: list[dict] = []
     embeddings: list = []
-    for data, name in zip(blobs, names):
+    for data, name in zip(blobs, names, strict=True):
         item: dict = {"name": name, "flags": []}
         try:
             wav, sr = _decode_clip(data)
@@ -2861,7 +3296,7 @@ def _analyze_clips(blobs: list[bytes], names: list[str], base) -> dict:
                 emb = _unit_vector(prompt[0].ref_spk_embedding)
             except RuntimeError as exc:
                 err = str(exc).lower()
-                if "out of memory" in err or "cuda" in err:
+                if "out of memory" in err:
                     raise  # the route answers 503
                 item["flags"].append(f"embed_failed:{str(exc)[:200]}")
             except Exception as exc:
@@ -2875,7 +3310,7 @@ def _analyze_clips(blobs: list[bytes], names: list[str], base) -> dict:
     if valid:
         centroid = np.mean(valid, axis=0)
         centroid = centroid / (np.linalg.norm(centroid) + 1e-9)
-    for item, emb in zip(items, embeddings):
+    for item, emb in zip(items, embeddings, strict=True):
         item["consistency"] = (
             round(float(np.dot(emb, centroid)), 3) if (emb is not None and centroid is not None) else None
         )
@@ -2923,15 +3358,17 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
     async with _mgr.use():
         base = _mgr.base_model
         if base is None:
-            return JSONResponse(status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"})
+            return JSONResponse(
+                status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"}
+            )
         try:
             return await _thread(_analyze_clips, blobs, names, base)
         except RuntimeError as exc:
             err = str(exc).lower()
-            if "out of memory" in err or "cuda" in err:
+            if "out of memory" in err:
                 gpu_info = _gpu_memory_info()
                 logger.error("tts_analyze_gpu_oom", error=str(exc), gpu=gpu_info)
-                return JSONResponse(status_code=503, content={"error": "GPU OOM", "gpu": gpu_info})
+                return JSONResponse(status_code=503, content={"error": "GPU OOM"})
             raise
 
 
@@ -3003,7 +3440,7 @@ async def _health_fields() -> dict:
     }
 
 
-async def _health_unready() -> Optional[dict]:
+async def _health_unready() -> dict | None:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     models load, the body Qwen has always sent then (not ServiceHealth)."""
     return {"status": "loading"} if _mgr.state == ModelState.LOADING else None
@@ -3067,7 +3504,7 @@ def _listen_host() -> str:
 _require_admin = admin_bearer(listen_host=_listen_host)
 
 
-def _free_vram_mb() -> Optional[int]:
+def _free_vram_mb() -> int | None:
     """Device-wide free VRAM, only when this process already holds a CUDA
     context: creating one just to answer /health would cost VRAM itself."""
     torch = sys.modules.get("torch")
@@ -3097,7 +3534,7 @@ def _resident_gpu() -> dict:
     }
 
 
-def _idle_s() -> Optional[float]:
+def _idle_s() -> float | None:
     """Seconds since work last finished; None while busy or never used."""
     last_used = _mgr._last_used
     if not last_used or _mgr._in_use:
@@ -3128,14 +3565,22 @@ async def admin_unload():
 
 class LoadRequest(BaseModel):
     # A directory name under TTS_CHECKPOINT_ROOT (may be nested: "forge/run-7"); null loads the stock models.
-    checkpoint: Optional[str] = Field(...)
+    checkpoint: str | None = Field(default=None)
 
 
 def _image() -> dict:
     """``/health``'s ``image``: the release and git revision baked in at build time (null for a local build), and the
     runtime libraries (_runtime). A container can't see its own image digest; whoever deployed it (compose, iris)
-    knows that. Blocking the first time: call it in a thread."""
-    return {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()}
+    knows that. Blocking the first time: call it in a thread.
+
+    An unlabelled build arrives as the empty string, not an absent variable: the image's ``ARG ECHO_VERSION=``
+    defaults to empty and ``ENV ECHO_VERSION=${ECHO_VERSION}`` sets it in the container. Whitening it to None here
+    keeps the contract ("null when unset, e.g. a local build") at the point /health reports it."""
+    return {
+        "version": ECHO_VERSION or None,
+        "revision": ECHO_REVISION or None,
+        "runtime": _runtime(),
+    }
 
 
 # What shapes the audio besides the weights and the code: two builds of one revision can install different

@@ -5,6 +5,7 @@ Torch and coqui-tts are faked per test (as in test_cpu_fallback.py); the manager
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import sys
@@ -15,6 +16,7 @@ import types
 import numpy as np
 import pytest
 import xtts_server as xs
+from argus_cortex import hashing as cortex_hashing
 from argus_cortex.hashing import sha256_hex
 from fastapi.testclient import TestClient
 
@@ -50,6 +52,9 @@ class _FakeXtts:
     @classmethod
     def init_from_config(cls, config):
         return cls()
+
+    def _load_checkpoint(self, model_path):
+        raise NotImplementedError
 
     def load_checkpoint(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
         if "broken" in str(checkpoint_dir):
@@ -103,16 +108,17 @@ def coqui(monkeypatch, tmp_path, torch_calls):
         "TTS.tts.configs": types.ModuleType("TTS.tts.configs"),
         "TTS.tts.configs.xtts_config": types.SimpleNamespace(XttsConfig=XttsConfig),
         "TTS.tts.models": types.ModuleType("TTS.tts.models"),
-        "TTS.tts.models.xtts": types.SimpleNamespace(Xtts=_FakeXtts),
+        "TTS.tts.models.xtts": types.SimpleNamespace(Xtts=_FakeXtts, _legacy_safe_globals=contextlib.nullcontext),
         "TTS.utils": types.ModuleType("TTS.utils"),
         "TTS.utils.manage": types.SimpleNamespace(ModelManager=ModelManager),
     }
+    mods["TTS.tts.models"].xtts = mods["TTS.tts.models.xtts"]
     for name, mod in mods.items():
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setattr(xs, "CHECKPOINT_ROOT", str(root))
     monkeypatch.setattr(xs, "DEVICE", "cpu")
     _FakeXtts.loads = []
-    xs._hash_cache.clear()
+    cortex_hashing.clear_cache()
     return types.SimpleNamespace(stock=stock, root=root)
 
 
@@ -513,6 +519,8 @@ def test_a_stream_leaves_the_gate_when_it_ends(speaking, torch_calls):
 
 def test_a_stream_whose_client_left_while_it_waited_generates_nothing(speaking, mgr, torch_calls):
     class Gone:
+        headers: dict = {}
+
         async def is_disconnected(self):
             return True
 
@@ -662,6 +670,55 @@ DOC_FILES = [
 DOC_FINGERPRINT = "311b8ed7abed4ae45274fedccda241ff6d0a129db13ea34b25b9fe0431de2649"
 
 
+def test_load_refuses_checkpoint_files_that_change_while_they_are_read(mgr, coqui, monkeypatch):
+    real = _FakeXtts.load_checkpoint
+
+    def swap(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
+        real(self, config, checkpoint_dir=checkpoint_dir, checkpoint_path=checkpoint_path, use_deepspeed=use_deepspeed)
+        path = checkpoint_path or (str(checkpoint_dir) + "/model.pth")
+        with open(path, "wb") as fh:
+            fh.write(b"replaced after the load read the original bytes")
+
+    monkeypatch.setattr(_FakeXtts, "load_checkpoint", swap)
+    with pytest.raises(RuntimeError, match="changed while"):
+        mgr._load_to_cpu()
+    assert mgr.weights == {"checkpoint": None, "fingerprint": None, "files": None}
+
+
+def test_a_load_does_not_rewrite_a_legacy_model_file(mgr, coqui, monkeypatch):
+    """coqui-tts's own reader saves a legacy model.pth (the stock one) back over itself on the first load, which
+    failed that load and left the container on weights other than the pinned ones."""
+    original = (coqui.stock / "model.pth").read_bytes()
+    allowed = []
+
+    def coqui_reader(self, model_path):  # what coqui-tts 0.28 does with a legacy file
+        if not allowed:
+            with open(model_path, "wb") as fh:
+                fh.write(b"converted")
+        return {"gpt.weight": 1}
+
+    def load_checkpoint(self, config, checkpoint_dir=None, checkpoint_path=None, use_deepspeed=False):
+        self.state = self._load_checkpoint(checkpoint_path or f"{checkpoint_dir}/model.pth")
+
+    @contextlib.contextmanager
+    def legacy_safe_globals():
+        allowed.append(True)
+        yield
+        allowed.pop()
+
+    monkeypatch.setattr(_FakeXtts, "_load_checkpoint", coqui_reader)
+    monkeypatch.setattr(_FakeXtts, "load_checkpoint", load_checkpoint)
+    monkeypatch.setattr(sys.modules["TTS.tts.models.xtts"], "_legacy_safe_globals", legacy_safe_globals)
+
+    mgr._load_to_cpu()
+
+    assert (coqui.stock / "model.pth").read_bytes() == original
+    assert mgr._model.state == {"gpt.weight": 1}
+    assert allowed == []  # only for the read
+    files = {f["name"]: f["sha256"] for f in mgr.weights["files"]}
+    assert files["model.pth"] == hashlib.sha256(original).hexdigest()
+
+
 def test_fingerprint_matches_the_documented_example():
     assert xs._fingerprint(DOC_FILES) == DOC_FINGERPRINT
     by_hand = (
@@ -693,6 +750,7 @@ def test_responses_carry_the_weights_their_lease_held(client, coqui, mgr, torch_
     r = client.post("/synthesise/stream", json={"text": "hi", "speaker": "A"})
     assert r.status_code == 200, r.text
     assert r.headers["x-echo-checkpoint"] == "forge/run%207"  # percent-encoded
+    assert r.headers["x-echo-watermark"] == "none"
     assert r.headers["x-echo-weights"] == weights["fingerprint"]
 
 
@@ -760,13 +818,3 @@ def test_evict_and_promote_keep_the_weights_and_an_idle_reload_rehashes_to_the_s
         assert mgr.weights == loaded  # ... to the same fingerprint
 
     asyncio.run(run())
-
-
-def test_hash_cache_is_bounded(monkeypatch, tmp_path):
-    monkeypatch.setattr(xs, "_HASH_CACHE_MAX", 3, raising=False)
-    xs._hash_cache.clear()
-    for i in range(6):
-        f = tmp_path / f"f{i}.bin"
-        f.write_bytes(bytes([i]))
-        xs._sha256(f)
-    assert len(xs._hash_cache) == 3

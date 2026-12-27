@@ -7,19 +7,12 @@ changed or replaced upstream artifact is not baked in.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sys
 from pathlib import Path
 
+from argus_cortex.hashing import sha256_file
+
 REQUIRED = ("config.json", "model.pth", "vocab.json", "speakers_xtts.pth")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def parse_manifest(text: str) -> dict[str, str]:
@@ -30,11 +23,13 @@ def parse_manifest(text: str) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) != 2 or len(parts[0]) != 64 or any(c not in "0123456789abcdef" for c in parts[0]):
+        if len(parts) != 2 or len(parts[0]) != 64 or any(c not in "0123456789abcdefABCDEF" for c in parts[0]):
             raise ValueError(f"manifest line {lineno} is not '<sha256> <filename>': {raw!r}")
-        digest, name = parts
+        digest, name = parts[0].lower(), parts[1]
         if name != Path(name).name or name.startswith("."):
             raise ValueError(f"manifest line {lineno} names a path, not a file: {name}")
+        if name in pinned:
+            raise ValueError(f"manifest line {lineno} repeats {name}")
         pinned[name] = digest
     missing = [name for name in REQUIRED if name not in pinned]
     if missing:
@@ -43,7 +38,13 @@ def parse_manifest(text: str) -> dict[str, str]:
 
 
 def verify(root: Path, pinned: dict[str, str]) -> list[str]:
-    """Errors for files under *root* whose bytes are not the pinned digest. Empty means they match."""
+    """Errors for files under *root* whose bytes are not the pinned digest. Empty means they match.
+
+    A pin set that leaves out a required file checks too little to mean "match", so it is an error here as it is
+    in parse_manifest: a caller that builds *pinned* some other way can't get an empty answer from an empty pin."""
+    missing = [name for name in REQUIRED if name not in pinned]
+    if missing:
+        return [f"{name}: not pinned" for name in missing]
     errors = []
     for name, digest in sorted(pinned.items()):
         matches = [path for path in root.rglob(name) if path.is_file()]
@@ -54,8 +55,9 @@ def verify(root: Path, pinned: dict[str, str]) -> list[str]:
             errors.append(f"{name}: found {len(matches)} times under {root}")
             continue
         actual = sha256_file(matches[0])
-        if actual != digest:
-            errors.append(f"{name}: sha256 {actual} != pinned {digest}")
+        expected = digest.strip().lower()
+        if actual.strip().lower() != expected:
+            errors.append(f"{name}: sha256 {actual} != pinned {expected}")
     return errors
 
 

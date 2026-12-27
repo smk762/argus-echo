@@ -2,6 +2,7 @@
 echo capabilities served, and keeps every field it had before ServiceHealth. The 503s are Miso's own bodies.
 No model loads: the lifespan does not run without `with TestClient(...)`."""
 
+import sys
 import unittest
 from unittest import mock
 
@@ -80,6 +81,21 @@ class HealthTest(unittest.TestCase):
         expected = {"python", "torch", "cuda", "cudnn", "moshi", "transformers", "torchaudio", "numpy"}
         self.assertEqual(set(runtime), expected)
         self.assertTrue(runtime["python"])
+
+    def test_gpu_memory_info_uses_the_current_device(self):
+        cuda = mock.Mock()
+        cuda.is_available.return_value = True
+        cuda.current_device.return_value = 1
+        cuda.memory_allocated.return_value = 2 * 1024**2
+        cuda.memory_reserved.return_value = 3 * 1024**2
+        cuda.get_device_properties.return_value = mock.Mock(total_memory=4 * 1024**2)
+        fake_torch = mock.Mock(cuda=cuda)
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            info = srv._gpu_memory_info()
+        self.assertEqual(info, {"allocated_mb": 2.0, "reserved_mb": 3.0, "total_mb": 4.0})
+        cuda.memory_allocated.assert_called_with(1)
+        cuda.memory_reserved.assert_called_with(1)
+        cuda.get_device_properties.assert_called_with(1)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,13 @@ class SamplingParamsTest(unittest.TestCase):
         self.assertEqual(temperature, srv._coerce_temperature(srv.TEMPERATURE))
         self.assertEqual(topk, srv._coerce_topk(srv.TOPK))
 
+    def test_non_object_meta_is_ignored(self):
+        req = srv.SynthesiseRequest(text="hello")
+        for meta in (["temperature", 0.2], "hot", 3):
+            temperature, topk = srv._sampling_params(req, meta)
+            self.assertEqual(temperature, srv._coerce_temperature(srv.TEMPERATURE), meta)
+            self.assertEqual(topk, srv._coerce_topk(srv.TOPK), meta)
+
     def test_string_form_fields_coerce(self):
         req = srv.SynthesiseRequest(text="hello", temperature="0.4", topk="40")
         self.assertEqual(req.temperature, 0.4)
@@ -124,6 +131,21 @@ class SamplingParamsTest(unittest.TestCase):
         self.assertEqual(temperature, 0.4)
         self.assertEqual(topk, 30)
 
+    def test_resolve_context_refuses_a_fractional_clone_speaker(self):
+        import torch
+
+        prompt = {
+            "ref_audio": torch.zeros(8),
+            "ref_text": "reference",
+            "speaker": 3.7,
+        }
+        req = srv.SynthesiseRequest(text="hello", voice_clone_id="inara")
+        with mock.patch.object(srv, "_load_clone", return_value=prompt), mock.patch.object(
+            srv, "_load_clone_meta", return_value={}
+        ):
+            with self.assertRaisesRegex(ValueError, "prompt speaker must be an integer"):
+                srv._resolve_context(req)
+
     def test_generate_paths_forward_resolved_sampling(self):
         gen = _Generator()
         req = srv.SynthesiseRequest(text="hello", temperature=0.4, topk=15)
@@ -170,6 +192,33 @@ class SamplingParamsTest(unittest.TestCase):
         for bad in (-1, 2**32, 1.5):
             with self.assertRaises(ValidationError):
                 srv.SynthesiseRequest(text="hi", seed=bad)
+
+    def test_synthesise_returns_json_error_on_encode_or_storage_failure(self):
+        import contextlib
+        from fastapi.testclient import TestClient
+
+        @contextlib.asynccontextmanager
+        async def _fake_hold():
+            yield
+
+        client = TestClient(srv.app, raise_server_exceptions=False)
+        audio = np.zeros(240, dtype=np.float32)
+        with (
+            mock.patch.object(srv._mgr, "hold", _fake_hold),
+            mock.patch.object(srv._mgr, "ensure_ready", mock.AsyncMock()),
+            mock.patch.object(srv._mgr, "_generator", _Generator()),
+            mock.patch.object(srv, "_resolve_context", return_value=(0, [], {})),
+            mock.patch.object(srv, "_generate_audio", return_value=audio),
+        ):
+            with mock.patch("soundfile.write", side_effect=RuntimeError("encode boom")):
+                r = client.post("/synthesise", json={"text": "hello"})
+            self.assertEqual(r.status_code, 500, r.text)
+            self.assertIn("encode", r.json()["error"].lower())
+
+            with mock.patch.object(srv._storage, "put", side_effect=OSError("disk full")):
+                r = client.post("/synthesise", json={"text": "hello"})
+            self.assertEqual(r.status_code, 503, r.text)
+            self.assertIn("store", r.json()["error"].lower())
 
 
 if __name__ == "__main__":

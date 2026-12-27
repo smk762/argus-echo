@@ -68,7 +68,10 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       the env mapping, `ARGUS_GPU_BROKER_URL`/`ARGUS_GPU_BROKER_TOKEN`,
       the `gpu-tenant.yaml` mount at `/app/gpu-tenant.yaml`, the shared `*health` healthcheck and `*gpu` blocks.
       Pass `ARGUS_ADMIN_TOKEN` through with no value (`VAR:`), never `${VAR:-}`:
-      an unset host variable must stay unset so the suite file can fill it. Add the engine to `.env.example`.
+      an unset host variable must stay unset so the suite file can fill it. Declare the engine's host variables in
+      `src/argus_echo/settings.py`, which generates `.env.example` (`tests/test_settings.py` compares it with compose).
+- [ ] **`declared.py`** beside the server, with the access settings it reads (copy whisper's, or xtts's for a TTS
+      engine), copied into the image. Name the engine's own new variables `ARGUS_ECHO_<ENGINE>_<NAME>` there too.
 - [ ] **Broker registration**: the lifespan wraps its body in
       `async with aregistered(coordinator_from_env()):` (`argus_cortex.gpu`, with cortex's `[remote,yaml]` extras),
       and a `test_broker_registration` like whisper's.

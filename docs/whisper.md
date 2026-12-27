@@ -59,6 +59,12 @@ CTranslate2 keeps its CUDA context until the process exits; `gpu-tenant.yaml` de
 CTranslate2's caching allocator at 200 MiB of cached blocks (`CT2_CUDA_CACHING_ALLOCATOR_CONFIG=4,3,12,209715200`),
 and transcriptions run one at a time, so the footprint stays at the working set of one request.
 
+## Retention
+
+Nothing is stored. Audio and transcripts live in memory for the request and are dropped when it ends. MP4/M4A/MOV
+decode writes a private temporary file that is deleted afterwards ([api.md](api.md#speech-to-text)). There is no
+setting that keeps a clip or a transcript.
+
 | Variable | Default | |
 | --- | --- | --- |
 | `STT_DEVICE` | `cuda` | `cpu` runs int8 on the CPU |

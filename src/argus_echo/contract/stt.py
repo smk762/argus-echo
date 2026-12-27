@@ -12,6 +12,9 @@ The Whisper engine (``engines/whisper/``) serves it. The full reference, with ev
 - ``POST /transcriptions`` transcribes from a URL or base64 (imported from agent-composer's whisper sidecar): a
   :class:`TranscriptionsRequest` (``audio_url`` fetched by the engine under an SSRF policy, or ``audio_base64``)
   answered by a :class:`TranscriptionsResult`.
+
+The engine stores neither the audio nor the transcript. MP4/M4A decode may write a private temporary file that is
+deleted afterwards; see ``docs/api.md``.
 """
 
 from __future__ import annotations

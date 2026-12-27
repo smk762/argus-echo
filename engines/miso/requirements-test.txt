@@ -2,7 +2,7 @@
 # (pyproject.toml / uv.lock). The Dockerfile installs the server packages itself; CI
 # (engines.yml) and ai-code-auditor's validate_patch install this file for the tests.
 #
-# Versions match server-constraints.txt (the image). uv.lock pins argus-cortex 0.22.0,
+# Versions match server-constraints.txt (the image). uv.lock pins argus-cortex 0.23.0,
 # whose logger factory is get_logger(name). An unpinned structlog resolved a release
 # that calls that factory with 3 positional arguments and 1 keyword-only argument, so
 # every request died with TypeError before a handler ran. fastapi and opentelemetry-api
@@ -13,6 +13,8 @@
 # (get_logger() signature mismatch, TypeError in every route test).
 -c server-constraints.txt
 setuptools
+# CI and validate_patch install this file, not uv.lock. Pin the cortex the logger contract names.
+argus-cortex[server,remote,yaml]==0.23.0
 # fastapi and opentelemetry-api are pinned to the versions the Miso image ships (server-constraints.txt). Unpinned,
 # a fresh resolve pairs a newer fastapi with an older opentelemetry-api and TestClient fails in fastapi's telemetry
 # (get_logger() takes 1 positional argument), as on CI run 48849529140.
@@ -25,7 +27,10 @@ boto3==1.44.9
 silero-vad==6.2.3
 pyloudnorm==0.2.0
 noisereduce==3.0.3
-soundfile
-httpx
-pytest
-hypothesis
+# TestClient needs httpx; an unpinned resolve can pick a release that fastapi/starlette reject, the same
+# class of CI break the pins above already cover. soundfile matches uv.lock. pytest and hypothesis are
+# test-only, so they are pinned here rather than in server-constraints.txt.
+soundfile==0.13.1
+httpx==0.28.1
+pytest==9.2.0
+hypothesis==6.173.4

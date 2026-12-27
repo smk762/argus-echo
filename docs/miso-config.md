@@ -11,19 +11,30 @@ unless the name ends in `_MS`.
 | --- | --- | --- |
 | `MISO_MODEL` | `MisoLabs/MisoTTS` | Hugging Face repo id or local path passed to `load_miso_8b` |
 | `MISO_DEVICE` | `cuda` | `cuda` (or `cuda:N`) or `cpu` |
-| `MISO_PORT` | `8034` | Listen port when started with `python miso_server.py`. Also used in the fallback `audio_url` |
+| `MISO_PORT` | `8034` standalone, `8140` under compose (see below) | Standalone: listen port when started with `python miso_server.py`, also used in the fallback `audio_url`. Under compose: the host port published for the container's `8031`. The container itself sets `MISO_PORT=8031`, so a fallback `audio_url` built inside the container names `8031`, not the published host port; compose sets `MISO_PUBLIC_URL` so clients get `http://localhost:<published>` |
 | `MISO_PRELOAD` | `0` | `1` loads the model at startup; otherwise the first request loads it |
+
+`MISO_PORT` means two different things by mode, so the defaults differ:
+
+| Mode | Listens on | `MISO_PORT` default | Clients reach Miso at |
+| --- | --- | --- | --- |
+| Standalone (`python miso_server.py`) | `MISO_PORT` | `8034` | `http://<host>:8034` |
+| Docker Compose | `8031` in the container, always | `8140` (host side) | `http://<host>:8140`; on the compose network, `http://miso:8031` |
 
 Under Docker Compose the container always listens on `8031`. `compose.yaml`
 publishes it as `${ECHO_BIND:-127.0.0.1}:${MISO_PORT:-8140}`, so on the host
 `MISO_PORT` is the published port and `ECHO_BIND` the address it listens on. Because the server cannot see the
-published address, set `MISO_PUBLIC_URL` (see [Storage](#storage)).
+published address, set `MISO_PUBLIC_URL` (see [Storage](#storage)). For the same reason the
+`ARGUS_ADMIN_INSECURE` opt-out (see [Admin](#admin)) cannot check `ECHO_BIND`: it reads `ARGUS_PUBLISHED_BIND`
+instead, which compose never sets and which describes a server started by hand. So the opt-out never applies
+under compose, whatever `ECHO_BIND` is: set `ARGUS_ADMIN_TOKEN` there.
 
 [engines/miso/generator.py](../engines/miso/generator.py) reads a few more:
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `MISO_TTS_TOKENIZER` | `unsloth/Llama-3.2-1B` | Hugging Face repo for the Llama 3.2 text tokenizer. The default is an ungated mirror; `meta-llama/Llama-3.2-1B` works if you have access |
+| `MISO_TTS_TOKENIZER_REVISION` | `9535bd9b1d1dea6acafbdc4813b728796aeb28da` | Hub commit for the default tokenizer. Override together with `MISO_TTS_TOKENIZER` when you point at another repo |
 | `HF_HUB_ETAG_TIMEOUT`, `HF_HUB_DOWNLOAD_TIMEOUT` | `60` | Hugging Face Hub timeouts; set only if not already set |
 
 The Hugging Face library's own variables (`HF_TOKEN`, `HF_HOME`) apply as usual.
@@ -84,7 +95,7 @@ on for the full 30 s.
 | `MISO_MAX_ARCHIVE_MB` | `64` | Largest zip `/clones/import` accepts; a larger one is `413` |
 | `MISO_MAX_CLIPS` | `10` | Most clips one `/clone-voice` or `/analyze-clips` request takes; more is `422`. The whole upload body is capped at `MISO_MAX_CLIPS` × `MISO_MAX_CLIP_MB` (or `MISO_MAX_ARCHIVE_MB` for `/clones/import`) plus 1 MB, and is refused with `413` before it is written to disk |
 | `MISO_PREPROCESS` | `1` | `1` trims silence and non-speech from each clip with VAD. `0` skips the trim; the high-pass, length cap and loudness normalisation always run |
-| `MISO_STT_URL` | empty | Echo's speech-to-text engine (the whisper engine, e.g. `http://whisper:8031`). `/clone-voice` with an empty `reference_text` sends each clip to its `POST /transcribe`; a failure refuses the clone (`502`/`503`/`504`). Resolved as an argus-cortex peer: this variable, then `MISO_WHISPER_URL` (the old name), then the suite-wide `ARGUS_WHISPER_URL` (environment or the suite file); an empty one falls through to the next. None set: such clones have no transcript and clone quality drops. `off` keeps it off whatever the suite sets. A value that is not an absolute `http(s)` URL stops the server at startup, naming the variable. Env only, never a request field |
+| `MISO_STT_URL` | empty | Echo's speech-to-text engine (the whisper engine, e.g. `http://whisper:8031`). `/clone-voice` with an empty `reference_text` sends each clip to its `POST /transcribe` only when this is set (or the old name `MISO_WHISPER_URL` is); a failure refuses the clone (`502`/`503`/`504`). An empty value does not fall through to the suite-wide `ARGUS_WHISPER_URL`: that would upload reference clips without an explicit opt-in. None set: such clones have no transcript and clone quality drops. `off` keeps it off. `/health` reports `stt_enabled`, `stt_source` and `stt_suite_whisper_ignored`. A value that is not an absolute `http(s)` URL stops the server at startup, naming the variable. Env only, never a request field |
 | `MISO_STT_TIMEOUT_S` | `60` | Timeout for each clip's transcription request |
 | `MISO_ANALYZE_THRESHOLD` | `60` | `/analyze-clips` score at or above which a clip is `recommended` |
 
@@ -93,8 +104,8 @@ on for the full 30 s.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
-| `UVICORN_HOST` | `0.0.0.0` | The address the server listens on |
-| `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. Never in a container |
+| `UVICORN_HOST` | `0.0.0.0` in the image | The address the server listens on. Unset (a server started by hand, `run_server.sh`), it is `127.0.0.1`: set it to serve other machines, only on a network you trust, since synthesis is unauthenticated |
+| `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. `ARGUS_PUBLISHED_BIND` is argus-cortex's name for the address you publish a hand-started server on; it is not compose's `ECHO_BIND`, which the guard never reads. Compose passes neither variable and the container listens on every interface, so the opt-out never applies in a container, whatever `ECHO_BIND` is |
 
 ## Idle lifecycle
 
@@ -112,8 +123,11 @@ The next request reloads (or promotes) it, which adds the load time to that requ
 | `MISO_KEEP_ALIVE_CPU` | `0` | Idle seconds parked on CPU before unloading. `0` = skip the CPU stage (the 8B model holds about 17 GB of RAM on CPU). `-1` = stay on CPU for ever |
 | `MISO_OOM_RETRY_AFTER_S` | `30` | `Retry-After` on a 503 caused by a CUDA OOM. A failed load keeps no partial copy in memory, so a retry starts clean |
 
-With `MISO_DEVICE=cpu` the model is always on CPU, and its idle time before
-unloading is the two values added together.
+With `MISO_DEVICE=cpu` the model is always on CPU. If either keep-alive is `-1`,
+or any other negative value, it never unloads: a negative value is never added to
+the other. With both at `0` or more its idle time before unloading is the two
+values added together, so `MISO_KEEP_ALIVE_CPU=0` unloads it `MISO_KEEP_ALIVE_GPU`
+seconds after the last request, with no separate CPU stage.
 
 ## GPU lock and watchdog
 
@@ -136,7 +150,7 @@ One generation holds the GPU at a time.
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
 | `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
-| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>`. If both are empty the server uses the IP its hostname resolves to |
+| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty, a server bound to a specific address uses that address; a wildcard bind uses the IP its hostname resolves to, unless that IP is loopback (Debian's `127.0.1.1`), in which case it falls back to `127.0.0.1` |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
 default to a MinIO on `localhost`, which suits a quick local test only. The
@@ -149,8 +163,32 @@ credentials have no default: the server refuses to start without both.
 | `S3_ACCESS_KEY_ID` | none, required | Access key. Use a key scoped to the bucket, not the store's root account |
 | `S3_SECRET_ACCESS_KEY` | none, required | Secret key |
 | `S3_BUCKET_NAME` | `voice` | Bucket (must exist) |
-| `S3_PUBLIC_URL` | `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` | Public base for returned URLs: `<S3_PUBLIC_URL>/<key>`. The objects must be readable there. Set it when clients reach the store by another address than the engine does. Must be an http(s) URL, or the engine refuses to start |
+| `S3_PUBLIC_URL` | `<S3_ENDPOINT_URL>/<S3_BUCKET_NAME>` | Public base for returned `audio_url`s: `<S3_PUBLIC_URL>/<key>`. Only `generated/voice/` must be readable there; keep `voice_clones/` private (see below). Set it when clients reach the store by another address than the engine does. Must be an http(s) URL, or the engine refuses to start |
 
 Both backends use the same keys: `generated/voice/<uuid>.wav` for synthesis
-output and `voice_clones/<companion_id>/{prompt.pt,meta.json}` for clones.
+output and `voice_clones/<companion_id>/{prompt.safetensors,meta.json}` for clones.
 Generated WAVs are never deleted by the server.
+
+Make only `generated/voice/` public. Clone objects are a speaker's voice identity
+(the prompt holds the reference audio and transcript) and must never be readable without auth: the
+engine never puts them in a URL and serves them only through the authenticated
+`/clones/{id}/download`, so give anonymous readers no access to `voice_clones/`. A bucket
+policy that does this (MinIO and AWS S3 alike; replace `voice` with `S3_BUCKET_NAME`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"AWS": ["*"]},
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::voice/generated/voice/*"]
+    }
+  ]
+}
+```
+
+With MinIO's client: `mc anonymous set download <alias>/voice/generated/voice`. Never
+`mc anonymous set download <alias>/voice` (the whole bucket), and never put clones behind
+`S3_PUBLIC_URL`.

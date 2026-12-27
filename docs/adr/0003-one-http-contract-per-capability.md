@@ -21,7 +21,7 @@ Without a way for an engine to say what it serves, a client or `check` would sen
 ## Decision drivers
 
 - New kinds of engine (STT, duplex) belong in echo rather than in new repos (#9).
-- `check` must not send TTS requests to an engine that doesn't serve TTS (#2, "Done when").
+- `check` must not send TTS requests to an engine that says it doesn't serve TTS (#2, "Done when").
 - The change had to land on the TTS engines alone first, with no behaviour change (#2).
 
 ## Considered options
@@ -37,8 +37,11 @@ Without a way for an engine to say what it serves, a client or `check` would sen
   SynthesiseRequest` still works (#14).
 - Every engine's `/health` carries `capabilities`: `["tts"]` on Miso, XTTS, Qwen (#15) and Grok (#68), `["stt"]` on
   Whisper (#14). Each engine's `test_health` validates it (#15; `INVARIANTS.md`).
-- `argus-echo check` runs only the suites `capabilities` names. An engine that names none is treated as `tts`, a
-  fallback kept for third-party engines (#14, #15).
+- `argus-echo check` runs only the suites `capabilities` names. For an engine that names none, `check`
+  falls back to the `tts` suite, kept for third-party engines and engines from before this scheme (#14, #15). A
+  missing key, an empty list, a value that isn't a list of strings and an unreadable `/health` all fall back, and a
+  `capabilities` line in the report names which it was. Kept on review (2026-12-24), on condition that `check` says
+  it is a fallback; `tests/test_check.py::test_an_engine_that_names_no_capabilities_is_reported_as_a_fallback`.
   `tests/test_stt.py::test_an_stt_engine_gets_no_tts_checks_and_a_read_only_check_loads_nothing` enforces that an
   STT-only engine gets no TTS checks (#14).
 - A change to a contract changes every engine of that capability, and `docs/api.md` says which engines differ
@@ -49,6 +52,8 @@ Without a way for an engine to say what it serves, a client or `check` would sen
 - Good: Whisper (#14) and Grok (#68) joined without changing how clients reach the TTS engines; clients switch engine by
   URL (#67).
 - Good: `check` can run against any engine without loading a model it shouldn't.
+- Bad: an STT or duplex engine that names no capabilities gets TTS requests from `check`. Its report says the suite
+  was a guess. Without `--speak` those are only `GET /clones`, plus `GET /speakers` if the model is loaded.
 - Bad: every engine of a capability must change together when its contract changes.
 - Gap: the `duplex` contract doesn't exist yet; it arrives with Haru (#3).
 

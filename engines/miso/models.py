@@ -83,18 +83,37 @@ def _multinomial_sample_one_no_sync(probs):  # Does multinomial sampling without
     return torch.argmax(probs / q, dim=-1, keepdim=True).to(dtype=torch.int)
 
 
+# `if not torch.isfinite(logits).all()` turns a device scalar into a Python bool and
+# drains the CUDA stream. That runs once per codebook token inside the sampler, which
+# undoes _multinomial_sample_one_no_sync. Opt in only while debugging fp16 overflow.
+_CHECK_FINITE_LOGITS = False
+
+
 def sample_topk(logits: torch.Tensor, topk: int, temperature: float):
+    # Dividing by 0 gives inf and NaN, and a negative temperature inverts the distribution. The server clamps
+    # temperature to MISO's minimum; this is for any other caller. A Python comparison: no device sync.
+    if not temperature > 0:
+        raise ValueError(f"temperature must be greater than 0; got {temperature!r}")
+
     logits = logits / temperature
 
-    # torch.topk raises outside 1..vocab (0 and negative also disable filtering).
-    # Clamp rather than crash when a caller names a k past the codebook size.
-    vocab = logits.size(-1)
-    k = min(vocab, max(1, int(topk)))
+    # NaN/Inf (fp16 overflow) compare false, so they survive the top-k mask and
+    # log_softmax returns NaN probabilities. Checked after the division, which can
+    # itself overflow fp16 at a small temperature. The guard syncs the device, so it
+    # stays off the per-token path unless _CHECK_FINITE_LOGITS is set.
+    if _CHECK_FINITE_LOGITS and not torch.isfinite(logits).all():
+        raise RuntimeError("sample_topk received non-finite logits")
 
-    filter_value: float = -float("Inf")
-    indices_to_remove = logits < torch.topk(logits, k)[0][..., -1, None]
-    scores_processed = logits.masked_fill(indices_to_remove, filter_value)
-    scores_processed = torch.nn.functional.log_softmax(scores_processed, dim=-1)
+    # torch.topk raises outside 1..vocab. 0 and negative disable filtering;
+    # a k past the codebook size is clamped rather than crashing.
+    vocab = logits.size(-1)
+    k = int(topk)
+    if k > 0:
+        k = min(vocab, k)
+        filter_value: float = -float("Inf")
+        indices_to_remove = logits < torch.topk(logits, k)[0][..., -1, None]
+        logits = logits.masked_fill(indices_to_remove, filter_value)
+    scores_processed = torch.nn.functional.log_softmax(logits, dim=-1)
     probs = torch.nn.functional.softmax(scores_processed, dim=-1)
 
     sample_token = _multinomial_sample_one_no_sync(probs)

@@ -9,7 +9,9 @@ import io
 import itertools
 import json
 import os
+import sys
 import threading
+import types
 
 import numpy as np
 import pytest
@@ -18,66 +20,6 @@ import pytest
 # torch, CI never ran it, and neither did the validator that checks a fix's repro test.
 import torch
 import xtts_server as xs
-
-
-# ── 59b9e3a46b: torch.load(weights_only=True) + structure validation ─────────
-
-
-class _Evil:
-    def __reduce__(self):
-        return (os.system, ("touch /tmp/xtts_pwned_marker",))
-
-
-def _saved(obj) -> bytes:
-    buf = io.BytesIO()
-    torch.save(obj, buf)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- writes the test's inputs, the attack payload among them; the tests prove the weights_only loader refuses it
-    return buf.getvalue()
-
-
-def test_load_prompt_accepts_clone_format():
-    prompt = {"gpt_cond_latent": torch.randn(1, 32, 1024), "speaker_embedding": torch.randn(1, 512, 1)}
-    out = xs._load_prompt(_saved(prompt))
-    assert set(out) == {"gpt_cond_latent", "speaker_embedding"}
-    assert torch.equal(out["gpt_cond_latent"], prompt["gpt_cond_latent"])
-
-
-def test_load_prompt_refuses_pickle_payload():
-    marker = "/tmp/xtts_pwned_marker"
-    if os.path.exists(marker):
-        os.unlink(marker)
-    blob = _saved({"gpt_cond_latent": _Evil(), "speaker_embedding": torch.zeros(1)})
-    with pytest.raises(ValueError):
-        xs._load_prompt(blob)
-    assert not os.path.exists(marker)
-
-
-@pytest.mark.parametrize(
-    "obj",
-    [
-        [torch.zeros(1), torch.zeros(1)],
-        {"gpt_cond_latent": torch.zeros(1)},
-        {"gpt_cond_latent": torch.zeros(1), "speaker_embedding": "nope"},
-        {"gpt_cond_latent": torch.zeros(1, dtype=torch.long), "speaker_embedding": torch.zeros(1)},
-        {"gpt_cond_latent": torch.zeros(0), "speaker_embedding": torch.zeros(1)},
-    ],
-)
-def test_load_prompt_rejects_bad_structure(obj):
-    with pytest.raises(ValueError):
-        xs._load_prompt(_saved(obj))
-
-
-def test_get_clone_latents_uses_safe_loader(monkeypatch):
-    blob = _saved({"gpt_cond_latent": _Evil(), "speaker_embedding": torch.zeros(1)})
-
-    class S3:
-        def download_fileobj(self, bucket, key, buf):
-            buf.write(blob)
-
-    monkeypatch.setattr(xs, "_get_s3_client", lambda: S3())
-    xs._clone_cache.clear()
-    with pytest.raises(ValueError, match="not a valid XTTS clone"):
-        xs._get_clone_latents("voice_clones/x/prompt.pt")
-    assert "voice_clones/x/prompt.pt" not in xs._clone_cache
 
 
 # ── fake model / manager wiring ───────────────────────────────────────────────
@@ -262,7 +204,7 @@ def test_force_unload_ignores_leases(mgr):
 
 def _install(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (torch.zeros(1), torch.zeros(1)))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (torch.zeros(1), torch.zeros(1)))
 
 
 def test_stream_slow_consumer_gets_every_chunk(monkeypatch, mgr):
@@ -342,7 +284,7 @@ def test_stream_releases_lease_when_loop_closed(monkeypatch, mgr):
 def test_stream_bad_clone_is_422_and_releases(monkeypatch, mgr):
     monkeypatch.setattr(xs, "_mgr", mgr)
 
-    def bad(req):
+    def bad(req, consumer=None):
         raise ValueError("Voice clone not found: x")
 
     monkeypatch.setattr(xs, "_resolve_latents", bad)
@@ -521,6 +463,109 @@ def test_cancelled_promote_still_lands_on_gpu(real_mgr, monkeypatch):
     asyncio.run(run())
 
 
+class _StuckModel:
+    """Fails part-way through every move to the CPU; ``.to()`` runs out of GPU memory."""
+
+    def cpu(self):
+        raise RuntimeError("host out of memory")
+
+    def to(self, device):
+        raise RuntimeError("CUDA out of memory")
+
+
+def _fail_moves(m, monkeypatch, state):
+    monkeypatch.setattr(xs, "_release_cuda_cache", lambda: None)
+    monkeypatch.setattr(m, "_move_to_device", types.MethodType(xs.XTTSModelManager._move_to_device, m))
+    m._model, m._state = _StuckModel(), state
+
+
+def test_a_demote_that_fails_part_way_drops_the_model(real_mgr, monkeypatch):
+    # The weights may be on both devices. With the state left at gpu, the next request would run on them.
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.GPU)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="host out of memory"):
+            await m.demote_to_cpu()
+        assert m.state == xs.ModelState.ERROR and m.model is None
+        assert "host out of memory" in m._error
+        # The next request loads a fresh model instead of using the split one.
+        monkeypatch.setattr(m, "_move_to_device", lambda device: None)
+        monkeypatch.setattr(m, "_load_to_cpu", lambda: setattr(m, "_model", m.fake))
+        async with m.lease():
+            assert m.model is m.fake and m.state == xs.ModelState.GPU
+
+    asyncio.run(run())
+
+
+def test_a_promotion_that_cannot_be_undone_drops_the_model(real_mgr, monkeypatch):
+    # Out of memory on the GPU, then the move back fails too: "cpu" would be as wrong as "gpu".
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.CPU)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="host out of memory"):
+            await m.acquire()
+        assert m.state == xs.ModelState.ERROR and m.model is None and m.active == 0
+
+    asyncio.run(run())
+
+
+class _DeadGpuModel:
+    def __init__(self, cpu_works=False):
+        self.cpu_works = cpu_works
+
+    def cpu(self):
+        if not self.cpu_works:
+            raise RuntimeError("CUDA error: device-side assert triggered")
+
+    def to(self, device):
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    def modules(self):
+        return iter(())
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_a_demote_on_a_dead_gpu_asks_for_a_restart(real_mgr, monkeypatch, release_fails):
+    # Freeing the cache can fail on the same dead GPU: the state must be error all the same, or nothing reloads and
+    # /health goes on saying ok.
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.GPU)
+    m._model = _DeadGpuModel()
+    monkeypatch.setattr(xs, "_gpu_fault", None)
+
+    def release():
+        if release_fails:
+            raise RuntimeError("CUDA error: device-side assert triggered")
+
+    monkeypatch.setattr(xs, "_release_cuda_cache", release)
+    with pytest.raises(xs.ModelSplit):
+        asyncio.run(m.demote_to_cpu())
+    assert m.state == xs.ModelState.ERROR and m.model is None
+    unready = asyncio.run(xs._health_unready())
+    assert unready["status"] == "gpu_error" and "device-side assert" in unready["error"]
+
+
+def test_a_promotion_on_a_dead_gpu_asks_for_a_restart(real_mgr, monkeypatch):
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.CPU)
+    m._model = _DeadGpuModel(cpu_works=True)
+    monkeypatch.setattr(xs, "_gpu_fault", None)
+    with pytest.raises(RuntimeError, match="device-side assert"):
+        asyncio.run(m.acquire())
+    assert m.state == xs.ModelState.CPU and "device-side assert" in xs._gpu_fault
+
+
+def test_running_out_of_memory_in_a_move_is_not_a_gpu_fault(real_mgr, monkeypatch):
+    m = real_mgr
+    _fail_moves(m, monkeypatch, xs.ModelState.CPU)
+    monkeypatch.setattr(xs, "_gpu_fault", None)
+    with pytest.raises(xs.ModelSplit):
+        asyncio.run(m.acquire())
+    assert xs._gpu_fault is None
+
+
 def test_lease_never_yields_a_missing_model(real_mgr):
     m = real_mgr
     m._state = xs.ModelState.LOADING  # stranded, with no load running
@@ -632,6 +677,18 @@ def test_clip_with_no_speech_reports_no_speech_seconds(monkeypatch):
     assert "vad_no_speech" in m["flags"]
     assert m["raw_seconds"] == 5.0
     assert m["speech_seconds"] == 0.0
+
+
+def test_clip_whose_vad_failed_reports_no_measured_speech(monkeypatch):
+    _fake_audio_stack(monkeypatch, torch.rand(1, 16000 * 5) * 0.01, 16000, [])
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("vad broke")
+
+    monkeypatch.setattr(sys.modules["silero_vad"], "get_speech_timestamps", broken)
+    m = xs._quick_clip_metrics("clip.wav")
+    assert m["speech_seconds"] is None
+    assert m["raw_seconds"] == 5.0
 
 
 def test_padded_vad_segments_do_not_repeat_audio(monkeypatch):
@@ -775,8 +832,9 @@ def test_import_refuses_an_oversized_archive(importer, monkeypatch):
     assert importer.uploads == {}
 
 
-def test_import_does_not_overwrite_an_existing_clone(importer):
-    importer.s3.existing.add("voice_clones/victim/prompt.pt")
+@pytest.mark.parametrize("stored", ["prompt.safetensors", "prompt.pt"])  # migrated or not
+def test_import_does_not_overwrite_an_existing_clone(importer, stored):
+    importer.s3.existing.add(f"voice_clones/victim/{stored}")
     r = importer(_archive(meta={"companion_id": "victim", "name": "Victim"}))
     assert r.status_code == 409
     assert importer.uploads == {}
@@ -786,11 +844,25 @@ def test_import_replaces_an_existing_clone_only_when_asked(importer):
     importer.s3.existing.add("voice_clones/victim/prompt.pt")
     r = importer(_archive(meta={"companion_id": "victim"}), replace="true")
     assert r.status_code == 200, r.text
-    assert "voice_clones/victim/prompt.pt" in importer.uploads
+    assert "voice_clones/victim/prompt.safetensors" in importer.uploads
 
 
 def test_import_of_a_new_id_still_works(importer):
     r = importer(_archive(meta={"companion_id": "Fresh Voice", "name": "Fresh"}))
     assert r.status_code == 200, r.text
     assert r.json()["companion_id"] == "fresh-voice"
-    assert set(importer.uploads) == {"voice_clones/fresh-voice/prompt.pt", "voice_clones/fresh-voice/meta.json"}
+    assert set(importer.uploads) == {"voice_clones/fresh-voice/prompt.safetensors", "voice_clones/fresh-voice/meta.json"}
+
+
+def test_do_move_refuses_state_when_no_model():
+    m = xs.XTTSModelManager()
+    m._state = xs.ModelState.UNLOADED
+    m._model = None
+
+    async def run():
+        with pytest.raises(RuntimeError):
+            await m._do_move("cpu", xs.ModelState.CPU)
+        assert m._state == xs.ModelState.UNLOADED
+
+    asyncio.run(run())
+

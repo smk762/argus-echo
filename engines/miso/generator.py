@@ -36,7 +36,11 @@ def load_llama3_tokenizer():
     vocab). Override with MISO_TTS_TOKENIZER if you have Meta access.
     """
     tokenizer_name = os.environ.get("MISO_TTS_TOKENIZER", "unsloth/Llama-3.2-1B")
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    revision = os.environ.get("MISO_TTS_TOKENIZER_REVISION", "").strip()
+    if not revision and tokenizer_name == "unsloth/Llama-3.2-1B":
+        # Pin the default mirror to a Hub commit so a later upload cannot change the tokenizer under a running image.
+        revision = "9535bd9b1d1dea6acafbdc4813b728796aeb28da"
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **({"revision": revision} if revision else {}))
     bos = tokenizer.bos_token
     eos = tokenizer.eos_token
     tokenizer._tokenizer.post_processor = TemplateProcessing(

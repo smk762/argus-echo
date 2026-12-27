@@ -156,3 +156,16 @@ def test_cli_transcribe_flag(monkeypatch) -> None:
     result = CliRunner().invoke(app, ["check", "http://e", "--transcribe"])
     assert result.exit_code == 0, result.output
     assert got["transcribe"] is True
+
+
+def test_stt_retention_is_documented() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    api = (root / "docs" / "api.md").read_text()
+    whisper = (root / "docs" / "whisper.md").read_text()
+    contract = (root / "src" / "argus_echo" / "contract" / "stt.py").read_text()
+    assert "stores no transcribed audio and no transcript" in api
+    assert api.count("Nothing is stored.") >= 3
+    assert "Nothing is stored." in whisper
+    assert "stores neither the audio nor the transcript" in contract

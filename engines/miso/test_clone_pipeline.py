@@ -100,9 +100,10 @@ class QuickMetricsTest(unittest.TestCase):
         self.assertEqual(m["speech_seconds"], 0.0)
         self.assertEqual(m["raw_seconds"], 2.0)
 
-    def test_vad_failure_keeps_the_raw_length(self):
+    def test_vad_failure_leaves_speech_seconds_unmeasured(self):
         m = self._metrics({"side_effect": RuntimeError("vad broke")})
-        self.assertEqual(m["speech_seconds"], 2.0)
+        self.assertIsNone(m["speech_seconds"])
+        self.assertEqual(m["raw_seconds"], 2.0)
 
 
 class AnalyzeClipsTest(unittest.TestCase):
@@ -197,6 +198,13 @@ class CloneVoiceTest(_LocalStorageCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_companion_id_that_is_not_a_plain_id_is_refused_and_writes_nothing(self):
+        for bad in ("../media", "a/b", "voice_clones/../x", "..", "a.b", "x" * 65):
+            resp = self._post(companion_id=bad)
+            self.assertEqual(resp.status_code, 422, bad)
+            self.assertIn("companion_id must match", resp.json()["error"])
+        self.assertEqual(self.storage.list_keys(""), [])
+
     def test_transcript_and_clip_count_follow_the_stored_reference(self):
         self._preprocess(torch.full((3 * SR,), 0.25), torch.full((3 * SR,), -0.5))
         texts = ["first clip says this.", "second clip says that."]
@@ -229,7 +237,7 @@ class CloneVoiceTest(_LocalStorageCase):
             self.assertEqual(len(heard), 3 * SR)
             np.testing.assert_allclose(heard, level, atol=1e-3)
 
-        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        stored = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(stored["ref_audio"].shape[-1], 6 * SR)
         self.assertEqual(stored["ref_text"], "first clip says this. second clip says that.")
         meta = json.loads(self.storage.get("voice_clones/alice/meta.json"))
@@ -254,7 +262,7 @@ class CloneVoiceTest(_LocalStorageCase):
             )
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(len(seen), 2)
-        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        stored = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(stored["ref_text"], "clip 0 clip 1")
 
     def test_caller_transcript_skips_the_stt_engine(self):
@@ -330,7 +338,7 @@ class CloneVoiceTest(_LocalStorageCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(r.json()["reference_text_source"], "stt")
         self.assertIn("MISO_REF_MAX_SECONDS", r.json()["reference_text_discarded"])
-        stored = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        stored = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(stored["ref_text"], "clip 0 clip 1")
 
     def test_without_stt_url_the_clone_has_no_transcript(self):
@@ -340,6 +348,45 @@ class CloneVoiceTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertFalse(r.json()["has_transcript"])
         self.assertIsNone(r.json()["reference_text_source"])
+
+    def test_stt_request_sends_caller_token_with_plain_http_guard(self):
+        self._preprocess(torch.full((3 * SR,), 0.25))
+        seen = self._stt(lambda req, i: httpx.Response(200, json={"text": "hello"}))
+        files = [("audio", ("a.wav", b"clip-0", "audio/wav"))]
+        token = "caller-token-0123456789abcdef"
+        override = "stt-override-0123456789abcdef"
+
+        # Plain http to an unlisted host withholds the token.
+        with (
+            mock.patch.object(srv, "STT_URL", "http://stt:8000"),
+            mock.patch.object(srv, "_stt_token_refusal_logged", False),
+            mock.patch.dict(os.environ, {"ECHO_API_TOKEN": token, "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""}, clear=False),
+        ):
+            r = self._post(files=files)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(seen[-1].headers.get("authorization"))
+
+        # Allowing the host in ARGUS_PLAIN_HTTP_KEY_HOSTS sends ECHO_API_TOKEN.
+        with (
+            mock.patch.object(srv, "STT_URL", "http://stt:8000"),
+            mock.patch.dict(os.environ, {"ECHO_API_TOKEN": token, "ARGUS_PLAIN_HTTP_KEY_HOSTS": "stt:8000"}, clear=False),
+        ):
+            r = self._post(files=files)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(seen[-1].headers.get("authorization"), f"Bearer {token}")
+
+        # HTTPS sends the token without an allowlist; MISO_STT_TOKEN wins over ECHO_API_TOKEN.
+        with (
+            mock.patch.object(srv, "STT_URL", "https://stt.test"),
+            mock.patch.dict(
+                os.environ,
+                {"ECHO_API_TOKEN": token, "MISO_STT_TOKEN": override, "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""},
+                clear=False,
+            ),
+        ):
+            r = self._post(files=files)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(seen[-1].headers.get("authorization"), f"Bearer {override}")
 
     def test_stt_failures_refuse_the_clone(self):
         def timeout(req, i):
@@ -396,6 +443,10 @@ def _counting(handler):
 
 
 class ImportCloneTest(_LocalStorageCase):
+    def test_a_float_clip_count_is_kept(self):
+        out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, {"num_clips": 5.0}), "", "Voice", replace=True)
+        self.assertEqual((out["num_clips"], type(out["num_clips"])), (5, int))
+
     def test_non_object_meta_is_ignored(self):
         for meta in ("[1, 2]", '"text"', "7", "null"):
             out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, meta), "", "Voice", replace=True)
@@ -431,6 +482,17 @@ class ImportCloneTest(_LocalStorageCase):
                 srv._import_clone(_archive(prompt), "bob", "")
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
+    def test_non_finite_reference_audio_is_refused(self):
+        client = TestClient(srv.app)
+        for bad in (float("nan"), float("inf"), float("-inf"), 1e300):  # 1e300 is finite until the cast to float32
+            samples = torch.zeros(SR, dtype=torch.float64)
+            samples[SR // 2] = bad
+            files = {"archive": ("v.zip", _archive({"ref_audio": samples}), "application/zip")}
+            r = client.post("/clones/import", files=files, data={"companion_id": "bob"})
+            self.assertEqual(r.status_code, 422, (bad, r.text))
+            self.assertIn("NaN or infinite", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
     def test_sidecar_numbers_are_validated_and_duration_comes_from_the_prompt(self):
         for bad in ({"total_seconds": "x", "num_clips": "3"}, {"total_seconds": None, "num_clips": True},
                     {"total_seconds": {"a": 1}, "num_clips": -2}, {"total_seconds": 999.0, "num_clips": 2.5}):
@@ -453,13 +515,13 @@ class ImportCloneTest(_LocalStorageCase):
         for override in ("", "alice"):  # the id from the archive, or named by the caller
             with self.assertRaises(srv.CloneExistsError):
                 srv._import_clone(other, override, "")
-        kept = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        kept = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(kept["ref_audio"].shape[-1], SR)
         self.assertEqual(json.loads(self.storage.get("voice_clones/alice/meta.json"))["name"], "A")
 
         replaced = srv._import_clone(other, "", "", replace=True)
         self.assertEqual(replaced["companion_id"], "alice")
-        kept = torch.load(io.BytesIO(self.storage.get("voice_clones/alice/prompt.pt")), weights_only=True)
+        kept = srv._prompt_from_safetensors(self.storage.get("voice_clones/alice/prompt.safetensors"))
         self.assertEqual(kept["ref_audio"].shape[-1], 2 * SR)
 
     def test_import_route_answers_409_then_takes_replace(self):
@@ -555,6 +617,32 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual((again["speaker"], again["sample_rate"], again["ref_text"]), (1, 16000, "héllo there"))
         self.assertEqual(json.loads(self.storage.get("voice_clones/alice2/meta.json"))["temperature"], 0.7)
 
+    def test_prompt_to_safetensors_refuses_a_fractional_speaker_or_sample_rate(self):
+        prompt = {
+            "ref_audio": torch.zeros(8),
+            "speaker": 3.7,
+            "sample_rate": SR,
+            "ref_text": "hi",
+        }
+        with self.assertRaises(ValueError):
+            srv._prompt_to_safetensors(prompt)
+        prompt["speaker"] = 1
+        prompt["sample_rate"] = 16000.5
+        with self.assertRaises(ValueError):
+            srv._prompt_to_safetensors(prompt)
+
+    def test_prompt_to_safetensors_handles_shared_storage_tensors(self):
+        base = torch.arange(16, dtype=torch.float32)
+        prompt = {
+            "ref_audio": base[:8],
+            "extra_view": base[4:12],
+            "speaker": 0,
+            "sample_rate": SR,
+            "ref_text": "hi",
+        }
+        blob = srv._prompt_to_safetensors(prompt)
+        self.assertGreater(len(blob), 8)
+
     def test_legacy_prompt_pt_archive_is_refused_unread(self):
         pt = io.BytesIO()
         torch.save({"ref_audio": torch.zeros(SR), "ref_text": "hi", "speaker": 0}, pt)
@@ -595,6 +683,25 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 200, r.text)
         for name, spy in spies.items():
             self.assertFalse(spy.called, name)
+
+    def test_another_engines_archive_is_422_and_stores_nothing(self):
+        # Field checks already refuse an XTTS or Qwen prompt (no ref_audio). A Miso-shaped prompt whose
+        # metadata or sidecar names another engine used to import; it must be refused the same way.
+        prompt = {"ref_audio": torch.zeros(SR), "engine": "xtts"}
+        r = self._import(_archive(prompt), companion_id="bob")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("'xtts' clone", r.json()["error"])
+        r = self._import(_archive({"ref_audio": torch.zeros(SR)}, {"companion_id": "bob", "engine": "qwen-tts"}))
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("qwen-tts", r.json()["error"])
+        r = self._import(
+            _archive({"ref_audio": torch.zeros(SR), "engine": "miso"}, {"engine": "miso"}), companion_id="bob"
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            sorted(self.storage.list_keys("voice_clones/")),
+            ["voice_clones/bob/meta.json", "voice_clones/bob/prompt.safetensors"],
+        )
 
     def test_malformed_safetensors_are_422(self):
         good_header = {"ref_audio": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}
@@ -656,32 +763,70 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         self.assertIn("meta.json is unexpectedly large", r.json()["error"])
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
-    def test_legacy_stored_clone_loads_and_downloads_as_safetensors(self):
-        from safetensors.torch import load
-
-        # A clone an earlier version stored: a torch pickle, no sample_rate field.
-        pt = io.BytesIO()
-        torch.save({"ref_audio": torch.full((SR,), 0.125), "ref_text": "old", "speaker": 0}, pt)
-        self.storage.put("voice_clones/old/prompt.pt", pt.getvalue())
-        self.storage.put("voice_clones/old/meta.json", json.dumps({"companion_id": "old", "name": "Old"}).encode())
-
-        prompt = srv._load_clone("old")
-        self.assertEqual(prompt["ref_text"], "old")
-
-        r = self.client.get("/clones/old/download")
-        self.assertEqual(r.status_code, 200, r.text)
-        members = self._unzip(r.content)
-        self.assertNotIn("prompt.pt", members)
-        torch.testing.assert_close(load(members["prompt.safetensors"])["ref_audio"], torch.full((SR,), 0.125))
-        self.assertEqual(json.loads(members["meta.json"])["name"], "Old")
-
-        # ...and that archive imports on this version.
-        r = self._import(r.content, companion_id="old2")
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["total_seconds"], 1.0)
-
     def test_download_of_a_missing_clone_is_404(self):
         self.assertEqual(self.client.get("/clones/ghost/download").status_code, 404)
+
+    def test_download_500_does_not_echo_the_exception(self):
+        archive = _archive({"ref_audio": torch.ones(SR), "ref_text": "hi", "speaker": 0}, {"companion_id": "alice"})
+        self.assertEqual(self._import(archive).status_code, 200)
+
+        def boom(_prompt):
+            raise RuntimeError("/data/voice_clones/alice/prompt.pt is unreadable")
+
+        with mock.patch.object(srv, "_prompt_to_safetensors", boom):
+            r = self.client.get("/clones/alice/download")
+        self.assertEqual(r.status_code, 500, r.text)
+        body = r.json()
+        self.assertEqual(body["error"], "Failed to bundle clone")
+        self.assertNotIn("/data/voice_clones", r.text)
+        self.assertTrue(body.get("request_id"))
+
+    def test_import_500_does_not_echo_the_exception(self):
+        archive = _archive({"ref_audio": torch.ones(SR), "ref_text": "hi", "speaker": 0}, {"companion_id": "alice"})
+
+        def boom(*_args, **_kwargs):
+            raise OSError("/data/voice_clones/alice/prompt.safetensors: permission denied")
+
+        with mock.patch.object(srv, "_import_clone", boom):
+            r = self._import(archive)
+        self.assertEqual(r.status_code, 500, r.text)
+        body = r.json()
+        self.assertEqual(body["error"], "Failed to import voice")
+        self.assertNotIn("/data/voice_clones", r.text)
+        self.assertTrue(body.get("request_id"))
+
+    def test_non_floating_ref_audio_is_rejected(self):
+        """Integer and bool waveforms have no agreed scale; only floating-point ref_audio is imported."""
+        from safetensors.torch import save
+
+        rejected = (
+            torch.tensor([0, 1, -2], dtype=torch.int16),
+            torch.tensor([0, 1, 255], dtype=torch.uint8),
+            torch.tensor([False, True, False]),
+        )
+        for audio in rejected:
+            blob = save({"ref_audio": audio})
+            with self.assertRaisesRegex(ValueError, "floating-point"):
+                srv._prompt_from_safetensors(blob)
+            r = self._import(_zip({"prompt.safetensors": blob}), companion_id="bob")
+            self.assertEqual(r.status_code, 422, f"{audio.dtype}: {r.text}")
+            self.assertIn("floating-point", r.json()["error"])
+        self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+        # A complex tensor cannot be written by safetensors; the same check still refuses one.
+        real = save({"ref_audio": torch.zeros(4)})
+        with mock.patch("safetensors.torch.load", return_value={"ref_audio": torch.zeros(4, dtype=torch.complex64)}):
+            with self.assertRaisesRegex(ValueError, "floating-point"):
+                srv._prompt_from_safetensors(real)
+
+        for dtype, companion in ((torch.float32, "ok-f32"), (torch.float16, "ok-f16")):
+            audio = torch.tensor([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=dtype)
+            blob = save({"ref_audio": audio})
+            prompt = srv._prompt_from_safetensors(blob)
+            self.assertEqual(prompt["ref_audio"].dtype, torch.float32)
+            torch.testing.assert_close(prompt["ref_audio"], audio.to(torch.float32))
+            r = self._import(_zip({"prompt.safetensors": blob}), companion_id=companion)
+            self.assertEqual(r.status_code, 200, f"{dtype}: {r.text}")
 
 
 class ListClonesTest(_LocalStorageCase):
@@ -694,8 +839,8 @@ class ListClonesTest(_LocalStorageCase):
 
 
 class SttPeerTest(unittest.TestCase):
-    """Where Miso finds the speech-to-text engine: its own variables first, then the suite-wide name
-    (argus_cortex.peers). The suite file is off in tests (conftest.py), so only these variables are read."""
+    """Where Miso finds the speech-to-text engine: its own variables only. The suite-wide ARGUS_WHISPER_URL
+    is not an opt-in. The suite file is off in tests (conftest.py), so only these variables are read."""
 
     NAMES = ("MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
 
@@ -703,11 +848,20 @@ class SttPeerTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {**dict.fromkeys(self.NAMES, ""), **env}):
             return srv._stt_url()
 
-    def test_own_variable_then_the_old_name_then_the_suite_wide_one(self):
+    def test_own_variable_then_the_old_name_not_the_suite_wide_one(self):
         every = {"MISO_STT_URL": "http://own:1/", "MISO_WHISPER_URL": "http://old:2", "ARGUS_WHISPER_URL": "http://suite:3"}
         self.assertEqual(self._resolve(**every), "http://own:1")  # no trailing slash
         self.assertEqual(self._resolve(**{**every, "MISO_STT_URL": ""}), "http://old:2")
-        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://suite:3"), "http://suite:3")
+        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://suite:3"), "")
+
+    def test_empty_miso_stt_url_does_not_send_clips_to_the_suite_whisper(self):
+        self.assertEqual(self._resolve(ARGUS_WHISPER_URL="http://whisper:8031"), "")
+        self.assertEqual(self._resolve(MISO_STT_URL="", ARGUS_WHISPER_URL="http://whisper:8031"), "")
+        self.assertEqual(self._resolve(MISO_STT_URL="   ", ARGUS_WHISPER_URL="http://whisper:8031"), "")
+        self.assertEqual(
+            self._resolve(MISO_STT_URL="off", MISO_WHISPER_URL="http://old:2", ARGUS_WHISPER_URL="http://suite:3"),
+            "",
+        )
 
     def test_unset_or_off_is_no_transcription(self):
         self.assertEqual(self._resolve(), "")

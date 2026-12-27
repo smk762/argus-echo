@@ -82,7 +82,7 @@ def _synthesise_raising(client, monkeypatch, exc):
     def boom(*args):
         raise exc
 
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (None, None))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (None, None))
     monkeypatch.setattr(xs, "_run_inference", boom)
     return client.post("/synthesise", json={"text": "hi", "speaker": "x"})
 
@@ -103,7 +103,29 @@ def test_out_of_memory_stays_a_retryable_503(client, monkeypatch):
     r = _synthesise_raising(client, monkeypatch, RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"))
     assert r.status_code == 503
     assert r.json()["error"] == "GPU OOM"
+    # The allocator's message and the card's memory figures stay in the log.
+    assert "allocate" not in r.text and set(r.json()) == {"error", "request_id"}
     assert client.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "CUDA error: device-side assert triggered at 0x7f",
+        "CUBLAS_STATUS_EXECUTION_FAILED when calling `cublasSgemm(handle, ...)`",
+        "cuDNN error: CUDNN_STATUS_INTERNAL_ERROR",
+        "NCCL error: unhandled system error",
+    ],
+)
+def test_any_gpu_stack_fault_is_500_and_marks_the_worker_unhealthy(client, monkeypatch, message):
+    assert client.get("/health").status_code == 200
+    r = _synthesise_raising(client, monkeypatch, RuntimeError(message))
+    assert r.status_code == 500
+    assert r.json()["error"] == "GPU error; this worker needs a restart"
+    assert message not in r.text
+    health = client.get("/health")
+    assert health.status_code == 503
+    assert health.json()["status"] == "gpu_error"
 
 
 def test_oom_is_recognised_by_type(monkeypatch):
@@ -158,9 +180,25 @@ def test_unmeasurable_loudness_falls_back_to_peak_normalisation(monkeypatch):
     out = xs._normalise_loudness(np.full(1000, 0.0002, dtype=np.float32), 24000, report)
     assert float(np.max(np.abs(out))) == pytest.approx(0.97, abs=1e-4)
     assert (report["applied"], report["warnings"]) == (["peak_norm"], ["lufs_unmeasurable"])
+    # The gain applied to 0.0002 to reach 0.97.
+    assert report["gain_db"] == pytest.approx(73.7, abs=0.05)
     silent = {"applied": [], "warnings": []}
     assert not xs._normalise_loudness(np.zeros(1000, dtype=np.float32), 24000, silent).any()
     assert silent["applied"] == []  # nothing to scale
+
+
+def test_loudness_failing_partway_leaves_no_stale_measurement(monkeypatch):
+    _fake_pyloudnorm(monkeypatch, loud_in=-26.0)
+
+    def broken(*args):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(sys.modules["pyloudnorm"].normalize, "loudness", broken)
+    report = {"applied": [], "warnings": []}
+    xs._normalise_loudness(np.full(1000, 0.1, dtype=np.float32), 24000, report)
+    assert report["applied"] == ["peak_norm"]
+    assert "lufs_in" not in report and "lufs_out" not in report
+    assert report["gain_db"] == pytest.approx(19.7, abs=0.05)
 
 
 # ── 3d8723b629: no speech in any clip is under the minimum, not "unknown" ─────
@@ -181,6 +219,7 @@ def _clone(client, monkeypatch, tmp_path, kept_seconds):
     monkeypatch.setattr(xs, "PREPROCESS", True)
     monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"STORED")
     files = [("audio", (f"c{i}.wav", b"x" * 10, "audio/wav")) for i in range(2)]
     return client.post("/clone-voice", files=files, data={"companion_id": "abc"}), reached_model
 
@@ -232,14 +271,15 @@ def _clone_reports(client, monkeypatch, tmp_path, overrides):
         return _Tensor(), _Tensor()
 
     torch = types.ModuleType("torch")
-    torch.save = lambda obj, buf: buf.write(b"STORED")
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(xs, "PREPROCESS", True)
     monkeypatch.setattr(xs, "_preprocess_clip", preprocess)
     monkeypatch.setattr(xs, "_audio_duration", lambda path: None)
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"STORED")
     monkeypatch.setattr(xs._mgr, "lease", lambda *a, **k: _Lease())
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key, ct="": stored.__setitem__(key, data))
+    monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: None)  # no earlier meta.json to restore
     monkeypatch.setattr(xs, "_clone_cache", xs.OrderedDict())
     files = [("audio", (f"c{i}.wav", b"x" * 10, "audio/wav")) for i in range(len(overrides))]
     r = client.post("/clone-voice", files=files, data={"companion_id": "abc"})
@@ -308,6 +348,7 @@ def test_clone_with_unprobeable_clips_is_left_to_the_model(client, monkeypatch, 
     monkeypatch.setattr(xs, "PREPROCESS", False)
     monkeypatch.setattr(xs, "_audio_duration", lambda path: None)
     monkeypatch.setattr(xs, "_conditioning_latents", latents)
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"STORED")
     client.post("/clone-voice", files=[("audio", ("c.ogg", b"x" * 10, "audio/ogg"))], data={"companion_id": "abc"})
     assert len(reached_model) == 1
 
@@ -413,3 +454,60 @@ def test_the_calling_consumer_is_the_clones_owner(client, monkeypatch, tmp_path)
     assert r.status_code == 200, r.text
     assert r.json()["owner"] == "argus-mask"
     assert stored["owner"] == "argus-mask"
+
+
+# ── 3fe0da5b4b: a failed write never leaves a clone with no owner ─────────────
+
+
+class _Bucket:
+    """S3 for ``_store_clone``: uploads into ``objects``, failing for any key in ``fail``."""
+
+    def __init__(self, objects, fail=()):
+        self.objects, self.fail = objects, set(fail)
+
+    def upload(self, data, key, ct=""):
+        if key in self.fail:
+            raise RuntimeError(f"S3 refused {key}")
+        self.objects[key] = data
+
+    def download_fileobj(self, bucket, key, buf):
+        from botocore.exceptions import ClientError
+
+        if key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "GetObject")
+        buf.write(self.objects[key])
+
+    def delete_objects(self, Bucket, Delete):
+        for obj in Delete["Objects"]:
+            self.objects.pop(obj["Key"], None)
+        return {"Deleted": Delete["Objects"]}
+
+
+def _store_with(monkeypatch, objects, fail, cache):
+    monkeypatch.setattr(xs, "_prompt_to_safetensors", lambda prompt: b"NEW")
+    bucket = _Bucket(objects, fail)
+    monkeypatch.setattr(xs, "_upload_to_s3", bucket.upload)
+    monkeypatch.setattr(xs, "_get_s3_client", lambda: bucket)
+    monkeypatch.setattr(xs, "_clone_cache", cache)
+    with pytest.raises(RuntimeError, match="S3 refused"):
+        xs._store_clone("abc", {"latents": "new"}, {"companion_id": "abc", "owner": "argus-mask"})
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_failed_meta_write_stores_no_prompt(monkeypatch, existing):
+    old = {"voice_clones/abc/prompt.safetensors": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
+    objects = dict(old) if existing else {}
+    cache = xs.OrderedDict({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
+    _store_with(monkeypatch, objects, {"voice_clones/abc/meta.json"}, cache)
+    assert objects == (old if existing else {})  # no ownerless prompt, and S3 agrees with the cache
+    assert dict(cache) == ({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_failed_prompt_write_restores_meta(monkeypatch, existing):
+    old = {"voice_clones/abc/prompt.safetensors": b"OLD", "voice_clones/abc/meta.json": b'{"owner": "argus-mask"}'}
+    objects = dict(old) if existing else {}
+    cache = xs.OrderedDict({"voice_clones/abc/prompt.pt": {"latents": "old"}} if existing else {})
+    _store_with(monkeypatch, objects, {"voice_clones/abc/prompt.safetensors"}, cache)
+    assert objects == (old if existing else {})
+    assert "voice_clones/abc/prompt.pt" not in cache

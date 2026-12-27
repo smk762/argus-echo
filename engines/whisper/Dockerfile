@@ -6,7 +6,7 @@
 #
 # Whisper's weights and faster-whisper are MIT; the CTranslate2 conversion used here
 # (mobiuslabsgmbh/faster-whisper-large-v3-turbo) is MIT too.
-FROM python:3.11-slim
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 WORKDIR /app
 
@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt
 
 # CTranslate2 finds cuBLAS and cuDNN in the nvidia-* wheels.
-ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.11/site-packages/nvidia/cudnn/lib
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.13/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.13/site-packages/nvidia/cudnn/lib
 
 # The weights, pinned to one commit of the repo and baked in so first use needs no network.
 ARG STT_MODEL=mobiuslabsgmbh/faster-whisper-large-v3-turbo
@@ -36,7 +36,7 @@ ENV STT_MODEL=${STT_MODEL} STT_MODEL_REVISION=${STT_MODEL_REVISION} STT_MODEL_PA
 # (bin_growth,min_bin,max_bin,max_cached_bytes), so the footprint stays near the working set.
 ENV CT2_CUDA_ALLOCATOR=cub_caching CT2_CUDA_CACHING_ALLOCATOR_CONFIG=4,3,12,209715200
 
-COPY stt_server.py .
+COPY declared.py stt_server.py ./
 
 # Never root: the server runs as echo (uid/gid 1000). The suite file's group (8120) comes from compose's group_add.
 RUN groupadd --gid 1000 echo \

@@ -12,15 +12,16 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
     sys.modules["torch"] = _torch
 
-from fastapi.testclient import TestClient  # noqa: E402
-
 import tts_server  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 ROUTES = ("/admin/evict", "/admin/unload", "/admin/wake")
 
@@ -67,7 +68,7 @@ class AdminAuthTest(unittest.TestCase):
 
 
 def _fail_open_admin_lines(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    """Lines that assign `_admin_open`, or call ``bearer`` anywhere without it being provably closed."""
     return sorted(
         node.lineno
         for node in ast.walk(ast.parse(source))
@@ -80,6 +81,22 @@ def _binds_admin_open(node: ast.AST) -> bool:
         return any(_names_admin_open(target) for target in node.targets)
     if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
         return _names_admin_open(node.target)
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _names_admin_open(node.target)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return any(_names_admin_open(item.optional_vars) for item in node.items if item.optional_vars is not None)
+    if isinstance(node, ast.ExceptHandler):
+        return node.name is not None and node.name == "_admin_open"
+    if isinstance(node, ast.Import):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
@@ -96,10 +113,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    return name == "bearer" and any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+    if name != "bearer":
+        return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
+    return any(
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -128,6 +152,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.

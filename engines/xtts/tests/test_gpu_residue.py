@@ -139,3 +139,19 @@ def test_gpu_block_says_whether_a_context_is_held(monkeypatch):
     block = xs._resident_gpu()
     assert block["cuda_context"] is True
     assert block["reserved_mb"] == 0.0
+
+
+def test_gpu_probe_failure_reports_unknown_context_and_logs(monkeypatch):
+    torch = _fake_torch([])
+
+    def broken_probe():
+        raise RuntimeError("CUDA driver resetting")
+
+    torch.cuda.is_initialized = broken_probe
+    logged: list[tuple] = []
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(xs, "_free_vram_mb", lambda: None)
+    monkeypatch.setattr(xs.logger, "warning", lambda event, **kw: logged.append((event, kw)))
+    block = xs._resident_gpu()
+    assert block["cuda_context"] is None
+    assert logged and logged[0][0] == "xtts_gpu_probe_failed"

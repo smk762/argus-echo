@@ -50,6 +50,7 @@ def _both(speed):
 
 
 def _peak_hz(audio):
+    assert audio is not None and len(audio) > 0, "audio is empty"
     return float(np.fft.rfftfreq(audio.size, 1 / SR)[np.argmax(np.abs(np.fft.rfft(audio)))])
 
 
@@ -91,6 +92,12 @@ class SpeedTest(unittest.TestCase):
             whole, _ = _both(speed)
             self.assertAlmostEqual(_peak_hz(whole), TONE_HZ, delta=2.0)
 
+    def test_peak_hz_empty_audio(self):
+        for empty in (np.array([], dtype=np.float32), [], None):
+            with self.subTest(empty=empty):
+                with self.assertRaisesRegex(AssertionError, "audio is empty"):
+                    _peak_hz(empty)
+
     def test_stream_equals_whole_and_both_are_faded(self):
         for speed in (0.7, 1.3):
             whole, stream = _both(speed)
@@ -121,23 +128,32 @@ class StretchCostTest(unittest.TestCase):
     def test_one_push_of_a_long_clip_copies_linearly(self):
         sr = 24000
         audio = np.sin(2 * np.pi * 220 * np.arange(60 * sr) / sr).astype(np.float32)  # 60 s
-        copied = []
-        real = np.concatenate
-
-        def counting(arrays, *args, **kwargs):
-            result = real(arrays, *args, **kwargs)
-            copied.append(result.size)
-            return result
 
         for speed in (0.7, 1.5):
-            copied.clear()
-            with mock.patch.object(np, "concatenate", counting):
-                stretcher = srv._TimeStretcher(speed, sr)
-                out = real([stretcher.push(audio), stretcher.finish()])
+            stretcher = srv._TimeStretcher(speed, sr)
+            real_next = stretcher._next_frame
+            reallocs = 0
+            copied_samples = 0
+            last_ptr = stretcher._out.ctypes.data
+
+            def tracked_next():
+                nonlocal reallocs, copied_samples, last_ptr
+                advanced = real_next()
+                ptr = stretcher._out.ctypes.data
+                if ptr != last_ptr:
+                    reallocs += 1
+                    copied_samples += stretcher._out.size
+                    last_ptr = ptr
+                return advanced
+
+            with mock.patch.object(stretcher, "_next_frame", tracked_next):
+                out = np.concatenate([stretcher.push(audio), stretcher.finish()])
             self.assertEqual(out.size, round(audio.size / speed))
-            # Input concatenation per push/finish plus geometric output growth: a few clip lengths, where growing by
-            # one hop per frame copies about frames/2 clip lengths (thousands).
-            self.assertLess(sum(copied), 12 * (audio.size + out.size), speed)
+            # Geometric buffer growth reallocates O(log n) times and copies O(n) samples total, regardless of
+            # whether growth uses np.concatenate, np.append, np.resize, or manual slice-and-copy. Growing by one
+            # hop per frame (~3000 frames for 60 s) would reallocate thousands of times and copy >1000x out.size.
+            self.assertLessEqual(reallocs, 32, (speed, reallocs))
+            self.assertLess(copied_samples, 8 * out.size, (speed, copied_samples, out.size))
 
     def test_growth_does_not_change_the_output(self):
         sr = 24000

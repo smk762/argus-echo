@@ -15,7 +15,7 @@ image_name: argus-echo
 package_name: argus_echo
 post_test: ''
 project_name: argus-echo
-python_min: '3.11'
+python_min: '3.12'
 ruff_pin: 0.15.16
 test_extras: dev
 version_build_arg: false

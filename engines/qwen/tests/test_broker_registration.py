@@ -10,7 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
@@ -85,6 +87,18 @@ def test_a_token_is_never_handed_to_a_plain_http_broker(monkeypatch):
     for _method, _path, headers, _content in seen:
         assert "authorization" not in headers
         assert "x-argus-admin-token" not in headers
+
+
+def test_torch_is_stubbed_only_when_it_cannot_be_imported():
+    tests = Path(__file__).parent
+    for path in sorted(tests.glob("test_*.py")):
+        source = path.read_text()
+        if "import torch" not in source:
+            continue
+        assert "except ImportError:" in source, path.name
+        # Built at runtime so this assertion does not match its own source.
+        old_guard = "if " + '"torch" not in sys.modules:'
+        assert old_guard not in source, path.name
 
 
 def test_an_allow_listed_plain_http_broker_gets_the_tokens(monkeypatch):

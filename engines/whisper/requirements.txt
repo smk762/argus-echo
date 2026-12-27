@@ -9,4 +9,4 @@ uvicorn[standard]
 python-multipart
 structlog
 numpy
-argus-cortex[server,audio,gpu,remote,yaml]>=0.22,<0.23
+argus-cortex[server,audio,gpu,remote,yaml]>=0.23.0,<0.24

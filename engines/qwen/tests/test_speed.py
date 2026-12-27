@@ -13,14 +13,15 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
     sys.modules["torch"] = _torch
 
 import numpy as np  # noqa: E402
-
 import tts_server  # noqa: E402
 from test_stream import S1, S2, S3, TEXT, Collector, _manager, _post  # noqa: E402
 

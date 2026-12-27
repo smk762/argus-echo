@@ -4,14 +4,25 @@ Each engine (Miso, XTTS-v2, Qwen3-TTS) is its own server with its own Python env
 contract rather than code. A client written against it can switch engines by changing a URL. The full reference,
 with every route and status code, is ``docs/api.md``.
 
-- ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage).
+- ``POST /synthesise`` takes a :class:`SynthesiseRequest` and returns ``audio_url`` (a WAV in the engine's storage),
+  plus ``engine``, ``model``, ``clone`` and ``renderer`` so a client can label the utterance (:class:`SynthesiseResponse`).
 - ``POST /synthesise/stream`` takes the same body and streams raw PCM. The format is in the response headers
-  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. Both synthesis routes are open
-  on Miso, XTTS and Qwen; on Grok, where each utterance is billed, they take the clone routes' consumer token.
+  (:class:`StreamFormat`): 24 kHz mono little-endian float32 on every engine today. The same provenance is in
+  ``X-Echo-Engine``, ``X-Echo-Model``, ``X-Echo-Clone`` and ``X-Echo-Renderer``, and ``X-Echo-Watermark``
+  (:func:`stream_watermark`) says whether that stream carries an AI-generated-audio watermark. **Watermarking is a
+  per route property, not per engine**: Miso marks its ``/synthesise`` clip with SilentCipher and leaves
+  ``/synthesise/stream`` unmarked, so the header describes the stream route only and never the engine. A client that
+  treats an engine as watermarked and plays its stream gets unmarked audio. Both synthesis routes are open
+  on Miso, XTTS and Qwen while ``ARGUS_ECHO_API_TOKEN`` is unset and the bind is loopback, except that an owned clone
+  speaks only for its owner's consumer token; a set ``ARGUS_ECHO_API_TOKEN``, or a bind that is not loopback, requires
+  ``Authorization: Bearer`` with ``ARGUS_ECHO_API_TOKEN`` or a consumer's ``ARGUS_ECHO_CLONE_TOKENS`` token. On Grok, where
+  each utterance is billed, they take the clone routes' consumer token.
 - ``GET /speakers``, ``GET /clones``, ``POST /clone-voice`` and the ``/clones/*`` routes manage voices. ``POST /clone-voice``,
   ``POST /clones/import``, ``GET /clones/{id}/download`` and ``DELETE /clones/{id}`` take ``Authorization: Bearer``
-  with a named consumer's token from ``ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
-  ``ECHO_CLONE_INSECURE=1``); the consumer is the clone's ``owner`` in its metadata.
+  with a named consumer's token from ``ARGUS_ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
+  ``ARGUS_ECHO_CLONE_INSECURE=1`` on a loopback bind); the consumer is the clone's ``owner`` in its metadata.
+  ``POST /clone-voice`` also takes optional ``consent_id`` (the consent record id); it is stored with the clone.
+  ``ARGUS_ECHO_REQUIRE_CONSENT=1`` refuses a clone that names none.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
   (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
   as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines
@@ -28,7 +39,7 @@ from collections.abc import Iterable, Mapping
 from typing import Literal
 from urllib.parse import unquote
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SAMPLE_RATE_HEADER = "X-Sample-Rate"
 AUDIO_FORMAT_HEADER = "X-Audio-Format"
@@ -37,8 +48,25 @@ CHANNELS_HEADER = "X-Channels"
 CHECKPOINT_HEADER = "X-Echo-Checkpoint"
 #: On a stream (XTTS, Qwen): the fingerprint of the weights generating it (see :func:`weights_fingerprint`).
 WEIGHTS_HEADER = "X-Echo-Weights"
-#: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``.
+#: On a stream (Qwen): the model slot generating it, ``base`` or ``custom_voice``. Other engines send the model name,
+#: percent-encoded.
 MODEL_HEADER = "X-Echo-Model"
+#: On every engine's ``/synthesise/stream`` response only: whether the streamed audio carries an AI-generated-audio
+#: watermark, one of :data:`WATERMARKS`. It describes that route, not the engine: Miso's ``/synthesise`` is marked and
+#: its stream says ``none`` (watermarking is a per route property, not per engine).
+WATERMARK_HEADER = "X-Echo-Watermark"
+
+#: ``none``: the stream is not watermarked, so a client that must disclose AI audio labels it itself. ``unknown``: a
+#: third party rendered it and the engine can't say. An engine from before the header sends nothing: also unknown.
+#: Either value describes ``/synthesise/stream`` alone: Miso's ``/synthesise`` marks the stored clip while its stream
+#: is unmarked, so "the engine is watermarked" does not make a stream marked.
+WATERMARKS = ("none", "unknown")
+#: On every TTS stream: the engine that served it (``miso``, ``xtts-v2``, ``qwen-tts``, ``grok``).
+ENGINE_HEADER = "X-Echo-Engine"
+#: On every TTS stream: the ``voice_clone_id`` that spoke it, percent-encoded; empty when no clone was used.
+CLONE_HEADER = "X-Echo-Clone"
+#: On every TTS stream: who rendered the audio. ``local`` on Miso, XTTS and Qwen; ``xai`` on Grok.
+RENDERER_HEADER = "X-Echo-Renderer"
 
 #: Bytes per sample for each ``X-Audio-Format`` an engine may send.
 SAMPLE_WIDTH = {"pcm_f32le": 4, "pcm_s16le": 2}
@@ -80,6 +108,15 @@ class SynthesiseRequest(BaseModel):
             "their output (pitch kept). 1.0 leaves the audio untouched."
         ),
     )
+
+    @field_validator("speed")
+    @classmethod
+    def _finite_speed(cls, value: float | None) -> float | None:
+        # JSON can carry NaN/Infinity; the description says those become 1.0, so drop them here.
+        if value is not None and not math.isfinite(value):
+            return None
+        return value
+
     device: Literal["cpu"] | None = Field(
         None,
         description=(
@@ -156,8 +193,10 @@ class Weights(BaseModel):
 
 class SynthesiseResponse(BaseModel):
     """The body of a ``POST /synthesise`` answer. ``checkpoint`` and ``weights_fingerprint`` name the weights that
-    generated the utterance, read under its model lease (XTTS, Qwen; Miso reports none); Qwen adds ``model``, the
-    slot that spoke it. Pin these, not a ``/health`` read, since another client can load other weights between."""
+    generated the utterance, read under its model lease (XTTS, Qwen; Miso reports none). Every TTS engine returns
+    ``engine``, ``model`` (Qwen's slot, XTTS's checkpoint or ``xtts-v2``, Miso's ``MISO_MODEL``, Grok's voice id),
+    ``clone`` (the ``voice_clone_id``, or ``None``) and ``renderer`` (``local`` or ``xai``) so a client can label
+    generated speech. Pin these, not a ``/health`` read, since another client can load other weights between."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -170,18 +209,38 @@ class SynthesiseResponse(BaseModel):
     model: str | None = None
     checkpoint: str | None = None
     weights_fingerprint: str | None = None
+    engine: str | None = None
+    clone: str | None = None
+    renderer: str | None = None
 
 
 def stream_identity(headers: Mapping[str, str]) -> dict[str, str | None]:
-    """``{"model", "checkpoint", "weights_fingerprint"}`` from a ``/synthesise/stream`` response's headers (``None``
-    where absent or empty; the checkpoint is percent-decoded)."""
+    """Provenance from a ``/synthesise/stream`` response's headers (``None`` where absent or empty; the model,
+    checkpoint and clone are percent-decoded)."""
     lower = {k.lower(): v for k, v in headers.items()}
+    model = lower.get(MODEL_HEADER.lower()) or None
     checkpoint = lower.get(CHECKPOINT_HEADER.lower()) or None
+    clone = lower.get(CLONE_HEADER.lower()) or None
     return {
-        "model": lower.get(MODEL_HEADER.lower()) or None,
+        "engine": lower.get(ENGINE_HEADER.lower()) or None,
+        "model": unquote(model) if model else None,
         "checkpoint": unquote(checkpoint) if checkpoint else None,
         "weights_fingerprint": lower.get(WEIGHTS_HEADER.lower()) or None,
+        "clone": unquote(clone) if clone else None,
+        "renderer": lower.get(RENDERER_HEADER.lower()) or None,
     }
+
+
+def stream_watermark(headers: Mapping[str, str]) -> str:
+    """A ``/synthesise/stream`` response's ``X-Echo-Watermark``; ``unknown`` if it is absent. Raises ``ValueError`` for
+    a value outside :data:`WATERMARKS`.
+
+    The value describes this stream, not the engine: ``none`` means the streamed audio is unmarked even where the
+    engine marks its ``/synthesise`` clip (Miso), so a caller that must disclose AI audio labels the audio itself."""
+    value = {k.lower(): v for k, v in headers.items()}.get(WATERMARK_HEADER.lower(), "unknown")
+    if value not in WATERMARKS:
+        raise ValueError(f"unknown {WATERMARK_HEADER} {value!r}; expected one of: {', '.join(WATERMARKS)}")
+    return value
 
 
 class ImageIdentity(BaseModel):
@@ -220,9 +279,17 @@ class StreamFormat(BaseModel):
     audio_format: str
     channels: int = Field(gt=0)
 
+    @field_validator("audio_format")
+    @classmethod
+    def _known_audio_format(cls, value: str) -> str:
+        if value not in SAMPLE_WIDTH:
+            known = ", ".join(sorted(SAMPLE_WIDTH))
+            raise ValueError(f"unsupported audio format {value!r}; expected one of: {known}")
+        return value
+
     @property
     def sample_width(self) -> int:
-        """Bytes per sample. Raises ``KeyError`` for a format this package does not know."""
+        """Bytes per sample."""
         return SAMPLE_WIDTH[self.audio_format]
 
     def seconds(self, n_bytes: int) -> float:

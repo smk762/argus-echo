@@ -1,7 +1,7 @@
 """Clone management (/clones, download, delete, import), /clone-voice's meta.json and upload cap,
 the prompt.pt validation, and /analyze-clips.
 
-torch is stubbed: its load/save become pickle, and tensors are FakeTensor, so _load_prompt and
+torch is stubbed: its load/save become JSON, and tensors are FakeTensor, so _load_prompt and
 _validate_prompt run for real against a stand-in VoiceClonePromptItem. S3 is an in-memory fake.
 """
 
@@ -11,32 +11,32 @@ import datetime
 import io
 import json
 import os
-import pickle
 import sys
+import threading
 import types
 import unittest
 import zipfile
 from dataclasses import dataclass
-from typing import Optional
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
     sys.modules["torch"] = _torch
 
+import migrate_clones  # noqa: E402
 import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
-from botocore.exceptions import ClientError  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-
 import tts_server  # noqa: E402
 from argus_cortex import ModelState  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 from tts_server import TTSModelManager  # noqa: E402
-
 
 # ── torch / qwen_tts stand-ins ────────────────────────────────────────────────
 
@@ -79,11 +79,11 @@ class FakeTensor:
 
 @dataclass
 class FakeItem:  # the shape of qwen_tts's VoiceClonePromptItem
-    ref_code: Optional[FakeTensor]
+    ref_code: FakeTensor | None
     ref_spk_embedding: FakeTensor
     x_vector_only_mode: bool
     icl_mode: bool
-    ref_text: Optional[str] = None
+    ref_text: str | None = None
 
 
 def icl_item(text="hello there"):
@@ -94,16 +94,56 @@ def xvec_item():
     return FakeItem(None, FakeTensor((1024,)), True, False, None)
 
 
+def _encode_fake(obj):
+    if isinstance(obj, FakeTensor):
+        return {
+            "__fake__": "tensor",
+            "shape": list(obj.shape),
+            "floating": bool(obj.floating),
+            "dtype": obj.dtype,
+            "values": obj.values,
+        }
+    if isinstance(obj, FakeItem):
+        return {
+            "__fake__": "item",
+            "ref_code": obj.ref_code,
+            "ref_spk_embedding": obj.ref_spk_embedding,
+            "x_vector_only_mode": obj.x_vector_only_mode,
+            "icl_mode": obj.icl_mode,
+            "ref_text": obj.ref_text,
+        }
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    raise TypeError(f"cannot serialize {type(obj).__name__}")
+
+
+def _decode_fake(d: dict):
+    tag = d.get("__fake__")
+    if tag == "tensor":
+        return FakeTensor(d["shape"], floating=d["floating"], dtype=d["dtype"], values=d["values"])
+    if tag == "item":
+        return FakeItem(
+            ref_code=d["ref_code"],
+            ref_spk_embedding=d["ref_spk_embedding"],
+            x_vector_only_mode=d["x_vector_only_mode"],
+            icl_mode=d["icl_mode"],
+            ref_text=d["ref_text"],
+        )
+    return d
+
+
 def _fake_load(buf, map_location=None, weights_only=False):
     assert weights_only, "prompt.pt must be loaded with weights_only=True"
     data = buf.read()
     if not data.startswith(b"PT"):
         raise RuntimeError("not a torch archive")
-    return pickle.loads(data[2:])  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
+    return json.loads(data[2:].decode("utf-8"), object_hook=_decode_fake)
 
 
 def _fake_save(obj, buf):
-    buf.write(b"PT" + pickle.dumps(obj))  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- a torch.load stub; it loads only what _fake_save wrote in this test
+    buf.write(b"PT" + json.dumps(obj, default=_encode_fake).encode("utf-8"))
 
 
 def saved(obj) -> bytes:
@@ -129,8 +169,11 @@ def fake_torch():
     serialization = types.SimpleNamespace(safe_globals=lambda classes: contextlib.nullcontext())
     with contextlib.ExitStack() as stack:
         for name, value in (
-            ("load", _fake_load), ("save", _fake_save), ("is_tensor", lambda x: isinstance(x, FakeTensor)),
-            ("bool", "bool"), ("serialization", serialization),
+            ("load", _fake_load),
+            ("save", _fake_save),
+            ("is_tensor", lambda x: isinstance(x, FakeTensor)),
+            ("bool", "bool"),
+            ("serialization", serialization),
         ):
             stack.enter_context(mock.patch.object(torch, name, value, create=True))
         stack.enter_context(mock.patch.object(tts_server, "_prompt_item_cls", lambda: FakeItem))
@@ -158,7 +201,7 @@ class FakeS3:
 
     def put_object(self, Bucket, Key, Body, ContentType=None):
         self.objects[Key] = Body
-        self.modified[Key] = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(
+        self.modified[Key] = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC) + datetime.timedelta(
             seconds=len(self.modified)
         )
 
@@ -170,7 +213,7 @@ class FakeS3:
     def head_object(self, Bucket, Key):
         if Key not in self.objects:
             raise self._missing("HeadObject")
-        return {}
+        return {"LastModified": self.modified[Key]}
 
     def get_paginator(self, name):
         s3 = self
@@ -193,7 +236,7 @@ class FakeS3:
         return {"Deleted": deleted, "Errors": errors}
 
 
-def archive(prompt: Optional[bytes] = None, meta: Optional[dict] = None, extra: Optional[dict] = None) -> bytes:
+def archive(prompt: bytes | None = None, meta: dict | None = None, extra: dict | None = None) -> bytes:
     """A clone archive: *prompt* is its prompt.safetensors."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -217,7 +260,7 @@ class _Base(unittest.TestCase):
         self.client = TestClient(tts_server.app)
 
     def store(self, companion_id, items, meta=None):
-        self.s3.put_object(None, f"voice_clones/{companion_id}/prompt.pt", saved(items))
+        self.s3.put_object(None, f"voice_clones/{companion_id}/prompt.safetensors", packed(items))
         if meta is not None:
             self.s3.put_object(None, f"voice_clones/{companion_id}/meta.json", json.dumps(meta).encode())
 
@@ -228,21 +271,38 @@ class _Base(unittest.TestCase):
 class LoadPromptTests(_Base):
     def test_accepts_what_clone_voice_stores(self):
         for items in ([icl_item()], [xvec_item()]):
-            out = tts_server._load_prompt(saved(items))
+            out = migrate_clones.load_pickle(saved(items))
             self.assertEqual(len(out), 1)
             self.assertIsInstance(out[0], FakeItem)
             self.assertEqual(out[0].icl_mode, items[0].icl_mode)
             self.assertEqual(out[0].ref_text, items[0].ref_text)
 
+    def test_fake_torch_stub_uses_json_not_pickle(self):
+        """The torch.load/save test stub serializes as JSON and never calls pickle."""
+        item = icl_item("hello")
+        item.ref_code = FakeTensor((2, 16), floating=False, values=[0] * 16 + [2047] * 16)
+        with (
+            mock.patch("pickle.dumps", side_effect=AssertionError("pickle.dumps must not be called")),
+            mock.patch("pickle.loads", side_effect=AssertionError("pickle.loads must not be called")),
+        ):
+            blob = saved([item])
+            self.assertTrue(blob.startswith(b"PT"))
+            self.assertIsInstance(json.loads(blob[2:].decode("utf-8")), list)
+            loaded = migrate_clones.load_pickle(blob)
+        self.assertEqual(loaded, [item])
+        for pickle_payload in (b"PT\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00\x8c\x01x\x94.", b"PTVhello\n."):
+            with self.assertRaises(ValueError):
+                _fake_load(io.BytesIO(pickle_payload), weights_only=True)
+
     def test_accepts_codes_at_both_ends_of_the_codebook(self):
         item = icl_item()
         item.ref_code = FakeTensor((2, 16), floating=False, values=[0] * 16 + [2047] * 16)
-        self.assertEqual(tts_server._load_prompt(saved([item]))[0].ref_code.shape, (2, 16))
+        self.assertEqual(migrate_clones.load_pickle(saved([item]))[0].ref_code.shape, (2, 16))
 
     def test_xvector_prompt_drops_any_ref_code(self):
         item = xvec_item()
         item.ref_code = FakeTensor((3, 16), floating=False)
-        self.assertIsNone(tts_server._load_prompt(saved([item]))[0].ref_code)
+        self.assertIsNone(migrate_clones.load_pickle(saved([item]))[0].ref_code)
 
     def test_refuses_other_engines_and_malformed_prompts(self):
         bad = {
@@ -252,10 +312,13 @@ class LoadPromptTests(_Base):
             "bare item": icl_item(),
             "icl without text": [icl_item(text="")],
             "float ref_code": [FakeItem(FakeTensor((5, 16)), FakeTensor((8,)), False, True, "x")],
-            "bool ref_code": [FakeItem(FakeTensor((5, 16), floating=False, dtype="bool"), FakeTensor((8,)), False,
-                                       True, "x")],
+            "bool ref_code": [
+                FakeItem(FakeTensor((5, 16), floating=False, dtype="bool"), FakeTensor((8,)), False, True, "x")
+            ],
             "no ref_code": [FakeItem(None, FakeTensor((8,)), False, True, "x")],
-            "both modes": [FakeItem(None, FakeTensor((8,)), True, True, None)],
+            # Valid as x-vector-only and as ICL; only the two flags conflict. A missing
+            # ref_code or ref_text would already be refused and would not test exclusivity.
+            "both modes": [FakeItem(FakeTensor((5, 16), floating=False), FakeTensor((8,)), True, True, "x")],
             "neither mode": [FakeItem(None, FakeTensor((8,)), False, False, None)],
             "int mode": [FakeItem(None, FakeTensor((8,)), 1, False, None)],
             "2-D embedding": [FakeItem(None, FakeTensor((2, 8)), True, False, None)],
@@ -263,20 +326,43 @@ class LoadPromptTests(_Base):
             "huge embedding": [FakeItem(None, FakeTensor((100_000,)), True, False, None)],
             "text not str": [FakeItem(None, FakeTensor((8,)), True, False, 42)],
             "1-D ref_code": [FakeItem(FakeTensor((80,), floating=False), FakeTensor((8,)), False, True, "x")],
-            "ref_code with 8 codebooks": [FakeItem(FakeTensor((5, 8), floating=False), FakeTensor((8,)), False,
-                                                   True, "x")],
-            "negative code": [FakeItem(FakeTensor((1, 16), floating=False, values=[-1] + [0] * 15),
-                                       FakeTensor((8,)), False, True, "x")],
-            "code past the codebook": [FakeItem(FakeTensor((1, 16), floating=False, values=[0] * 15 + [2048]),
-                                                FakeTensor((8,)), False, True, "x")],
+            "ref_code with 8 codebooks": [
+                FakeItem(FakeTensor((5, 8), floating=False), FakeTensor((8,)), False, True, "x")
+            ],
+            "negative code": [
+                FakeItem(
+                    FakeTensor((1, 16), floating=False, values=[-1] + [0] * 15), FakeTensor((8,)), False, True, "x"
+                )
+            ],
+            "code past the codebook": [
+                FakeItem(
+                    FakeTensor((1, 16), floating=False, values=[0] * 15 + [2048]), FakeTensor((8,)), False, True, "x"
+                )
+            ],
             "NaN embedding": [FakeItem(None, FakeTensor((2,), values=[0.1, float("nan")]), True, False, None)],
             "infinite embedding": [FakeItem(None, FakeTensor((2,), values=[float("inf"), 0.1]), True, False, None)],
         }
         for name, obj in bad.items():
             with self.assertRaises(ValueError, msg=name):
-                tts_server._load_prompt(saved(obj))
-        with self.assertRaisesRegex(ValueError, "not a Qwen clone"):
-            tts_server._load_prompt(b"garbage")
+                migrate_clones.load_pickle(saved(obj))
+        with self.assertRaises(RuntimeError):
+            migrate_clones.load_pickle(b"garbage")
+
+    def test_both_modes_is_refused_only_for_the_mode_conflict(self):
+        """Refusal must be the mode conflict, not a missing ICL field.
+
+        The payload loads as x-vector-only and as ICL. If the exclusivity check were
+        removed, both modes set would load too, and this test would fail.
+        """
+        code = FakeTensor((5, 16), floating=False)
+        embedding = FakeTensor((8,))
+        with self.assertRaisesRegex(ValueError, "exactly one of x_vector_only_mode and icl_mode"):
+            migrate_clones.load_pickle(saved([FakeItem(code, embedding, True, True, "x")]))
+        xvec = migrate_clones.load_pickle(saved([FakeItem(code, embedding, True, False, "x")]))[0]
+        icl = migrate_clones.load_pickle(saved([FakeItem(code, embedding, False, True, "x")]))[0]
+        self.assertEqual((xvec.x_vector_only_mode, xvec.icl_mode, xvec.ref_code), (True, False, None))
+        self.assertEqual((icl.x_vector_only_mode, icl.icl_mode, icl.ref_text), (False, True, "x"))
+        self.assertEqual(icl.ref_code.shape, (5, 16))
 
     def test_prompt_is_not_unpickled_without_scoped_safe_globals(self):
         """A torch without the safe_globals context manager would need add_safe_globals, which widens the
@@ -284,10 +370,12 @@ class LoadPromptTests(_Base):
         torch = sys.modules["torch"]
         added = []
         serialization = types.SimpleNamespace(add_safe_globals=added.extend)
-        with mock.patch.object(torch, "serialization", serialization), \
-                mock.patch.object(torch, "load", side_effect=AssertionError("unpickled without safe_globals")):
-            with self.assertRaises(ValueError):
-                tts_server._load_prompt(saved([xvec_item()]))
+        with (
+            mock.patch.object(torch, "serialization", serialization),
+            mock.patch.object(torch, "load", side_effect=AssertionError("unpickled without safe_globals")),
+            self.assertRaises(ValueError),
+        ):
+            migrate_clones.load_pickle(saved([xvec_item()]))
         self.assertEqual(added, [])
 
     def test_stored_clone_loads_for_synthesis_and_is_cached(self):
@@ -299,24 +387,49 @@ class LoadPromptTests(_Base):
         self.assertIs(tts_server._get_clone_prompt(key), prompt)
 
     def test_invalid_stored_clone_is_a_value_error(self):
-        self.s3.put_object(None, "voice_clones/x/prompt.pt", saved({"gpt_cond_latent": FakeTensor((1,))}))
+        self.s3.put_object(None, "voice_clones/x/prompt.safetensors", b"another engine's clone")
         with self.assertRaisesRegex(ValueError, "not a valid Qwen clone"):
             tts_server._get_clone_prompt("voice_clones/x/prompt.pt")
         with self.assertRaisesRegex(ValueError, "not found"):
             tts_server._get_clone_prompt("voice_clones/nobody/prompt.pt")
 
+    def test_a_stored_pickle_is_never_read(self):
+        self.s3.put_object(None, "voice_clones/old/prompt.pt", saved([icl_item()]))
+        read = []
+        real = self.s3.download_fileobj
+        with (
+            mock.patch.object(sys.modules["torch"], "load", side_effect=AssertionError("the server unpickled a clone")),
+            mock.patch.object(
+                self.s3, "download_fileobj", lambda b, key, buf: (read.append(key), real(b, key, buf))[1]
+            ),
+        ):
+            with self.assertRaisesRegex(tts_server.RequestRefused, "migrate_clones.py"):
+                tts_server._load_clone_for("voice_clones/old/prompt.pt", None)
+            r = self.client.get("/clones/old/download")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertIn("migrate_clones.py", r.json()["error"])
+        self.assertNotIn("voice_clones/old/prompt.pt", read)
+        # It is still listed, and still holds its id.
+        self.assertEqual([c["companion_id"] for c in self.client.get("/clones").json()["clones"]], ["old"])
+        files = {"archive": ("a.zip", archive(packed([xvec_item()])), "application/zip")}
+        self.assertEqual(self.client.post("/clones/import", files=files, data={"companion_id": "old"}).status_code, 409)
+
     def test_only_not_found_s3_errors_are_reported_as_missing_clone(self):
         for code in ("404", "NoSuchKey", "NotFound"):
             err = ClientError({"Error": {"Code": code, "Message": "Not Found"}}, "GetObject")
-            with mock.patch.object(self.s3, "download_fileobj", side_effect=err):
-                with self.assertRaisesRegex(tts_server.RequestRefused, "not found", msg=code):
-                    tts_server._get_clone_prompt("voice_clones/nobody/prompt.pt")
+            with (
+                mock.patch.object(self.s3, "download_fileobj", side_effect=err),
+                self.assertRaisesRegex(tts_server.RequestRefused, "not found", msg=code),
+            ):
+                tts_server._get_clone_prompt("voice_clones/nobody/prompt.pt")
 
         for code in ("AccessDenied", "SlowDown", "503", "InternalError", "NoSuchBucket"):
             err = ClientError({"Error": {"Code": code, "Message": "storage error"}}, "GetObject")
-            with mock.patch.object(self.s3, "download_fileobj", side_effect=err):
-                with self.assertRaises(ClientError, msg=code):
-                    tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+            with (
+                mock.patch.object(self.s3, "download_fileobj", side_effect=err),
+                self.assertRaises(ClientError, msg=code),
+            ):
+                tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
 
         req = tts_server.SynthesiseRequest(text="hi", voice_clone_id="voice_clones/alice/prompt.pt")
         with mock.patch.object(tts_server, "_mgr", mock.Mock(base_model=mock.Mock())):
@@ -331,6 +444,101 @@ class LoadPromptTests(_Base):
                 resp = asyncio.run(tts_server._plan_generation(req, "req-2"))
             self.assertEqual(resp.status_code, 422)
             self.assertIn("not found", json.loads(resp.body)["error"].lower())
+
+    def test_refuse_unmigrated_ignores_non_botocore_exceptions(self):
+        self.s3.put_object(None, "voice_clones/old/prompt.pt", b"a pickle")
+        for non_client_exc in (OSError("connection reset"), ValueError("corrupt stream")):
+            self.assertIsNone(tts_server._refuse_unmigrated("voice_clones/old/prompt.pt", non_client_exc))
+        with self.assertRaises(tts_server.CloneNotMigratedError):
+            tts_server._refuse_unmigrated(
+                "voice_clones/old/prompt.pt",
+                ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
+            )
+
+
+TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
+
+
+class MigrateTests(_Base):
+    """migrate_clones.py: stored pickles become prompt.safetensors, and nothing is lost when one can't."""
+
+    KEY = "voice_clones/old/prompt.pt"  # also the voice_clone_id clients hold
+
+    def setUp(self):
+        super().setUp()
+        self.item = icl_item("old words")
+        self.s3.put_object(None, self.KEY, saved([self.item]))
+
+    def test_a_migrated_clone_loads_and_keeps_its_id(self):
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(sorted(self.s3.objects), ["voice_clones/old/prompt.safetensors"])
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)  # again: nothing to do
+
+    def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(self):
+        before = dict(self.s3.objects)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        self.assertIn("pickle would be deleted", out.getvalue())
+        self.assertEqual(self.s3.objects, before)
+        self.assertEqual(migrate_clones.main(["--keep", TRUSTED]), 0)
+        self.assertEqual(sorted(self.s3.objects), [self.KEY, "voice_clones/old/prompt.safetensors"])
+        self.assertEqual([c["companion_id"] for c in self.client.get("/clones").json()["clones"]], ["old"])  # once
+
+    def test_a_dry_run_never_opens_a_pickle(self):
+        with (
+            mock.patch.object(sys.modules["torch"], "load", side_effect=AssertionError("a dry run unpickled a clone")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        self.assertIn("not opened, so it may still fail", out.getvalue())
+
+    def test_a_real_run_needs_the_storage_to_be_called_trusted(self):
+        before = dict(self.s3.objects)
+        for args in ([], ["--keep"]):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(sys.modules["torch"], "load", side_effect=AssertionError("unpickled")),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as stop,
+            ):
+                migrate_clones.main(args)
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--storage-is-trusted", err.getvalue())
+        self.assertEqual(self.s3.objects, before)
+
+    def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(self):
+        newer = packed([xvec_item()])
+        self.s3.put_object(None, "voice_clones/old/prompt.safetensors", newer)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(self.s3.objects, {"voice_clones/old/prompt.safetensors": newer})
+
+    def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(self):
+        # --keep, back to an older version, the clone made again there, then the upgrade a second time.
+        self.assertEqual(migrate_clones.main(["--keep", TRUSTED]), 0)
+        self.s3.put_object(None, self.KEY, saved([icl_item("made again")]))
+        self.s3.modified[self.KEY] = max(self.s3.modified.values()) + datetime.timedelta(seconds=1)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [icl_item("made again")])
+        self.assertNotIn(self.KEY, self.s3.objects)
+
+    def test_a_run_says_where_it_looked_and_how_many_it_found(self):
+        self.s3.objects.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertIn(f"0 stored pickle(s) in bucket {tts_server.S3_BUCKET_NAME} at ", out.getvalue())
+
+    def test_what_cannot_be_converted_is_left_and_fails_the_run(self):
+        self.s3.put_object(None, "voice_clones/bad/prompt.pt", saved({"ref_audio": FakeTensor((8,))}))
+        self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertEqual(sorted(self.s3.objects), ["voice_clones/bad/prompt.pt", "voice_clones/old/prompt.safetensors"])
+
+    def test_a_refused_delete_is_reported_and_finished_by_the_next_run(self):
+        self.s3.refuse_delete.add(self.KEY)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.s3.refuse_delete.clear()
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertNotIn(self.KEY, self.s3.objects)
 
 
 # ── GET /clones ───────────────────────────────────────────────────────────────
@@ -377,6 +585,53 @@ class ListClonesTests(_Base):
 # ── download / delete ─────────────────────────────────────────────────────────
 
 
+class MetaSizeCapTests(_Base):
+    """_read_meta bounds what it downloads. It used to read the whole object and then compare the buffer's position
+    with the cap, which is not the object's size once a transfer writes its parts out of order."""
+
+    BODY = json.dumps({"companion_id": "big", "pad": "x" * (2 * tts_server._MAX_META_BYTES)}).encode()
+
+    def setUp(self):
+        super().setUp()
+        self.s3.put_object(None, "voice_clones/big/meta.json", self.BODY)
+        self.written = 0
+
+    def _in_order(self, Bucket, Key, buf):
+        for start in range(0, len(self.BODY), 8192):
+            buf.write(self.BODY[start : start + 8192])
+            self.written += 8192
+
+    def _last_part_first(self, Bucket, Key, buf):
+        head = 1024
+        buf.seek(head)
+        buf.write(self.BODY[head:])
+        buf.seek(0)
+        buf.write(self.BODY[:head])  # the position is now 1024, far under the cap; the buffer holds all of it
+
+    def test_an_oversized_meta_is_refused_whatever_order_its_parts_arrive_in(self):
+        for download in (self._in_order, self._last_part_first):
+            with mock.patch.object(self.s3, "download_fileobj", side_effect=download):
+                self.assertIsNone(tts_server._read_meta(self.s3, "big"), download.__name__)
+
+    def test_the_download_stops_at_the_cap(self):
+        with mock.patch.object(self.s3, "download_fileobj", side_effect=self._in_order):
+            self.assertIsNone(tts_server._read_meta(self.s3, "big"))
+        self.assertLessEqual(self.written, tts_server._MAX_META_BYTES + 8192)
+
+    def test_owner_check_does_not_read_an_oversized_meta(self):
+        body = json.dumps({"owner": "other", "pad": "x" * (2 * tts_server._MAX_META_BYTES)}).encode()
+        self.s3.put_object(None, "voice_clones/big/meta.json", body)
+        with self.assertRaises(RuntimeError):
+            tts_server._owned_by_another("big", "me")
+
+    def test_a_meta_at_the_cap_is_read(self):
+        body = json.dumps({"companion_id": "ok", "pad": ""}).encode()
+        body = body[:-2] + b"x" * (tts_server._MAX_META_BYTES - len(body)) + b'"}'
+        self.assertEqual(len(body), tts_server._MAX_META_BYTES)
+        self.s3.put_object(None, "voice_clones/ok/meta.json", body)
+        self.assertEqual(tts_server._read_meta(self.s3, "ok")["companion_id"], "ok")
+
+
 class DownloadDeleteTests(_Base):
     def test_download_zips_prompt_and_meta(self):
         self.store("alice", [icl_item()], {"companion_id": "alice", "name": "Alice", "engine": "qwen-tts"})
@@ -389,8 +644,15 @@ class DownloadDeleteTests(_Base):
         meta = tts_server._safetensors_metadata(zf.read("prompt.safetensors"))
         self.assertEqual(
             meta,
-            {"format": "qwen-clone", "format_version": "1", "engine": "qwen-tts", "x_vector_only_mode": "false",
-             "icl_mode": "true", "ref_spk_embedding_dtype": "float32", "ref_text": "hello there"},
+            {
+                "format": "qwen-clone",
+                "format_version": "1",
+                "engine": "qwen-tts",
+                "x_vector_only_mode": "false",
+                "icl_mode": "true",
+                "ref_spk_embedding_dtype": "float32",
+                "ref_text": "hello there",
+            },
         )
         self.assertEqual(json.loads(zf.read("meta.json"))["name"], "Alice")
 
@@ -413,7 +675,32 @@ class DownloadDeleteTests(_Base):
         r = self.client.delete("/clones/alice")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json(), {"status": "deleted", "companion_id": "alice", "objects": 2})
-        self.assertEqual(sorted(self.s3.objects), ["voice_clones/alice2/prompt.pt"])  # the prefix is exact
+        self.assertEqual(sorted(self.s3.objects), ["voice_clones/alice2/prompt.safetensors"])  # the prefix is exact
+        self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+
+    def test_delete_clone_rejects_empty_or_path_widening_companion_id(self):
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        self.store("bob", [icl_item()], {"name": "Bob"})
+        expected_keys = sorted(self.s3.objects)
+        tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+
+        self.assertIn(self.client.delete("/clones/").status_code, (404, 405))
+        self.assertEqual(self.client.delete("/clones/alice/bob").status_code, 404)
+        for bad_id in ("", "alice/..", "../alice", "alice/bob", "a..b"):
+            with self.subTest(bad_id=bad_id), self.assertRaises(ValueError):
+                tts_server._delete_clone(bad_id)
+
+        self.assertEqual(sorted(self.s3.objects), expected_keys)
+        self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+
+    def test_deleting_a_clone_that_is_already_gone_still_evicts_its_cached_prompt(self):
+        # The objects were removed without this server's delete (a lifecycle rule, another process). The 404 used to
+        # be raised before the eviction, so synthesis went on using the cached prompt of a clone that was gone.
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+        self.s3.objects.clear()
+        self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+        self.assertEqual(self.client.delete("/clones/alice").status_code, 404)
         self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
 
     def test_partial_delete_is_500(self):
@@ -422,6 +709,72 @@ class DownloadDeleteTests(_Base):
         r = self.client.delete("/clones/alice")
         self.assertEqual(r.status_code, 500)
         self.assertNotIn("deleted", r.json().get("status", ""))
+
+    def test_delete_clone_raises_runtime_error_on_batch_exception(self):
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        with mock.patch.object(
+            self.s3,
+            "delete_objects",
+            side_effect=ClientError({"Error": {"Code": "SlowDown", "Message": "Rate exceeded"}}, "DeleteObjects"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                tts_server._delete_clone("alice")
+            self.assertEqual(ctx.exception.deleted, 0)
+            self.assertIn("objects were not deleted", str(ctx.exception))
+
+    def test_delete_clone_preserves_partial_deleted_count_on_mid_run_exception(self):
+        for i in range(1001):
+            self.s3.objects[f"voice_clones/alice/file_{i}.bin"] = b"data"
+            self.s3.modified[f"voice_clones/alice/file_{i}.bin"] = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+        original_delete = self.s3.delete_objects
+        calls = 0
+
+        def mid_run_delete(Bucket, Delete):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return original_delete(Bucket, Delete)
+            raise ClientError({"Error": {"Code": "InternalError", "Message": "S3 failure"}}, "DeleteObjects")
+
+        with mock.patch.object(self.s3, "delete_objects", side_effect=mid_run_delete):
+            with self.assertRaises(RuntimeError) as ctx:
+                tts_server._delete_clone("alice")
+            self.assertEqual(ctx.exception.deleted, 1000)
+            self.assertIn("1 of 1001 objects were not deleted", str(ctx.exception))
+
+    def test_in_flight_reload_does_not_repopulate_cache_after_delete(self):
+        self.store("alice", [icl_item()], {"name": "Alice"})
+        downloaded = threading.Event()
+        deleted = threading.Event()
+        real_download = self.s3.download_fileobj
+
+        def paused_download(bucket, key, buf):
+            real_download(bucket, key, buf)
+            if key == "voice_clones/alice/prompt.safetensors" and not downloaded.is_set():
+                downloaded.set()
+                self.assertTrue(deleted.wait(timeout=2.0))
+
+        errors: list[BaseException] = []
+
+        def reload_worker():
+            try:
+                tts_server._get_clone_prompt("voice_clones/alice/prompt.pt")
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with mock.patch.object(self.s3, "download_fileobj", side_effect=paused_download):
+            worker = threading.Thread(target=reload_worker)
+            worker.start()
+            self.assertTrue(downloaded.wait(timeout=2.0))
+            r = self.client.delete("/clones/alice")
+            self.assertEqual(r.status_code, 200, r.text)
+            deleted.set()
+            worker.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
+        self.assertNotIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+        with self.assertRaises(tts_server.RequestRefused):
+            tts_server._load_clone_for("alice", None)
 
 
 # ── POST /clones/import ───────────────────────────────────────────────────────
@@ -432,8 +785,11 @@ class ImportTests(_Base):
         return self.client.post("/clones/import", files={"archive": ("a.zip", data, "application/zip")}, data=form)
 
     def test_round_trip_through_download(self):
-        self.store("alice", [icl_item()], {"companion_id": "alice", "name": "Alice", "num_clips": 1,
-                                           "total_seconds": 7.5, "engine": "qwen-tts"})
+        self.store(
+            "alice",
+            [icl_item()],
+            {"companion_id": "alice", "name": "Alice", "num_clips": 1, "total_seconds": 7.5, "engine": "qwen-tts"},
+        )
         data = self.client.get("/clones/alice/download").content
         r = self._import(data, companion_id="alice-copy")
         self.assertEqual(r.status_code, 200, r.text)
@@ -443,18 +799,21 @@ class ImportTests(_Base):
         self.assertTrue(body["imported"])
         self.assertTrue(body["has_transcript"])
         self.assertEqual(body["engine"], "qwen-tts")
-        stored = tts_server._load_prompt(self.s3.objects["voice_clones/alice-copy/prompt.pt"])
+        stored = tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/alice-copy/prompt.safetensors"])
         self.assertEqual(stored[0].ref_text, "hello there")
         meta = json.loads(self.s3.objects["voice_clones/alice-copy/meta.json"])
         self.assertEqual(meta["companion_id"], "alice-copy")
         # It is usable for synthesis straight away.
-        self.assertIs(tts_server._get_clone_prompt(body["voice_clone_id"]), tts_server._clone_cache[body["voice_clone_id"]])
+        self.assertIs(
+            tts_server._get_clone_prompt(body["voice_clone_id"]), tts_server._clone_cache[body["voice_clone_id"]]
+        )
 
     def test_the_importing_consumer_is_the_owner_whatever_the_archive_says(self):
         data = archive(packed([xvec_item()]), {"companion_id": "dave", "owner": "someone-else"})
         with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": "agent-composer:composer-token-0123456789abcdef"}):
             r = self.client.post(
-                "/clones/import", files={"archive": ("a.zip", data, "application/zip")},
+                "/clones/import",
+                files={"archive": ("a.zip", data, "application/zip")},
                 headers={"Authorization": "Bearer composer-token-0123456789abcdef"},
             )
         self.assertEqual(r.status_code, 200, r.text)
@@ -480,14 +839,50 @@ class ImportTests(_Base):
         r = self._import(archive(prompt, {"companion_id": "../../etc"}))
         self.assertEqual(r.json()["companion_id"], "etc")
 
+    def test_a_caller_supplied_name_is_utf8_and_at_most_200_chars(self):
+        """voice_name is stored as the clone's name. The archive name is already stripped of lone surrogates and
+        capped; the caller-supplied name was not, so a later UTF-8 response naming the clone failed, and the
+        name could be arbitrarily long."""
+        prompt = packed([xvec_item()])
+        r = self._import(archive(prompt), voice_name="N" * 250, companion_id="capped")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["name"], "N" * 200)
+        stored = json.loads(self.s3.objects["voice_clones/capped/meta.json"])
+        self.assertEqual(stored["name"], "N" * 200)
+        json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+        # A form body is UTF-8, so it cannot carry a lone surrogate. POST /clones/import passes voice_name
+        # straight through to _store_imported_clone, which is what writes meta["name"].
+        raw = "Voice\ud800" + ("B" * 250)
+        expected = raw.encode("utf-8", "ignore").decode("utf-8").strip()[:200]
+        meta = tts_server._store_imported_clone("named", [xvec_item()], {"name": "From Archive"}, raw, False)
+        self.assertEqual(meta["name"], expected)
+        self.assertNotIn("\ud800", meta["name"])
+        self.assertLessEqual(len(meta["name"]), 200)
+        stored = json.loads(self.s3.objects["voice_clones/named/meta.json"])
+        self.assertEqual(stored["name"], expected)
+        json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        listed = self.client.get("/clones")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        names = {c["companion_id"]: c["name"] for c in listed.json()["clones"]}
+        self.assertEqual(names["named"], expected)
+        downloaded = self.client.get("/clones/named/download")
+        self.assertEqual(downloaded.status_code, 200, downloaded.text)
+
     def test_existing_id_is_409_unless_replace(self):
         self.store("alice", [icl_item()])
         data = archive(packed([xvec_item()]), {"companion_id": "alice"})
         self.assertEqual(self._import(data).status_code, 409)
-        self.assertTrue(tts_server._load_prompt(self.s3.objects["voice_clones/alice/prompt.pt"])[0].icl_mode)
+        self.assertTrue(
+            tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/alice/prompt.safetensors"])[0].icl_mode
+        )
         r = self._import(data, replace="true")
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(tts_server._load_prompt(self.s3.objects["voice_clones/alice/prompt.pt"])[0].x_vector_only_mode)
+        self.assertTrue(
+            tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/alice/prompt.safetensors"])[
+                0
+            ].x_vector_only_mode
+        )
 
     def test_other_engines_archives_are_refused(self):
         from safetensors.numpy import save
@@ -543,7 +938,7 @@ class ImportTests(_Base):
         self.store("bf", [item], {"companion_id": "bf"})
         r = self._import(self.client.get("/clones/bf/download").content, companion_id="bf2")
         self.assertEqual(r.status_code, 200, r.text)
-        stored = tts_server._load_prompt(self.s3.objects["voice_clones/bf2/prompt.pt"])[0]
+        stored = tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/bf2/prompt.safetensors"])[0]
         self.assertEqual(stored.ref_spk_embedding, FakeTensor((1024,), dtype="bfloat16"))
         self.assertEqual(stored.ref_code, FakeTensor((120, 16), floating=False))
 
@@ -555,7 +950,11 @@ class ImportTests(_Base):
         cases = {
             "no flags": save({"ref_spk_embedding": spk}),
             "bad flag": save({"ref_spk_embedding": spk}, metadata={**flags, "icl_mode": "yes"}),
-            "both modes": save({"ref_spk_embedding": spk}, metadata={**flags, "icl_mode": "true"}),
+            # Valid as x-vector-only (embedding only) and as ICL (code + text); only both flags conflict.
+            "both modes": save(
+                {"ref_spk_embedding": spk, "ref_code": np.zeros((5, 16), np.int64)},
+                metadata={"x_vector_only_mode": "true", "icl_mode": "true", "ref_text": "x"},
+            ),
             "nan": save({"ref_spk_embedding": np.full(1024, np.nan, np.float32)}, metadata=flags),
             "int embedding": save({"ref_spk_embedding": spk.astype(np.int32)}, metadata=flags),
             "odd dtype": save({"ref_spk_embedding": spk}, metadata={**flags, "ref_spk_embedding_dtype": "complex64"}),
@@ -571,26 +970,30 @@ class ImportTests(_Base):
         for name, prompt in cases.items():
             r = self._import(archive(prompt, {"companion_id": "bad"}))
             self.assertEqual(r.status_code, 422, (name, r.text))
+            if name == "both modes":
+                self.assertIn("exactly one of x_vector_only_mode and icl_mode", r.text)
         self.assertEqual(self.s3.objects, {})
 
     def test_failed_upload_rolls_back_meta_and_preserves_consistency(self):
-        # Failed meta upload on a new import leaves no orphan prompt.pt.
+        # Failed meta upload on a new import leaves no orphan prompt.
         data = archive(packed([xvec_item()]), {"companion_id": "bob", "name": "Bob"})
         with mock.patch.object(tts_server, "_put_meta", side_effect=RuntimeError("meta boom")):
             r = self._import(data)
         self.assertEqual(r.status_code, 500)
         self.assertEqual(self.s3.objects, {})
 
-        # Failed prompt.pt upload on a replace rolls back meta.json and evicts _clone_cache.
-        self.store("alice", [icl_item("old text")], {"companion_id": "alice", "name": "Old Alice", "engine": "qwen-tts"})
+        # Failed prompt upload on a replace rolls back meta.json and evicts _clone_cache.
+        self.store(
+            "alice", [icl_item("old text")], {"companion_id": "alice", "name": "Old Alice", "engine": "qwen-tts"}
+        )
         key = "voice_clones/alice/prompt.pt"
         tts_server._get_clone_prompt(key)
-        before_prompt = self.s3.objects[key]
+        before_prompt = self.s3.objects[tts_server._prompt_object(key)]
         before_meta = self.s3.objects["voice_clones/alice/meta.json"]
         real_put = self.s3.put_object
 
         def fail_prompt(Bucket, Key, Body, ContentType=None):
-            if Key == key:
+            if Key == tts_server._prompt_object(key):
                 raise RuntimeError("prompt boom")
             return real_put(Bucket, Key, Body, ContentType=ContentType)
 
@@ -598,9 +1001,86 @@ class ImportTests(_Base):
         with mock.patch.object(self.s3, "put_object", side_effect=fail_prompt):
             r = self._import(replace_data, replace="true")
         self.assertEqual(r.status_code, 500)
-        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
         self.assertEqual(self.s3.objects["voice_clones/alice/meta.json"], before_meta)
         self.assertNotIn(key, tts_server._clone_cache)
+
+    def test_prompt_write_that_commits_then_fails_is_rolled_back(self):
+        # A timeout after S3 stored prompt.safetensors must neither leave an orphan prompt on a new clone
+        # nor leave new prompt bytes paired with restored old meta.json on replace.
+        real_put = self.s3.put_object
+        prompt_puts = 0
+
+        def commit_then_fail_once(Bucket, Key, Body, ContentType=None):
+            nonlocal prompt_puts
+            real_put(Bucket, Key, Body, ContentType=ContentType)
+            if Key.endswith("/prompt.safetensors") and prompt_puts == 0:
+                prompt_puts += 1
+                raise RuntimeError("prompt write timed out after commit")
+
+        with mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_once):
+            r = self._import(archive(packed([xvec_item()]), {"companion_id": "newbie", "name": "Newbie"}))
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+
+        self.store(
+            "carol", [icl_item("old words")], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"}
+        )
+        key = "voice_clones/carol/prompt.pt"
+        tts_server._get_clone_prompt(key)
+        before_prompt = self.s3.objects[tts_server._prompt_object(key)]
+        before_meta = self.s3.objects["voice_clones/carol/meta.json"]
+        prompt_puts = 0
+
+        with mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_once):
+            r = self._import(
+                archive(packed([xvec_item()]), {"companion_id": "carol", "name": "New Carol"}), replace="true"
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
+        self.assertNotIn(key, tts_server._clone_cache)
+        self.assertTrue(tts_server._get_clone_prompt(key)[0].icl_mode)
+
+    def test_rollback_retries_transient_s3_error_and_raises_on_persistent_failure(self):
+        real_put = self.s3.put_object
+        real_delete = self.s3.delete_objects
+        prompt_puts = 0
+        delete_calls = 0
+
+        def commit_then_fail_prompt(Bucket, Key, Body, ContentType=None):
+            nonlocal prompt_puts
+            real_put(Bucket, Key, Body, ContentType=ContentType)
+            if Key.endswith("/prompt.safetensors") and prompt_puts == 0:
+                prompt_puts += 1
+                raise RuntimeError("prompt write timed out after commit")
+
+        def transient_delete_failure(Bucket, Delete):
+            nonlocal delete_calls
+            delete_calls += 1
+            if delete_calls == 1:
+                raise ClientError({"Error": {"Code": "SlowDown", "Message": "Rate exceeded"}}, "DeleteObjects")
+            return real_delete(Bucket, Delete)
+
+        with (
+            mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_prompt),
+            mock.patch.object(self.s3, "delete_objects", side_effect=transient_delete_failure),
+        ):
+            r = self._import(archive(packed([xvec_item()]), {"companion_id": "transient", "name": "Transient"}))
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects, {})
+        self.assertGreaterEqual(delete_calls, 2)
+
+        prompt_puts = 0
+        self.s3.refuse_delete.add("voice_clones/stuck/prompt.safetensors")
+        with (
+            mock.patch.object(self.s3, "put_object", side_effect=commit_then_fail_prompt),
+            mock.patch.object(tts_server.logger, "error") as log_error,
+            self.assertRaises(tts_server.CloneRollbackError),
+        ):
+            tts_server._store_imported_clone("stuck", [xvec_item()], {}, "", False)
+        events = [call.args[0] for call in log_error.call_args_list if call.args]
+        self.assertIn("clone_prompt_rollback_failed", events)
 
 
 # ── /clone-voice: meta.json and the upload cap ────────────────────────────────
@@ -628,7 +1108,8 @@ class CloneVoiceMetaTests(_Base):
 
     def test_clone_writes_meta_json_and_lists(self):
         r = self.client.post(
-            "/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+            "/clone-voice",
+            files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
             data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "Carol"},
         )
         self.assertEqual(r.status_code, 200, r.text)
@@ -642,7 +1123,8 @@ class CloneVoiceMetaTests(_Base):
     def test_the_calling_consumer_is_the_clones_owner(self):
         with mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": "argus-mask:mask-token-0123456789abcdef"}):
             r = self.client.post(
-                "/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
                 data={"companion_id": "carol", "reference_text": "the transcript"},
                 headers={"Authorization": "Bearer mask-token-0123456789abcdef"},
             )
@@ -652,8 +1134,9 @@ class CloneVoiceMetaTests(_Base):
 
     def test_oversized_clip_is_413_before_the_model(self):
         with mock.patch.object(tts_server, "CLIP_MAX_BYTES", 1000):
-            r = self.client.post("/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
-                                 data={"companion_id": "carol"})
+            r = self.client.post(
+                "/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")}, data={"companion_id": "carol"}
+            )
         self.assertEqual(r.status_code, 413)
         self.base.create_voice_clone_prompt.assert_not_called()
         self.assertEqual(self.s3.objects, {})
@@ -662,8 +1145,9 @@ class CloneVoiceMetaTests(_Base):
         # A corrupt WAV (libsndfile raises a RuntimeError subclass on it) and something that isn't audio were a 500.
         for name, data in (("corrupt.wav", b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 40), ("x.mp4", b"not audio")):
             with self.subTest(name=name):
-                r = self.client.post("/clone-voice", files={"audio": (name, data, "audio/wav")},
-                                     data={"companion_id": "carol"})
+                r = self.client.post(
+                    "/clone-voice", files={"audio": (name, data, "audio/wav")}, data={"companion_id": "carol"}
+                )
                 self.assertEqual(r.status_code, 400, r.text)
                 self.assertIn("error", r.json())
         self.base.create_voice_clone_prompt.assert_not_called()
@@ -683,15 +1167,21 @@ class CloneVoiceMetaTests(_Base):
             return real_read(f, frames, *args, **kwargs)
 
         with mock.patch.object(sf.SoundFile, "read", counting_read):
-            r = self.client.post("/clone-voice", files={"audio": ("long.flac", buf.getvalue(), "audio/flac")},
-                                 data={"companion_id": "carol"})
+            r = self.client.post(
+                "/clone-voice",
+                files={"audio": ("long.flac", buf.getvalue(), "audio/flac")},
+                data={"companion_id": "carol"},
+            )
         self.assertEqual(r.status_code, 413, r.text)
         self.assertNotIn(-1, reads)  # nothing read to the end of the stream
         self.base.create_voice_clone_prompt.assert_not_called()
 
     def test_the_model_gets_the_decoded_clip_not_a_file(self):
-        r = self.client.post("/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
-                             data={"companion_id": "carol", "reference_text": "the transcript"})
+        r = self.client.post(
+            "/clone-voice",
+            files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+            data={"companion_id": "carol", "reference_text": "the transcript"},
+        )
         self.assertEqual(r.status_code, 200, r.text)
         (audio,), kwargs = self.base.create_voice_clone_prompt.call_args
         wav, sr = audio
@@ -717,7 +1207,7 @@ class CloneVoiceMetaTests(_Base):
         key = "voice_clones/carol/prompt.pt"
         cached = tts_server._get_clone_prompt(key)
         self.assertTrue(cached[0].x_vector_only_mode)
-        before_prompt = self.s3.objects[key]
+        before_prompt = self.s3.objects[tts_server._prompt_object(key)]
         before_meta = self.s3.objects["voice_clones/carol/meta.json"]
 
         client = TestClient(tts_server.app, raise_server_exceptions=False)
@@ -725,19 +1215,54 @@ class CloneVoiceMetaTests(_Base):
             r = client.post(
                 "/clone-voice",
                 files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
-                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "New Carol", "replace": "true"},
+                data={
+                    "companion_id": "carol",
+                    "reference_text": "the transcript",
+                    "voice_name": "New Carol",
+                    "replace": "true",
+                },
             )
         self.assertEqual(r.status_code, 500)
-        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
         self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
         self.assertIs(tts_server._clone_cache[key], cached)
-        self.assertTrue(tts_server._load_prompt(self.s3.objects[key])[0].x_vector_only_mode)
+        self.assertTrue(
+            tts_server._prompt_from_safetensors(self.s3.objects[tts_server._prompt_object(key)])[0].x_vector_only_mode
+        )
+
+    def test_meta_write_that_commits_then_fails_is_rolled_back_on_replace(self):
+        # A timeout after S3 stored the new meta.json must not leave meta describing a prompt that was never replaced.
+        self.store("carol", [xvec_item()], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"})
+        key = "voice_clones/carol/prompt.pt"
+        before_prompt = self.s3.objects[tts_server._prompt_object(key)]
+        before_meta = self.s3.objects["voice_clones/carol/meta.json"]
+        real_put = tts_server._put_meta
+
+        def commit_then_fail(companion_id, meta):
+            real_put(companion_id, meta)
+            raise RuntimeError("meta write timed out")
+
+        client = TestClient(tts_server.app, raise_server_exceptions=False)
+        with mock.patch.object(tts_server, "_put_meta", side_effect=commit_then_fail):
+            r = client.post(
+                "/clone-voice",
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                data={
+                    "companion_id": "carol",
+                    "reference_text": "the transcript",
+                    "voice_name": "New Carol",
+                    "replace": "true",
+                },
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
+        self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
 
     def test_failed_prompt_upload_rolls_back_meta_on_new_clone(self):
         real_put = self.s3.put_object
 
         def fail_prompt(Bucket, Key, Body, ContentType=None):
-            if Key == "voice_clones/carol/prompt.pt":
+            if Key == "voice_clones/carol/prompt.safetensors":
                 raise RuntimeError("prompt write failed")
             return real_put(Bucket, Key, Body, ContentType=ContentType)
 
@@ -757,12 +1282,12 @@ class CloneVoiceMetaTests(_Base):
         self.store("carol", [xvec_item()], {"companion_id": "carol", "name": "Old Carol", "engine": "qwen-tts"})
         key = "voice_clones/carol/prompt.pt"
         tts_server._get_clone_prompt(key)
-        before_prompt = self.s3.objects[key]
+        before_prompt = self.s3.objects[tts_server._prompt_object(key)]
         before_meta = self.s3.objects["voice_clones/carol/meta.json"]
         real_put = self.s3.put_object
 
         def fail_prompt(Bucket, Key, Body, ContentType=None):
-            if Key == key:
+            if Key == tts_server._prompt_object(key):
                 raise RuntimeError("prompt write failed")
             return real_put(Bucket, Key, Body, ContentType=ContentType)
 
@@ -771,10 +1296,15 @@ class CloneVoiceMetaTests(_Base):
             r = client.post(
                 "/clone-voice",
                 files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
-                data={"companion_id": "carol", "reference_text": "the transcript", "voice_name": "New Carol", "replace": "true"},
+                data={
+                    "companion_id": "carol",
+                    "reference_text": "the transcript",
+                    "voice_name": "New Carol",
+                    "replace": "true",
+                },
             )
         self.assertEqual(r.status_code, 500)
-        self.assertEqual(self.s3.objects[key], before_prompt)
+        self.assertEqual(self.s3.objects[tts_server._prompt_object(key)], before_prompt)
         self.assertEqual(self.s3.objects["voice_clones/carol/meta.json"], before_meta)
         self.assertNotIn(key, tts_server._clone_cache)
         self.assertTrue(tts_server._get_clone_prompt(key)[0].x_vector_only_mode)
@@ -882,9 +1412,13 @@ class AnalyzeClipsTests(unittest.TestCase):
 
     def test_ranks_clips_and_flags_the_odd_one_out(self):
         self.embeddings = [[1, 0, 0], [0.98, 0.2, 0], [0, 0, 1]]  # the third is another voice
-        clips = [("good.wav", encode(speechy(seed=1))), ("good2.wav", encode(speechy(seed=2))),
-                 ("other.wav", encode(speechy(seed=3, freq=330))), ("silent.wav", encode(np.zeros(48000))),
-                 ("junk.wav", b"not audio at all")]
+        clips = [
+            ("good.wav", encode(speechy(seed=1))),
+            ("good2.wav", encode(speechy(seed=2))),
+            ("other.wav", encode(speechy(seed=3, freq=330))),
+            ("silent.wav", encode(np.zeros(48000))),
+            ("junk.wav", b"not audio at all"),
+        ]
         r = self._post(clips)
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
@@ -939,10 +1473,24 @@ class AnalyzeClipsTests(unittest.TestCase):
 
     def test_embedding_oom_is_503(self):
         self.base.create_voice_clone_prompt.side_effect = RuntimeError("CUDA out of memory")
-        with mock.patch.object(tts_server, "_gpu_memory_info", return_value=None):
+        with mock.patch.object(
+            tts_server,
+            "_gpu_memory_info",
+            return_value={"allocated_mb": 512.0, "reserved_mb": 1024.0, "total_mb": 24576.0},
+        ):
             r = self._post([("a.wav", encode(speechy()))])
         self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json(), {"error": "GPU OOM"})
+        self.assertNotIn("gpu", r.json())
         self.assertEqual(self.mgr._in_use, 0)
+
+    def test_a_cuda_error_that_is_not_oom_is_not_reported_as_oom(self):
+        self.base.create_voice_clone_prompt.side_effect = RuntimeError("CUDA error: device-side assert triggered")
+        r = self._post([("a.wav", encode(speechy()))])
+        self.assertEqual(r.status_code, 200, r.text)
+        clip = r.json()["clips"][0]
+        self.assertTrue(any(f.startswith("embed_failed:") for f in clip["flags"]), clip["flags"])
+        self.assertNotIn("GPU OOM", r.text)
 
     def test_other_embedding_failure_is_a_flag(self):
         self.base.create_voice_clone_prompt.side_effect = ValueError("bad audio")
@@ -964,10 +1512,9 @@ class ConcurrencyTests(_Base):
 
             transport = httpx.ASGITransport(app=tts_server.app)
             async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-                return await asyncio.gather(*(
-                    c.post("/clones/import", files={"archive": ("a.zip", data, "application/zip")})
-                    for _ in range(2)
-                ))
+                return await asyncio.gather(
+                    *(c.post("/clones/import", files={"archive": ("a.zip", data, "application/zip")}) for _ in range(2))
+                )
 
         real_exists = tts_server._s3_object_exists
 
@@ -1027,16 +1574,129 @@ class OwnerTests(_Base):
     def import_(self, token, cid="alice", replace=True):
         data = archive(packed([xvec_item()]), {"name": "Imported"})
         return self.client.post(
-            "/clones/import", files={"archive": ("a.zip", data, "application/zip")},
-            data={"companion_id": cid, "replace": str(replace).lower()}, headers=self.auth(token),
+            "/clones/import",
+            files={"archive": ("a.zip", data, "application/zip")},
+            data={"companion_id": cid, "replace": str(replace).lower()},
+            headers=self.auth(token),
         )
 
     def clone(self, token, cid="alice", replace=True):
         return self.client.post(
-            "/clone-voice", files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+            "/clone-voice",
+            files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
             data={"companion_id": cid, "reference_text": "the transcript", "replace": str(replace).lower()},
             headers=self.auth(token),
         )
+
+    def speak(self, path, token, clone_id="voice_clones/alice/prompt.pt"):
+        r = self.client.post(path, json={"text": "Hello.", "voice_clone_id": clone_id}, headers=self.auth(token))
+        self.assertEqual(r.status_code, 422, r.text)
+        return r.json()["error"]
+
+    def test_the_listing_never_names_the_consumer_that_owns_a_clone(self):
+        # GET /clones takes no token, and the clone ids it lists are the lookup keys for the gated download,
+        # delete, replace and synthesis routes: who owns a clone is behind those, not in the listing.
+        self.own("alice")
+        r = self.client.get("/clones")
+        self.assertEqual(r.status_code, 200, r.text)
+        (listed,) = r.json()["clones"]
+        self.assertNotIn("owner", listed)
+        self.assertNotIn("argus-mask", r.text)
+        self.assertEqual(self.meta()["owner"], "argus-mask")  # the stored file is untouched
+
+    def test_only_the_owner_synthesises_in_an_owned_clones_voice(self):
+        self.own("alice")
+        self.own("bob", "-")
+        base = tts_server._mgr._base_model
+        # Synthesis that gets past the clone stops here, with a text of its own.
+        base.generate_voice_clone.side_effect = tts_server.RequestRefused("reached generation")
+        refused = "Voice clone prompt not found: voice_clones/alice/prompt.pt"
+        for path in ("/synthesise", "/synthesise/stream"):
+            with self.subTest(path=path):
+                tts_server._clone_cache.clear()
+                base.generate_voice_clone.reset_mock()
+                for token in (None, COMPOSER, "not-a-token-0123456789"):
+                    self.assertEqual(self.speak(path, token), refused)
+                missing = "voice_clones/nobody/prompt.pt"
+                self.assertEqual(self.speak(path, None, missing), f"Voice clone prompt not found: {missing}")
+                base.generate_voice_clone.assert_not_called()
+                self.assertEqual(self.speak(path, MASK), "reached generation")
+                # Cached by its owner's request, it is still the owner's alone.
+                self.assertIn("voice_clones/alice/prompt.pt", tts_server._clone_cache)
+                self.assertEqual(self.speak(path, COMPOSER), refused)
+                self.assertEqual(self.speak(path, None, "voice_clones/bob/prompt.pt"), "reached generation")
+
+    def test_corrupt_meta_is_not_read_as_no_owner(self):
+        self.own("alice")
+        for bad in (b"{truncated", b"\xff\xfe", b"[]", b"null"):
+            self.s3.objects["voice_clones/alice/meta.json"] = bad
+            with self.subTest(meta=bad), self.assertRaises(RuntimeError):
+                tts_server._load_clone_for("voice_clones/alice/prompt.pt", None)
+
+    def test_a_half_deleted_clone_keeps_its_owner(self):
+        self.own("alice")
+        prompt = next(k for k in self.s3.objects if k.startswith("voice_clones/alice/prompt."))
+        self.s3.refuse_delete.add(prompt)
+        with self.assertRaisesRegex(RuntimeError, "records the owner"):
+            tts_server._delete_clone("alice")
+        self.assertTrue(tts_server._owned_by_another("alice", None))
+        self.s3.refuse_delete.clear()
+        self.assertEqual(tts_server._delete_clone("alice"), 2)
+
+    def test_a_bare_companion_id_is_the_same_clone_with_the_same_owner(self):
+        self.own("alice")
+        base = tts_server._mgr._base_model
+        base.generate_voice_clone.side_effect = tts_server.RequestRefused("reached generation")
+        refused = "Voice clone prompt not found: voice_clones/{}/prompt.pt"
+        for path in ("/synthesise", "/synthesise/stream"):
+            with self.subTest(path=path):
+                tts_server._clone_cache.clear()
+                base.generate_voice_clone.reset_mock()
+                for token in (None, COMPOSER, "not-a-token-0123456789"):
+                    # The same words as for a clone that isn't there, so a refusal doesn't say this one exists.
+                    self.assertEqual(self.speak(path, token, "alice"), refused.format("alice"))
+                    self.assertEqual(self.speak(path, token, "nobody"), refused.format("nobody"))
+                base.generate_voice_clone.assert_not_called()
+                self.assertEqual(self.speak(path, MASK, "alice"), "reached generation")
+                # Cached under the clone's key only: a replace or delete evicts that one.
+                self.assertEqual(list(tts_server._clone_cache), ["voice_clones/alice/prompt.pt"])
+                self.assertEqual(self.speak(path, COMPOSER, "alice"), refused.format("alice"))
+
+    def test_only_a_clones_own_key_or_id_is_a_voice_clone_id(self):
+        # Any other spelling would be looked up without knowing whose clone it is.
+        self.own("alice")
+        prompt = self.s3.objects["voice_clones/alice/prompt.safetensors"]
+        for key in (
+            "voice_clones//alice/prompt.pt",
+            "/voice_clones/alice/prompt.pt",
+            "voice_clones/alice/prompt.pt\n",
+            "voice_clones/alice",
+            "alice/prompt.pt",
+            "../alice",
+            "alice\n",
+            " alice",
+            "a" * 65,
+        ):
+            self.s3.objects[key] = self.s3.objects[tts_server._prompt_object(key)] = prompt
+            for consumer in (None, "argus-mask"):
+                with self.assertRaisesRegex(tts_server.RequestRefused, "not found", msg=repr(key)):
+                    tts_server._load_clone_for(key, consumer)
+
+    def test_the_owner_check_and_the_load_hold_the_clones_lock(self):
+        self.own("alice")
+        lock = tts_server._clone_lock("alice")  # kept referenced: the registry is weak
+        held = []
+        with contextlib.ExitStack() as stack:
+            for name in ("_owned_by_another", "_get_clone_prompt"):
+                real = getattr(tts_server, name)
+
+                def recording(*args, real=real):
+                    held.append(lock.locked())
+                    return real(*args)
+
+                stack.enter_context(mock.patch.object(tts_server, name, recording))
+            tts_server._load_clone_for("voice_clones/alice/prompt.pt", "argus-mask")
+        self.assertEqual(held, [True, True])
 
     def test_another_consumer_gets_404_and_changes_nothing(self):
         self.own("alice")
@@ -1100,6 +1760,41 @@ class OwnerTests(_Base):
             for call in (self.download, self.import_, self.clone, self.delete):
                 self.assertEqual(call(COMPOSER).status_code, 404)
         self.assertEqual(held, [True] * 4)
+
+    def test_cancelling_request_does_not_release_clone_lock_while_worker_thread_runs(self):
+        import asyncio
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        real_owned = tts_server._owned_by_another
+
+        def blocking_owned(companion_id, consumer):
+            entered.set()
+            release.wait(5)
+            return real_owned(companion_id, consumer)
+
+        self.own("alice")
+
+        async def scenario():
+            task = asyncio.create_task(tts_server.delete_clone("alice", consumer="argus-mask"))
+            await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            lock = tts_server._clone_locks.get("alice")
+            still_held = lock is not None and lock.locked()
+            release.set()
+            # Give the worker thread a moment to finish and release the lock.
+            for _ in range(50):
+                if lock is None or not lock.locked():
+                    break
+                await asyncio.sleep(0.02)
+            return still_held, (lock is None or not lock.locked())
+
+        with mock.patch.object(tts_server, "_owned_by_another", blocking_owned):
+            still_held, released_after = asyncio.run(scenario())
+        self.assertTrue(still_held, "cancelling the request released the clone lock while the worker thread still ran")
+        self.assertTrue(released_after)
 
 
 class FakeTensorEqualityTests(unittest.TestCase):

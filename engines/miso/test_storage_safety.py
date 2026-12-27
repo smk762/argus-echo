@@ -4,6 +4,7 @@ a write survives a concurrent delete's pruning, and S3 has no default credential
 import os
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -67,6 +68,47 @@ class LocalStorageTest(unittest.TestCase):
             self.storage.put("generated/a.wav", b"data")
         self.assertEqual(self._all_files(), [])
 
+    def test_list_keys_keeps_real_keys_named_like_temp_files(self):
+        # Keys a client chooses through put() are listed; only put()'s own in-flight temp files are hidden.
+        self.storage.put("generated/report.tmp", b"a")
+        self.storage.put("generated/notes.tmp-draft", b"b")
+        self.storage.put("generated/a.wav", b"c")
+        leftover = f"generated/a.wav.tmp-{uuid.uuid4().hex}"
+        with open(os.path.join(self.root, leftover), "wb") as f:
+            f.write(b"partial")
+        self.assertEqual(
+            sorted(self.storage.list_keys("generated/")),
+            ["generated/a.wav", "generated/notes.tmp-draft", "generated/report.tmp"],
+        )
+
+    def test_list_keys_includes_siblings_of_a_directory_the_prefix_names(self):
+        for key in ("voices/a/1.wav", "voices/a.json", "voices/b.json"):
+            self.storage.put(key, b"x")
+        self.assertEqual(sorted(self.storage.list_keys("voices/a")), ["voices/a.json", "voices/a/1.wav"])
+        self.assertEqual(self.storage.list_keys("voices/a/"), ["voices/a/1.wav"])
+
+    def test_list_keys_takes_a_prefix_in_any_form_path_resolves(self):
+        """_path() normalises the prefix it walks, so the filter must compare against the same form: a
+        "./voices/" or "voices//" used to list nothing, and nothing said why."""
+        self.storage.put("voices/a/prompt.pt", b"x")
+        self.storage.put("voices-old/b/prompt.pt", b"x")
+        for prefix in ("voices/", "./voices/", "/voices/", "voices//", "voices/./"):
+            self.assertEqual(self.storage.list_keys(prefix), ["voices/a/prompt.pt"], prefix)
+        for prefix in ("voices/a/pro", "./voices/a/pro", "voices//a/pro"):  # a partial name is still a prefix
+            self.assertEqual(self.storage.list_keys(prefix), ["voices/a/prompt.pt"], prefix)
+        for prefix in ("", "/", "./"):
+            self.assertEqual(len(self.storage.list_keys(prefix)), 2, prefix)
+
+    def test_a_url_names_the_stored_key_with_reserved_characters_encoded(self):
+        """A key with "#", "?", "%" or a space gave a URL that a client resolves to another path (or none), and
+        put() returned the key as given although it stores the normalised one."""
+        key = "generated/50% off? take #1.wav"
+        url = self.storage.put(key, b"RIFF")
+        self.assertEqual(url, "http://x/media/generated/50%25%20off%3F%20take%20%231.wav")
+        self.assertEqual(self.client.get(url.removeprefix("http://x")).content, b"RIFF")
+        self.assertEqual(self.storage.put("generated//./b.wav", b"RIFF"), "http://x/media/generated/b.wav")
+        self.assertEqual(self.storage.url_for("generated/a.wav"), "http://x/media/generated/a.wav")
+
     def test_put_survives_a_delete_pruning_its_directory(self):
         real_makedirs = os.makedirs
         pruned = []
@@ -107,13 +149,21 @@ class S3CredentialsTest(unittest.TestCase):
                 probe.doCleanups()
 
     def test_no_default_credentials(self):
-        for env in ({}, {"S3_ACCESS_KEY_ID": "key"}, {"S3_ACCESS_KEY_ID": "", "S3_SECRET_ACCESS_KEY": "secret"}):
+        key, secret = "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"
+        for env, missing in (
+            ({}, (key, secret)),
+            ({key: "key"}, (secret,)),
+            ({key: "", secret: "secret"}, (key,)),
+            ({key: "key", secret: "  "}, (secret,)),
+        ):
             with mock.patch.dict("os.environ", env):
                 for name in ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"):
                     if name not in env:
                         os.environ.pop(name, None)
-                with self.assertRaisesRegex(RuntimeError, "S3_ACCESS_KEY_ID"):
+                with self.assertRaises(RuntimeError, msg=env) as refused:
                     srv.S3Storage()
+                for name in missing:
+                    self.assertIn(name, str(refused.exception), env)
 
     def test_an_unusable_endpoint_is_refused_at_startup(self):
         creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
@@ -154,6 +204,7 @@ class S3CredentialsTest(unittest.TestCase):
         with mock.patch.dict("os.environ", env):
             store = srv.S3Storage()
         self.assertEqual(store.url_for("generated/a.wav"), "https://cdn.example/voice/generated/a.wav")
+        self.assertEqual(store.url_for("generated/a b#c.wav"), "https://cdn.example/voice/generated/a%20b%23c.wav")
 
     def test_an_unusable_public_url_is_refused_at_startup(self):
         creds = {"S3_ACCESS_KEY_ID": "key", "S3_SECRET_ACCESS_KEY": "secret"}
@@ -176,6 +227,18 @@ class S3CredentialsTest(unittest.TestCase):
             store = self._s3_with_head_error(code)
             self.assertFalse(store.exists("voice_clones/alice/prompt.pt"), code)
             self.assertFalse(store.delete("voice_clones/alice/prompt.pt"), code)
+            store._client.delete_object.assert_not_called()
+
+    def test_missing_bucket_404_is_raised_not_reported_missing(self):
+        from botocore.exceptions import ClientError
+
+        for code in ("404", "NotFound"):
+            store = self._s3_with_head_error(code)
+            store._client.head_bucket.side_effect = ClientError({"Error": {"Code": "404"}}, "HeadBucket")
+            with self.assertRaises(ClientError, msg=code):
+                store.exists("voice_clones/alice/prompt.pt")
+            with self.assertRaises(ClientError, msg=code):
+                store.delete("voice_clones/alice/prompt.pt")
             store._client.delete_object.assert_not_called()
 
     def test_other_s3_errors_are_raised_not_reported_missing(self):

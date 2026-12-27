@@ -109,6 +109,15 @@ class TranscribeTest(EngineTest):
         self.assertEqual(set(body["segments"][0]), {"start", "end", "text"})
         self.assertIsNone(self.backend.calls[0]["language"])
 
+    def test_transcribe_writes_no_audio_or_transcript(self):
+        """The engine stores nothing: the only disk write in the server is MP4 decode's temp file."""
+        source = Path(__file__).resolve().parents[1] / "stt_server.py"
+        text = source.read_text()
+        self.assertEqual(text.count("fh.write("), 1)
+        self.assertIn("TemporaryDirectory", text)
+        r = self.post()
+        self.assertEqual(r.status_code, 200, r.text)
+
     def test_language_is_normalised_and_passed_through(self):
         r = self.post(language="en-US")
         self.assertEqual(r.status_code, 200, r.text)
@@ -245,6 +254,17 @@ class TranscribeTest(EngineTest):
             r = self.post()
         self.assertEqual(r.status_code, 503)
         self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
+
+    def test_a_backend_factory_that_raises_leaves_error_not_loading(self):
+        def boom():
+            raise RuntimeError("no such device")
+
+        with mock.patch.object(stt_server, "backend_factory", boom):
+            r = self.post()
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(stt_server.mgr.state, stt_server.ModelState.ERROR)
+        self.assertEqual(stt_server.mgr.error, "no such device")
+        self.assertEqual(self.client.get("/health").json()["model_state"], "error")
 
     def test_a_failed_load_is_freed_before_the_retry(self):
         class BrokenOnce(FakeBackend):
@@ -514,15 +534,33 @@ class LifecycleTest(EngineTest):
             m.keep_alive_gpu = m.keep_alive_cpu = -1
             await m.ensure_loaded()
             broken = self.backend
-            await m.unload()
+            self.assertFalse(await m.unload())
             self.assertIsNone(m.backend)
-            self.assertNotIn(m.state, (stt_server.ModelState.GPU, stt_server.ModelState.CPU))
+            self.assertEqual(m.state, stt_server.ModelState.ERROR)
             async with m.lease() as backend:
                 self.assertIsNot(backend, broken)
             self.assertEqual(len(FakeBackend.instances), 2)
 
         with mock.patch.object(stt_server, "backend_factory", BadFree):
             asyncio.run(go())
+
+    def test_admin_unload_reports_error_when_free_fails(self):
+        class BadFree(FakeBackend):
+            def free(self):
+                super().free()
+                raise RuntimeError("CUDA error: an illegal memory access")
+
+        with (
+            mock.patch.object(stt_server, "backend_factory", BadFree),
+            mock.patch.dict(os.environ, {"ARGUS_ADMIN_TOKEN": "test-admin-token"}),
+        ):
+            asyncio.run(stt_server.mgr.ensure_loaded())
+            r = self.client.post("/admin/unload", headers={"Authorization": "Bearer test-admin-token"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["status"], "error")
+        self.assertFalse(body["unloaded"])
+        self.assertEqual(body["model_state"], "error")
 
     def test_a_failed_move_to_ram_frees_the_backend_and_the_eviction_loop_ends_cleanly(self):
         class BadMove(FakeBackend):
@@ -605,7 +643,7 @@ class AdminAuthTest(EngineTest):
 
 
 def _fail_open_admin_lines(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    """Lines that assign `_admin_open`, or call ``bearer`` anywhere without it being provably closed."""
     return sorted(
         node.lineno
         for node in ast.walk(ast.parse(source))
@@ -618,6 +656,22 @@ def _binds_admin_open(node: ast.AST) -> bool:
         return any(_names_admin_open(target) for target in node.targets)
     if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
         return _names_admin_open(node.target)
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _names_admin_open(node.target)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return any(_names_admin_open(item.optional_vars) for item in node.items if item.optional_vars is not None)
+    if isinstance(node, ast.ExceptHandler):
+        return node.name is not None and node.name == "_admin_open"
+    if isinstance(node, ast.Import):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
@@ -634,10 +688,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    return name == "bearer" and any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+    if name != "bearer":
+        return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
+    return any(
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -660,6 +721,21 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
+    "for loop": "for _admin_open in []:\n    pass\n",
+    "async for": "async def f():\n    async for _admin_open in []:\n        pass\n",
+    "with optional_vars": "with x() as _admin_open:\n    pass\n",
+    "async with optional_vars": "async def f():\n    async with x() as _admin_open:\n        pass\n",
+    "except handler": "try:\n    pass\nexcept Exception as _admin_open:\n    pass\n",
+    "import": "import _admin_open\n",
+    "import as": "import other as _admin_open\n",
+    "import from": "from m import _admin_open\n",
+    "import from as": "from m import other as _admin_open\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
@@ -799,6 +875,8 @@ class StreamTest(EngineTest):
             ws.send_text(json.dumps({"type": "end"}))
             msgs = self.collect(ws, {"final"})
         self.assertEqual(msgs[-1]["type"], "final")
+        self.assertEqual(self.backend.calls[0]["n"], 13 * stt_server.VAD_FRAME)
+        self.assertEqual(msgs[-1]["end"], round(13 * stt_server.VAD_FRAME / stt_server.SAMPLE_RATE, 3))
 
     def test_silence_only_sends_nothing_and_loads_nothing(self):
         with self.client.websocket_connect("/transcribe/stream") as ws:

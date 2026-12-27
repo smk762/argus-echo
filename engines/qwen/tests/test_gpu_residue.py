@@ -11,7 +11,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-if "torch" not in sys.modules:
+try:
+    import torch  # noqa: F401
+except ImportError:
     _torch = types.ModuleType("torch")
     _torch.device = lambda d: d
     _torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
@@ -121,22 +123,34 @@ class SpeechTokenizerMovesWithTheModelTest(unittest.TestCase):
 
 class S3EndpointRefusedAtStartupTest(unittest.TestCase):
     def _check(self, **overrides):
-        values = {"S3_ACCESS_KEY_ID": "k", "S3_SECRET_ACCESS_KEY": "s", "S3_ENDPOINT_URL": "https://s3.example",
-                  "S3_BUCKET_NAME": "voice-qwen", "S3_PUBLIC_URL": "", **overrides}
+        values = {
+            "S3_ACCESS_KEY_ID": "k",
+            "S3_SECRET_ACCESS_KEY": "s",
+            "S3_ENDPOINT_URL": "https://s3.example",
+            "S3_BUCKET_NAME": "voice-qwen",
+            "S3_PUBLIC_URL": "",
+            **overrides,
+        }
         with mock.patch.multiple(tts_server, **values):
             tts_server._require_s3_credentials()
 
     def _upload_url(self, **overrides):
-        values = {"S3_ENDPOINT_URL": "https://s3.example", "S3_BUCKET_NAME": "voice-qwen", "S3_PUBLIC_URL": "",
-                  "_get_s3_client": lambda: mock.Mock(), **overrides}
+        values = {
+            "S3_ENDPOINT_URL": "https://s3.example",
+            "S3_BUCKET_NAME": "voice-qwen",
+            "S3_PUBLIC_URL": "",
+            "_get_s3_client": lambda: mock.Mock(),
+            **overrides,
+        }
         with mock.patch.multiple(tts_server, **values):
             return tts_server._upload_to_s3(b"wav", "generated/a.wav")
 
     def test_the_public_url_defaults_to_the_configured_endpoint_and_bucket(self):
         for public in ("", "  "):  # compose passes an empty S3_PUBLIC_URL when the deployment sets none
             with self.subTest(public=public):
-                url = self._upload_url(S3_ENDPOINT_URL="https://s3.example:9000/", S3_BUCKET_NAME="clones",
-                                       S3_PUBLIC_URL=public)
+                url = self._upload_url(
+                    S3_ENDPOINT_URL="https://s3.example:9000/", S3_BUCKET_NAME="clones", S3_PUBLIC_URL=public
+                )
                 self.assertEqual(url, "https://s3.example:9000/clones/generated/a.wav")
 
     def test_an_explicit_public_url_is_kept(self):
@@ -166,6 +180,43 @@ class HealthNamesTheCudaContextTest(unittest.TestCase):
     def test_gpu_block_says_whether_a_context_is_held(self):
         with mock.patch.dict(sys.modules, {"torch": _fake_torch([], initialized=False)}):
             self.assertIs(tts_server._resident_gpu()["cuda_context"], False)
+
+
+class FailedMoveFreesModelsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_move_unpins_models_before_empty_cache_and_clears_move_task(self):
+        import gc
+        import weakref
+
+        class _OomModule(_Module):
+            def to(self, device):
+                raise RuntimeError(f"CUDA out of memory moving {self}")
+
+        mgr = TTSModelManager()
+        base = _Wrapper()
+        custom = _Wrapper()
+        custom.model = _OomModule()
+        refs = (weakref.ref(base), weakref.ref(custom), weakref.ref(custom.model))
+        mgr._base_model = base
+        mgr._custom_model = custom
+        mgr._state = tts_server.ModelState.CPU
+        del base, custom
+
+        freed_at_empty_cache: list[list[bool]] = []
+        torch = _fake_torch([])
+        torch.cuda.empty_cache = lambda: freed_at_empty_cache.append([r() is None for r in refs])
+
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch}),
+            mock.patch.object(tts_server, "DEVICE", "cuda:0"),
+            self.assertRaisesRegex(RuntimeError, "CUDA out of memory"),
+        ):
+            await mgr.ensure_gpu()
+
+        gc.collect()
+        self.assertEqual(mgr.state, tts_server.ModelState.ERROR)
+        self.assertIsNone(mgr._move_task)
+        self.assertEqual(freed_at_empty_cache, [[True, True, True]])
+        self.assertEqual([r() for r in refs], [None, None, None])
 
 
 if __name__ == "__main__":

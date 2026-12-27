@@ -11,7 +11,7 @@ tags: [storage, s3, cloning]
 
 ## Context and problem
 
-Every TTS engine stores its voice clones at the same key, `voice_clones/<id>/prompt.pt`, each in its own format
+Every TTS engine stores its voice clones at the same key, `voice_clones/<id>/prompt.safetensors`, each in its own format
 (`4cae4c0`). Where agent-composer ran them, XTTS and Qwen shared one bucket, so one engine could overwrite another's
 clone (`4cae4c0`: "a shared bucket (as agent-composer's xtts and tts had) lets one overwrite another").
 

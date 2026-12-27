@@ -163,6 +163,16 @@ class EdgeFadeTest(unittest.TestCase):
         self.assertEqual(whole[0], 0.0)
         self.assertEqual(whole[-1], 0.0)
 
+    def test_fade_in_multichannel_audio(self):
+        # 2D array shaped (frames, channels)
+        audio = np.ones((100, 2), dtype=np.float32)
+        faded = srv._fade_in(audio, 0, 50)
+        self.assertEqual(faded.shape, (100, 2))
+        self.assertEqual(faded[0, 0], 0.0)
+        self.assertEqual(faded[0, 1], 0.0)
+        self.assertAlmostEqual(faded[-1, 0], 1.0)
+        self.assertAlmostEqual(faded[-1, 1], 1.0)
+
 
 def _pcm_b64(samples):
     return base64.b64encode(np.asarray(samples, dtype="<f4").tobytes()).decode()
@@ -243,6 +253,12 @@ class RequestContextTest(unittest.TestCase):
         gen.max_seq_len = 10  # the reference alone overflows
         with self.assertRaises(ValueError):
             self._prepare([{"text": "a", "audio": _pcm_b64(np.zeros(FRAME))}], gen=gen)
+
+    def test_zero_sample_decoded_context_audio_is_rejected(self):
+        req = srv.SynthesiseRequest(text="the next sentence", context=[{"text": "a", "audio": _pcm_b64(np.zeros(FRAME))}])
+        with mock.patch.object(srv, "_decode_context_audio", return_value=np.zeros(0, dtype=np.float32)):
+            with self.assertRaisesRegex(ValueError, r"context\[0\]\.audio is empty"):
+                srv._request_context_segments(req, 0)
 
     def test_bad_context_is_a_value_error(self):
         ok = _pcm_b64(np.zeros(FRAME))

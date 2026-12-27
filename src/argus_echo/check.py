@@ -1,7 +1,7 @@
 """Check a running engine against the argus-echo contracts it advertises.
 
-``/health`` names the engine's capabilities (``tts``, ``stt``); one that names none is a ``tts`` engine. Only the
-matching checks run. Read-only by default: ``/health``, ``/speakers`` and ``/clones`` load nothing. ``speak`` also
+``/health`` names the engine's capabilities (``tts``, ``stt``), and only the matching checks run. One that names none is
+checked as ``tts``: a fallback for older and third-party engines, reported as one. Read-only by default: ``/health``, ``/speakers`` and ``/clones`` load nothing. ``speak`` also
 streams one utterance and ``transcribe`` posts one clip, and either loads the model if it is not loaded (that can
 take minutes for Miso 8B).
 """
@@ -27,6 +27,7 @@ from argus_echo.contract import (
     SynthesiseRequest,
     Weights,
     stream_identity,
+    stream_watermark,
     weights_fingerprint,
 )
 from argus_echo.contract.stt import TRANSCRIBE_PATH, Transcription
@@ -73,6 +74,18 @@ def _get_json(client: httpx.Client, report: Report, path: str) -> object | None:
         return None
 
 
+def _named_capabilities(health: dict) -> tuple[tuple[str, ...], str]:
+    """The capabilities *health* names, or ``DEFAULT_CAPABILITIES`` and why ``check`` fell back to them."""
+    if "capabilities" not in health:
+        return DEFAULT_CAPABILITIES, "/health has no `capabilities`"
+    named = health["capabilities"]
+    if not isinstance(named, list) or not all(isinstance(c, str) for c in named):
+        return DEFAULT_CAPABILITIES, "/health `capabilities` is not a list of strings"
+    if not named:
+        return DEFAULT_CAPABILITIES, "/health `capabilities` is empty"
+    return tuple(named), ""
+
+
 def check(
     url: str,
     *,
@@ -94,6 +107,7 @@ def check(
     with httpx.Client(base_url=url, timeout=timeout, transport=transport) as client:
         loaded = False
         capabilities: tuple[str, ...] = DEFAULT_CAPABILITIES
+        fallback = "/health could not be read"
         body = _get_json(client, report, "/health")
         if body is not None:
             try:
@@ -104,19 +118,22 @@ def check(
                 extra = body if isinstance(body, dict) else {}
                 engine = extra.get("engine") or "?"
                 loaded = health.model_state in ("gpu", "cpu")
-                advertised = extra.get("capabilities")
-                if isinstance(advertised, list) and advertised and all(isinstance(c, str) for c in advertised):
-                    capabilities = tuple(advertised)
+                capabilities, fallback = _named_capabilities(extra)
                 report.add(
                     "GET /health",
                     True,
                     f"engine={engine} model={extra.get('model')} model_state={health.model_state} busy={health.busy} "
-                    f"capabilities={','.join(capabilities)}",
+                    f"capabilities={'none named' if fallback else ','.join(capabilities)}",
                 )
                 _check_service(report, extra)
                 _check_support(report, extra)
                 _check_identity(report, extra)
 
+        if fallback:
+            served = ",".join(capabilities)
+            report.add(
+                "capabilities", True, f"fallback: {fallback}, so checking it as {served}, which it may not serve"
+            )
         if "tts" in capabilities:
             _check_tts(
                 client, report, loaded=loaded, speak=speak, speaker=speaker, speak_timeout=speak_timeout, token=token
@@ -151,8 +168,8 @@ def _check_service(report: Report, health: dict) -> None:
 
 def _check_support(report: Report, health: dict) -> None:
     """Report the languages and honoured request fields ``/health`` lists (:class:`EngineSupport`). An engine from
-    before they were added sends neither and is not failed for that. A list that isn't strings, an empty string, or
-    no languages at all fails."""
+    before they were added sends neither and is not failed for that. A list that isn't strings, an empty string, an
+    explicit null for a field the engine did send, or no languages at all fails."""
     if "languages" not in health and "honoured_fields" not in health:
         return
     try:
@@ -165,13 +182,16 @@ def _check_support(report: Report, health: dict) -> None:
     parts, ok = [], True
     for name, values in (("languages", support.languages), ("honoured_fields", support.honoured_fields)):
         if values is None:
+            if name in health:  # the key is there but explicitly null, so nothing was named: that fails
+                ok = False
+                parts.append(f"{name} is null")
             continue
         if (name == "languages" and not values) or not all(v.strip() for v in values):
             ok = False
             parts.append(f"{name} is empty or names an empty value")
         else:
             parts.append(f"{name}={','.join(values)}")
-    report.add("support", ok, "; ".join(parts))
+    report.add("support", ok, "; ".join(parts) or "neither languages nor honoured_fields was named")
 
 
 def _check_identity(report: Report, health: dict) -> None:
@@ -227,8 +247,10 @@ def _check_tts(
         speakers = _get_json(client, report, "/speakers")
         if speakers is not None:
             items = speakers.get("speakers") if isinstance(speakers, dict) else None
-            ok = isinstance(items, list)
-            report.add("GET /speakers", ok, f"{len(items)} speaker(s)" if ok else "no `speakers` list")
+            if isinstance(items, list):
+                report.add("GET /speakers", True, f"{len(items)} speaker(s)")
+            else:
+                report.add("GET /speakers", False, "no `speakers` list")
     else:
         report.add("GET /speakers", True, "skipped: the model is not loaded, and listing speakers may load it")
 
@@ -246,8 +268,10 @@ def _check_tts(
                 items = r.json().get("clones")
             except (ValueError, AttributeError):
                 items = None
-            ok = isinstance(items, list)
-            report.add("GET /clones", ok, f"{len(items)} clone(s)" if ok else "no `clones` list")
+            if isinstance(items, list):
+                report.add("GET /clones", True, f"{len(items)} clone(s)")
+            else:
+                report.add("GET /clones", False, "no `clones` list")
 
     if speak:
         _check_stream(client, report, SynthesiseRequest(text=speak, speaker=speaker), speak_timeout, token)
@@ -323,6 +347,7 @@ def _check_stream(
             try:
                 fmt = StreamFormat.from_headers(r.headers)
                 identity = stream_identity(r.headers)
+                watermark = stream_watermark(r.headers)
                 width = fmt.sample_width
             except (ValueError, KeyError) as exc:
                 report.add(name, False, f"bad stream headers: {exc}")
@@ -344,11 +369,11 @@ def _check_stream(
     audio_s = fmt.seconds(n_bytes)
     weights = ""
     if identity["weights_fingerprint"]:
-        model = f"{identity['model']} " if identity["model"] else ""
+        model = f"{identity['model']} " if identity["model"] and identity["model"] != identity["checkpoint"] else ""
         weights = f"; {model}{identity['checkpoint'] or 'stock'} weights {identity['weights_fingerprint']}"
     report.add(
         name,
         True,
         f"{audio_s:.2f} s of {fmt.audio_format} {fmt.sample_rate} Hz x{fmt.channels}; "
-        f"first byte {first:.2f} s, total {total:.2f} s (RTF {total / audio_s:.2f}){weights}",
+        f"first byte {first:.2f} s, total {total:.2f} s (RTF {total / audio_s:.2f}); watermark {watermark}{weights}",
     )

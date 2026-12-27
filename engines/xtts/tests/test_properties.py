@@ -50,7 +50,24 @@ def tensors(draw, shapes):
         with np.errstate(over="ignore"):  # a value past the dtype's range becomes infinity, which is the point
             array.fill(draw(ODD_FLOATS))
             array.flat[draw(st.integers(0, array.size - 1))] = draw(ODD_FLOATS)
+    elif array.size and array.dtype.kind == "i":
+        info = np.iinfo(array.dtype)
+        values = st.integers(int(info.min), int(info.max))
+        fill = draw(values)
+        array.fill(fill)
+        array.flat[draw(st.integers(0, array.size - 1))] = draw(values.filter(lambda v: v != fill))
     return array
+
+
+@shared_fixture
+@given(array=tensors(st.just((8,))).filter(lambda a: a.dtype.kind == "i"))
+def test_integer_tensors_hold_one_value_and_one_other(array):
+    """Integer dtypes get the same uniform fill plus one differing element as float dtypes (the int32 draw was dead).
+
+    Only integer arrays reach the body: the assertion used to sit under an `if`, so a strategy that stopped drawing
+    them would have passed. Now it fails the filter's health check instead."""
+    assert array.dtype.kind == "i"
+    assert len(np.unique(array)) == 2
 
 
 @st.composite
@@ -284,7 +301,7 @@ def _assert_answered(env, response) -> None:  # noqa: F811
         return
     companion_id = response.json()["companion_id"]
     assert xs._COMPANION_ID_RE.fullmatch(companion_id)
-    assert set(env.s3.objects) == {f"voice_clones/{companion_id}/prompt.pt", f"voice_clones/{companion_id}/meta.json"}
+    assert set(env.s3.objects) == {f"voice_clones/{companion_id}/prompt.safetensors", f"voice_clones/{companion_id}/meta.json"}
     stored = json.loads(env.s3.objects[f"voice_clones/{companion_id}/meta.json"])
     assert stored["companion_id"] == companion_id
     json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")  # what any later response must carry

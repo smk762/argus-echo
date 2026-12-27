@@ -6,9 +6,10 @@ differ are in [api.md](api.md); this page is Miso's detail. The contract started
 as XTTS-v2's, so field names
 such as `voice_clone_id`, `companion_id` and `gpt_cond_len` come from XTTS.
 
-Errors are JSON: `{"error": "<message>", ...}`. A body that fails schema
-validation (missing `text`, wrong types) gets FastAPI's standard 422
-`{"detail": [...]}` instead.
+Handler errors are JSON: `{"error": "<message>", ...}`. A body that fails request-schema
+validation before the handler runs (omitted or `null` `text`, or wrong types) gets FastAPI's standard 422
+`{"detail": [...]}` instead; a present string `text` that is empty (`""`) or whitespace-only passes schema
+validation and returns `422 {"error": "text is required"}`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -31,7 +32,7 @@ These apply to `/synthesise` and `/synthesise/stream`. `/admin/wake` can also re
 
 | Status | Body `error` | Meaning | Retry? |
 | --- | --- | --- | --- |
-| 422 | `text is required` | Empty or whitespace `text` | No |
+| 422 | `text is required` | Present string `text` is empty (`""`) or whitespace-only (omitted or non-string `text` fails schema validation and returns FastAPI's `{"detail": [...]}`) | No |
 | 422 | `Miso supports English only (language 'en'); got '…'` | `language` is not `en` or a region of it (`en-US`, `en_GB`). Body adds `supported_languages: ["en"]`. Checked before the model loads | No |
 | 422 | various | Bad `voice_clone_id` (`Voice clone not found: …`), non-integer `speaker`, bad `context`, or reference + text too long for the prompt. (A non-finite `temperature` fails schema validation instead: FastAPI's `{"detail": [...]}` 422) | No |
 | 503 | `Model still loading` | Another request is loading the model | Yes |
@@ -55,14 +56,14 @@ Request (`application/json`):
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `text` | string | required | English only |
-| `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id` |
+| `voice_clone_id` | string | `null` | A clone's `voice_clone_id` (`voice_clones/<id>/prompt.pt`) or bare `companion_id`. An owned clone speaks only for its owner: send `Authorization: Bearer <token>` with the owner's `ARGUS_ECHO_CLONE_TOKENS` token. Anyone else gets the `422 Voice clone not found` a missing clone gets ([owners](api.md#clone-owners)); a clone with no recorded owner is open to every caller |
 | `speaker` | string | `null` | Integer speaker id as a string (`"0"`, `"1"`). Ignored when `voice_clone_id` is set. Default `MISO_DEFAULT_SPEAKER` |
 | `temperature` | number | `null` | Clamped to 0.1–1.5. Order of precedence: request, then the clone's `meta.json`, then `MISO_TEMPERATURE` |
 | `topk` | integer | `null` | At least 1 (0 or negative is 422). Above 200 is clamped to 200; the sampler also clamps to the codebook size. Same precedence, falling back to `MISO_TOPK` |
 | `context` | array | `null` | Previous utterances for continuity, oldest first. See [Context](#context) |
 | `seed` | integer | `null` | `0` to `4294967295`. Seeds the sampler before generation (python, numpy, torch CPU and CUDA). Without a clone it also fixes the otherwise random voice. See [api.md](api.md#reproducibility) |
 | `language` | string | `"en"` | `en`, or a region of it (`en-US`, `en_GB`). Anything else is `422`: Miso speaks English only |
-| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; a stream is stretched chunk by chunk and its concatenation equals `/synthesise`'s audio. `1.0` leaves it untouched |
+| `speed` | number | `null` | Speaking rate, `0.7` to `1.5` (clamped; unset, not positive or not finite is `1.0`). The audio is time-stretched after synthesis with the pitch kept (WSOLA), before the edge fades; a stream is stretched chunk by chunk, which gives the same samples as stretching the whole clip, but it is a separate sampling run, so its concatenation is not the same as `/synthesise`'s audio. `1.0` leaves it untouched |
 | `voice_description`, `instruction`, `emotion` | — | — | Accepted for XTTS compatibility and ignored |
 
 Response `200`:
@@ -73,7 +74,11 @@ Response `200`:
   "duration": 2.48,
   "duration_seconds": 2.48,
   "format": "wav",
-  "seed": null
+  "seed": null,
+  "engine": "miso",
+  "model": "MisoLabs/MisoTTS",
+  "clone": null,
+  "renderer": "local"
 }
 ```
 
@@ -96,7 +101,12 @@ Response `200`, `Content-Type: application/octet-stream`, headers:
 | `X-Sample-Rate` | `24000` |
 | `X-Audio-Format` | `pcm_f32le` |
 | `X-Channels` | `1` |
+| `X-Echo-Watermark` | `none`: the stream is not watermarked, unlike `/synthesise` |
 | `Cache-Control` | `no-store` |
+| `X-Echo-Engine` | `miso` |
+| `X-Echo-Model` | `MISO_MODEL` |
+| `X-Echo-Clone` | The `voice_clone_id` that spoke it, percent-encoded; empty when none was used |
+| `X-Echo-Renderer` | `local` |
 
 **Format:** little-endian IEEE float32 samples, mono, 24 kHz, no header. Every 4
 bytes is one sample in [-1, 1]. Chunks can be any multiple of 4 bytes; join
@@ -104,6 +114,8 @@ them in order. The joined stream gets the same edge fades and length budget as
 `/synthesise`, but it is a separate sampling run (so not the same audio), and
 streamed audio is **not watermarked**: the
 watermark needs the whole clip, which would cost the low first-byte latency.
+That is a deliberate exception, and `X-Echo-Watermark: none` states it on each
+response so a client can label the audio.
 (The server holds back the last `MISO_FADE_OUT_MS` of each chunk until it knows
 whether more follows, so the fades match.)
 
@@ -111,9 +123,13 @@ Error behaviour:
 
 - Validation, load, OOM and busy errors are reported **before** streaming
   starts, as a normal JSON error with the status codes above.
-- Once the 200 has been sent there is no way to report an error. If generation
+- Once the 200 has been sent there is no status left to report an error with. If generation
   fails, passes its deadline, or produces nothing for `MISO_STREAM_CHUNK_TIMEOUT_S`,
-  the stream just ends early. The server logs the reason.
+  the server aborts the response: the connection closes without the chunked body's
+  terminating chunk, so an HTTP client reports an incomplete read (httpx raises
+  `RemoteProtocolError`, `curl` exits 18). A stream that ends cleanly is a complete
+  utterance; treat an incomplete one as failed and don't keep or replay its audio. The
+  server logs the reason.
 - A client that stops reading for `MISO_STREAM_STALL_S` is dropped and the GPU
   is released.
 
@@ -175,7 +191,7 @@ Response `200`:
 - `flags` can include `clipping`, `noisy`, `very_short`, `vad_no_speech`,
   `vad_failed:…`, `unreadable:…`.
 - `speech_seconds` is `0` with `vad_no_speech`. With `vad_failed:…` it is
-  unknown and falls back to `raw_seconds`.
+  unknown and is `null`.
 - `order` lists clip indexes best first; `rank` is each clip's position in it.
 - `consistency` is always `null`: Miso has no speaker embedding to compare clips with.
 - `gpt_cond_len` is `MISO_REF_MAX_SECONDS`, kept under the XTTS key name.
@@ -195,10 +211,11 @@ Request: `multipart/form-data`:
 | Field | Required | Notes |
 | --- | --- | --- |
 | `audio` | yes, one or more | Reference clips. Each is converted to mono 24 kHz, high-passed, VAD-trimmed (when `MISO_PREPROCESS=1`) and loudness-normalised, then all are joined and capped at `MISO_REF_MAX_SECONDS` |
-| `companion_id` | yes | Storage id. Used as given in `voice_clones/<companion_id>/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json`. Another consumer's clone is not replaced: `404` ([owners](api.md#clone-owners)) |
+| `companion_id` | yes | Storage id, stored as `voice_clones/<companion_id>/`. Must match `^[A-Za-z0-9_-]{1,64}$` (no `/`, `.` or `..`; surrounding whitespace is trimmed), else `422`, so it can't leave `voice_clones/`; cloning the same id again replaces the clone but keeps any `temperature`/`topk` in its `meta.json`. Another consumer's clone is not replaced: `404` ([owners](api.md#clone-owners)) |
 | `reference_text` | no | Transcript of the reference audio. Strongly recommended. If empty and `MISO_STT_URL` is set, each stored clip (trimmed, and cut at the cap) is sent to that engine's `POST /transcribe` and the texts are joined in clip order. A clip the cap cuts to under 0.5 s is not transcribed. A `reference_text` that no longer matches what is stored (a clip failed preprocessing, or the cap cut the reference) is replaced the same way, with the reason in `reference_text_discarded`; without `MISO_STT_URL` that is a `422` |
 | `voice_name` | no | Display name; defaults to `companion_id` |
 | `language` | no | Language of the clips, passed to the STT engine (region dropped: `en-US` → `en`). Default `en` |
+| `consent_id` | no | Consent record id mask recorded. Stored in `meta.json`. Required when `ARGUS_ECHO_REQUIRE_CONSENT=1` ([api.md](api.md#security)) |
 
 Response `200`: the clone's metadata, plus `duration` and a per-clip
 preprocessing report:
@@ -227,8 +244,9 @@ when its answer names them. `num_clips` counts the clips in the clone: not one t
 failed preprocessing, nor one that starts past `MISO_REF_MAX_SECONDS`.
 
 Status: `422` with no clips, more than `MISO_MAX_CLIPS` (10), no usable audio after
-preprocessing, or under 2 s of speech (6 s or more is recommended); `503` while
-the model is loading. When the transcript comes from `MISO_STT_URL` and that fails, the
+preprocessing, under 2 s of speech (6 s or more is recommended), or a
+`reference_text` that no longer matches the stored audio when `MISO_STT_URL` is
+unset; `503` (`Model still loading`) only while another request is loading the model (`/clone-voice` does not load the model itself). When the transcript comes from `MISO_STT_URL` and that fails, the
 clone is refused and nothing is stored: `503` (STT busy, loading or unreachable;
 `Retry-After` passed on, else 5), `504` (no answer within `MISO_STT_TIMEOUT_S` for a
 clip) or `502` (any other STT error, an answer without `text`, or an empty transcript
@@ -239,26 +257,36 @@ written to disk.
 Stored layout, the same as the XTTS engine:
 
 ```
-voice_clones/<companion_id>/prompt.pt   # torch dict: ref_audio, ref_text, speaker, sample_rate, engine
-voice_clones/<companion_id>/meta.json   # the metadata above
+voice_clones/<companion_id>/prompt.safetensors   # as in the clone archive, below
+voice_clones/<companion_id>/meta.json            # the metadata above
 ```
 
-Only the server writes `prompt.pt` (from `/clone-voice`, or re-serialised from a
-validated import), so stored clones keep that format. Archives that leave or enter
-the engine use `prompt.safetensors` instead; see below.
+The stored prompt is the archive's `prompt.safetensors`, read back on synthesis and
+download with the same parser and checks as an import, so the engine never unpickles
+a clone. The `voice_clone_id` is still `voice_clones/<companion_id>/prompt.pt`: treat
+it as an opaque handle, not a storage path. The stored file is `prompt.safetensors`. A
+file at the `prompt.pt` path is a pickle an older version stored: the engine doesn't read it,
+and synthesis or download with that clone is a `422` until
+[the migration](voice-cloning.md#migrate-stored-clones) has converted it.
 
 To pin sampling for a voice, add `"temperature"` and/or `"topk"` to its
 `meta.json`. Request fields still take precedence; invalid values are ignored.
 
 ## GET /clones
 
-Response `200`: `{"clones": [<meta.json>, ...]}`, newest first. `500` if storage can't be listed.
+Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref_text` or `reference_text` field
+(the route takes no token; see [Admin](#admin)). `500` if storage can't be listed.
 
 ## GET /clones/{companion_id}/download
 
+Requires `Authorization: Bearer` with a named consumer's token from `ARGUS_ECHO_CLONE_TOKENS` (`401` without one;
+`503` while no clone tokens are configured, unless `ARGUS_ECHO_CLONE_INSECURE=1` on a loopback bind; see
+[Admin](#admin)). Only a clone's recorded owner may download it ([owners](api.md#clone-owners)).
+
 Response `200`: `application/zip` named `<companion_id>.zip`, holding
-`prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist.
-Clones stored by earlier versions are converted on the way out.
+`prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist or is owned by another
+consumer. `422` for a clone an older version stored that hasn't been
+[migrated](voice-cloning.md#migrate-stored-clones).
 
 The clone archive format:
 
@@ -272,10 +300,19 @@ longer be imported; see below.
 
 ## DELETE /clones/{companion_id}
 
-`companion_id` can be the stored id, a full `voice_clones/<id>/…` key, or the
-clone's display name (matched case-insensitively, and also as a slug).
+`companion_id` can be the stored id, a `voice_clones/<id>` or
+`voice_clones/<id>/prompt.pt` key, or the clone's display name (matched
+case-insensitively, and also as a slug). Pass the exact stored id when you want
+unambiguous deletion: if more than one clone matches (for example, two clones
+with the same display name, or a display name colliding with another clone's
+stored id), the request is treated as ambiguous and deletes nothing (`404`).
+Whatever matches must resolve to one stored id matching `^[A-Za-z0-9_-]{1,64}$`;
+a key with any other path, an empty segment or `..` matches nothing (`404`).
+Ownership is checked on that resolved stored id under its per-clone write lock
+(`404` when another consumer owns it, [owners](api.md#clone-owners)), and only
+that clone's `voice_clones/<id>/` objects are deleted.
 
-Response `200`: `{"status": "deleted", "companion_id": "<as given>"}`. `404` if nothing matched.
+Response `200`: `{"status": "deleted", "companion_id": "<as given>"}`. `404` if nothing matched, the match was ambiguous, or another consumer owns the resolved clone.
 
 ## POST /clones/import
 
@@ -288,7 +325,7 @@ Request: `multipart/form-data`:
 | `archive` | yes | The zip. Must contain a `prompt.safetensors` (up to 64 MB) with a `ref_audio` tensor; `meta.json` (up to 1 MB) is optional |
 | `companion_id` | no | Id to store under. Default: the archive's `companion_id`, then `voice_name`, then its name. Always slugified |
 | `voice_name` | no | Display name override |
-| `replace` | no | `true` overwrites a clone already stored under the target id, unless another consumer owns it (`404`, [owners](api.md#clone-owners)). Default `false` |
+| `replace` | no | `true` overwrites a clone already stored under the target id, unless another consumer owns it (`404`, [owners](api.md#clone-owners)). A clone with no recorded owner can be replaced by any consumer, on purpose. Either way the caller is recorded as the owner. Default `false` |
 
 `prompt.safetensors` is parsed with `safetensors.torch.load`, which reads a JSON
 header and raw tensor bytes, so an archive cannot run code. Nothing uploaded is
@@ -307,8 +344,9 @@ target id already has a clone and `replace` is not `true`; `404` if another
 consumer owns it, whatever `replace` says. `422`
 for a bad zip, a missing or malformed `prompt.safetensors` (including a
 non-integer `speaker`, a non-positive or non-integer `sample_rate`, non-string
-metadata, or a missing or empty `ref_audio`), an archive with only a legacy
-`prompt.pt`, or a `prompt.safetensors` or `meta.json` that is too large.
+metadata, a missing or empty `ref_audio`, or metadata or `meta.json` that names
+another engine), an archive with only a legacy `prompt.pt`, or a
+`prompt.safetensors` or `meta.json` that is too large.
 
 ## GET /speakers
 
@@ -379,8 +417,14 @@ These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
 opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The clone routes
 (`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
 `DELETE /clones/{companion_id}`) need a named consumer's token from
-`ECHO_CLONE_TOKENS` and are closed (503) while none is configured; no other
-route has authentication: see [Security](api.md#security).
+`ARGUS_ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
+(`/synthesise`, `/synthesise/stream`) in an owned clone's voice needs its owner's token
+([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
+That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the
+port sees every stored clone's `companion_id`, `voice_clone_id`, name, `owner` and the rest of its `meta.json`,
+other consumers' clones included. It gives no audio and no transcript: the reference transcript is kept in
+the stored prompt, and a `ref_text` or `reference_text` field found in a `meta.json` is left out of the listing. An
+owned clone's id is no use for synthesis, download, replace or delete without its owner's token.
 
 | Route | Effect | Response |
 | --- | --- | --- |

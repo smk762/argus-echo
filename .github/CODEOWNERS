@@ -1,0 +1,10 @@
+# Changes to these need owner review.
+# The review gate itself, and the workflows, which publish the releases.
+/.github/ @smk762
+/.github/CODEOWNERS @smk762
+# Agent instructions can redirect tooling.
+/AGENTS.md @smk762
+/CLAUDE.md @smk762
+/.cursor/rules/ @smk762
+# The list of what enforces each rule.
+/INVARIANTS.md @smk762

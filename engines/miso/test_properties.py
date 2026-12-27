@@ -61,15 +61,53 @@ ODD_FLOATS = st.one_of(
 AUDIO_SHAPES = st.one_of(st.integers(1, 8).map(lambda n: (n,)), st.sampled_from([(0,), (), (1, 4), (2, 0)]))
 
 
+def _cast_pair(dtype, fill, other, size):
+    """Cast *fill* and *other* into *dtype*. An array that can hold two elements gets a different override."""
+    fill = np.array(fill).astype(dtype)
+    other = np.array(other).astype(dtype)
+    if size > 1 and other == fill:
+        if dtype.kind == "b":
+            other = np.array(not bool(fill)).astype(dtype)
+        elif dtype.kind in "iu":
+            info = np.iinfo(dtype)
+            other = np.array(info.min if int(fill) != info.min else info.max).astype(dtype)
+        else:  # a float or complex dtype has no iinfo; 0 and 1 are both exact in every one
+            other = np.array(0 if fill != 0 else 1).astype(dtype)
+    return fill, other
+
+
+def test_cast_pair_gives_a_different_override_in_every_dtype():
+    """Two equal draws in a float dtype reached np.iinfo, which raises ValueError for anything but an integer."""
+    for name in ("bool", "int8", "uint8", "int32", "int64", "float16", "float32", "float64", "complex64"):
+        dtype = np.dtype(name)
+        for value in (0, 1):
+            fill, other = _cast_pair(dtype, value, value, size=4)
+            assert fill.dtype == other.dtype == dtype and other != fill, (name, value)
+        fill, other = _cast_pair(dtype, 1, 1, size=1)  # one element: nothing to override
+        assert other == fill
+
+
 @st.composite
 def tensors(draw, shapes):
     """An array of one of the dtypes a safetensors file can carry, filled with one value and holding one other."""
     dtype = draw(st.sampled_from(["float32", "float32", "float64", "float16", "int16", "bool"]))
     array = np.zeros(draw(shapes), dtype)
-    if array.size and array.dtype.kind == "f":
+    if not array.size:
+        return array
+    if array.dtype.kind == "f":
         with np.errstate(over="ignore"):  # a value past the dtype's range becomes infinity, which is the point
             array.fill(draw(ODD_FLOATS))
             array.flat[draw(st.integers(0, array.size - 1))] = draw(ODD_FLOATS)
+    else:
+        # int16 and bool: the same fill and one other element, cast into the dtype so they stay in range.
+        if array.dtype.kind == "b":
+            drawn = st.booleans()
+        else:
+            info = np.iinfo(array.dtype)
+            drawn = st.integers(int(info.min), int(info.max))
+        fill, other = _cast_pair(array.dtype, draw(drawn), draw(drawn), array.size)
+        array.fill(fill)
+        array.flat[draw(st.integers(0, array.size - 1))] = other
     return array
 
 
@@ -323,7 +361,7 @@ def _assert_answered(env, response) -> None:
         return
     companion_id = response.json()["companion_id"]
     assert srv._COMPANION_ID_RE.fullmatch(companion_id)
-    assert _stored(env) == {f"voice_clones/{companion_id}/prompt.pt", f"voice_clones/{companion_id}/meta.json"}
+    assert _stored(env) == {f"voice_clones/{companion_id}/prompt.safetensors", f"voice_clones/{companion_id}/meta.json"}
     stored = json.loads(env.storage.get(f"voice_clones/{companion_id}/meta.json"))
     assert stored["companion_id"] == companion_id
     json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8")  # what any later response must carry

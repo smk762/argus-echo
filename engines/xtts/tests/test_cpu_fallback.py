@@ -309,7 +309,7 @@ class _CpuMgr:
 def test_synthesise_passes_the_device_and_reports_where_it_ran(client, monkeypatch):
     mgr = _CpuMgr()
     monkeypatch.setattr(xs, "_mgr", mgr)
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (None, None))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (None, None))
     monkeypatch.setattr(xs, "_run_inference", lambda *a: [0.0] * 240)
     monkeypatch.setattr(xs, "_upload_to_s3", lambda data, key: f"http://s3/{key}")
     r = client.post("/synthesise", json={"text": "hi", "language": "en", "device": "cpu"})
@@ -331,7 +331,7 @@ class _StreamModel:
 def test_stream_passes_the_device_and_says_where_it_runs(client, monkeypatch, cuda_calls):
     mgr = _CpuMgr(_StreamModel())
     monkeypatch.setattr(xs, "_mgr", mgr)
-    monkeypatch.setattr(xs, "_resolve_latents", lambda req: (None, None))
+    monkeypatch.setattr(xs, "_resolve_latents", lambda req, consumer=None: (None, None))
     r = client.post("/synthesise/stream", json={"text": "hi", "device": "cpu"})
     assert r.status_code == 200, r.text
     assert r.headers["x-xtts-device"] == "cpu"

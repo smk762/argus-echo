@@ -61,14 +61,53 @@ and consent in depth; this page is what each engine does with what you send.
 
 ## After cloning
 
-- A clone lives at `voice_clones/<companion_id>/` on the engine that made it (`prompt.pt` and `meta.json`), and is
-  used by passing `voice_clone_id`. **Clones don't move between engines**: each engine's `prompt.pt` is its own
+- A clone lives at `voice_clones/<companion_id>/` on the engine that made it (`prompt.safetensors` and `meta.json`), and is
+  used by passing `voice_clone_id`. **Clones don't move between engines**: each engine's prompt is its own
   format.
 - On every engine, `GET /clones/<id>/download` backs a clone up as a zip and `POST /clones/import` restores it to
   the same engine. The archive carries the prompt as `prompt.safetensors`; import refuses older archives that hold
   a `prompt.pt` (unpickling an upload can run code), so re-download a clone from a current engine before moving
   it. See [miso-api.md](miso-api.md#get-clonescompanion_iddownload).
 - Clone a real person's voice only with their consent; see [api.md#security](api.md#security).
+
+### Migrate stored clones
+
+Versions up to 0.4 stored each clone's prompt as `prompt.pt`, a pickle. Miso, XTTS and Qwen no longer read one
+([ADR 0012](adr/0012-stored-clones-are-safetensors-and-no-server-unpickles.md)): speaking in or downloading such a clone
+answers `422` until it is converted. Do this once per engine, after pulling the new image:
+
+```bash
+docker compose --profile xtts stop xtts
+docker compose --profile xtts run --rm xtts python migrate_clones.py --dry-run   # lists them; opens none
+docker compose --profile xtts run --rm xtts python migrate_clones.py --storage-is-trusted
+docker compose --profile xtts up -d xtts
+```
+
+For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `python` with `/app/.venv/bin/python`.
+
+- Every clone keeps its `voice_clone_id`, name, owner and sound. Clients change nothing.
+- Each `prompt.pt` is deleted only after its `prompt.safetensors` has been written and read back. A clone that can't be
+  converted is reported and left alone, and the command exits `1`. It is safe to run again.
+- **An older version can't read a converted clone.** Add `--keep` to leave the pickles in place while you might go
+  back, and run it again without `--keep` afterwards. If you do go back, run the command again when you next upgrade:
+  a clone made again on the older version is then the newer of the two files, and the command keeps the newer one. It
+  goes by the dates in storage, so don't copy the storage somewhere that resets them in between. Anything else that
+  reads the engine's bucket directly can't use a converted clone either.
+- The command's first line names the storage it looked in and how many pickles it found. `0` where you expected clones
+  means it looked in the wrong place.
+- Cloning again with `replace` over a clone that isn't converted works, but the old `prompt.pt` stays in storage until you
+  run the command.
+- A Qwen clone from before Qwen wrote `meta.json` is listed with its file's date, so it shows the migration's date
+  afterwards.
+- Converting unpickles the stored files, which is the risk the engines no longer take. Do it only if nobody but the
+  engine could have written to that storage. `--storage-is-trusted` is you saying so, and the command refuses to
+  convert without it. If you aren't sure, don't: delete the clones and make them again.
+- `--dry-run` opens no pickle, so it is safe on any storage. It can't say whether a clone will convert.
+- XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, and
+  that code could have replaced any stored `prompt.pt`. If one of those engines imported an archive you don't trust,
+  don't run the migration: rebuild that host, replace its credentials, delete the stored clones and make them again.
+  Delete and remake the clones of every engine that uses the same S3 credentials too, which is what `compose.yaml` sets up
+  for Miso (when it stores clones in S3), XTTS and Qwen: that code could have written to their buckets.
 
 ## Home Assistant
 
@@ -84,10 +123,11 @@ address and the port:
 | `wyoming-qwen` | `10242` | text to speech (`tts`) | Qwen `POST /synthesise/stream` |
 | `wyoming-whisper` | `10243` | speech to text (`asr`) | Whisper `POST /transcribe` |
 
-- **Text to speech** advertises the engine's default speaker and, on XTTS and Miso, each stored clone as
-  `clone:<companion_id>`. Audio is streamed at the engine's `X-Sample-Rate`.
+- **Text to speech** advertises the engine's default speaker and each stored clone as
+  `clone:<companion_id>`. A clone with an owner is offered only when the bridge holds a token
+  (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN`, and that token's consumer must be the owner). Audio is streamed at the engine's `X-Sample-Rate`.
 - **Qwen sends its audio as one chunk at the end**: it renders the whole clip first, so the first audio arrives
-  only when the utterance is done, where XTTS and Miso start within a sentence. Qwen has no `GET /clones`, so the
+  only when the utterance is done, where XTTS and Miso start within a sentence. The
   bridge offers one built-in speaker, `WYOMING_QWEN_SPEAKER` (default `ryan`).
 - **Speech to text** buffers each utterance from `AudioStart` to `AudioStop` (Home Assistant does the endpointing),
   converts it to 16 kHz mono 16-bit, and posts one WAV to `/transcribe` with the language from the pipeline

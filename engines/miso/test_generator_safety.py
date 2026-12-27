@@ -91,12 +91,85 @@ class SampleTopkBoundsTest(unittest.TestCase):
         self.assertEqual(oversized.tolist(), full.tolist())
         self.assertTrue(0 <= oversized.item() < vocab)
 
-        for bad in (0, -3):
-            torch.manual_seed(1)
-            sample = models.sample_topk(logits, bad, 1.0)
-            torch.manual_seed(1)
-            only_max = models.sample_topk(logits, 1, 1.0)
-            self.assertEqual(sample.tolist(), only_max.tolist())
+    def test_nonpositive_topk_does_not_force_greedy(self):
+        """0 and negative disable top-k. 1 stays greedy. A k past the vocab is clamped, not a crash."""
+        logits = torch.tensor([[0.0, 0.5, 0.0, -0.5]])
+        vocab = logits.size(-1)
+        argmax = int(logits.argmax())
+
+        def draw(topk, seed):
+            torch.manual_seed(seed)
+            sample = models.sample_topk(logits, topk, 1.0)
+            token = int(sample.item())
+            self.assertTrue(0 <= token < vocab)
+            return token
+
+        self.assertEqual([draw(1, seed) for seed in range(8)], [argmax] * 8)
+
+        unfiltered = [draw(vocab, seed) for seed in range(32)]
+        self.assertTrue(any(token != argmax for token in unfiltered))
+        for disabled in (0, -1):
+            drawn = [draw(disabled, seed) for seed in range(32)]
+            # Filtering is off, so this is the full distribution, not argmax-only.
+            self.assertEqual(drawn, unfiltered)
+            self.assertNotEqual(set(drawn), {argmax})
+
+        self.assertEqual([draw(10_000, seed) for seed in range(8)], [draw(vocab, seed) for seed in range(8)])
+
+
+class SampleTopkFiniteTest(unittest.TestCase):
+    def test_non_finite_logits_raise_before_sampling(self):
+        # A NaN logit compares false, so the mask used to keep it and the sampler
+        # received NaN probabilities. The guard is debug-only: it syncs CUDA.
+        previous = getattr(models, "_CHECK_FINITE_LOGITS", None)
+        models._CHECK_FINITE_LOGITS = True
+        try:
+            for dtype in (torch.float32, torch.float16):
+                base = torch.tensor([[1.0, 3.0, 0.5, -1.0]], dtype=dtype)
+                for bad in (float("nan"), float("inf"), float("-inf")):
+                    logits = base.clone()
+                    logits[0, 1] = bad
+                    with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
+                        models.sample_topk(logits, 2, 1.0)
+            # Finite logits that the temperature division pushes past fp16's range: the guard ran before the
+            # division, so these reached the sampler as inf.
+            logits = torch.tensor([[60000.0, 3.0, 0.5, -1.0]], dtype=torch.float16)
+            with self.assertRaisesRegex(RuntimeError, "non-finite logits"):
+                models.sample_topk(logits, 2, 0.1)
+        finally:
+            if previous is None:
+                del models._CHECK_FINITE_LOGITS
+            else:
+                models._CHECK_FINITE_LOGITS = previous
+
+    def test_a_temperature_that_is_not_positive_is_refused(self):
+        logits = torch.tensor([[1.0, 3.0, 0.5, -1.0]])
+        for temperature in (0, 0.0, -1.0, float("nan")):
+            with self.assertRaisesRegex(ValueError, "temperature must be greater than 0"):
+                models.sample_topk(logits, 2, temperature)
+        self.assertEqual(models.sample_topk(logits, 1, 0.1).item(), 1)
+
+    def test_hot_path_skips_syncing_finite_check(self):
+        # generate/generate_stream -> generate_frame calls sample_topk once per codebook.
+        # bool(isfinite().all()) would stall the GPU stream on every one of those steps.
+        previous = getattr(models, "_CHECK_FINITE_LOGITS", False)
+        models._CHECK_FINITE_LOGITS = False
+        try:
+            logits = torch.tensor([[1.0, 3.0, 0.5, -1.0]])
+            real_isfinite = torch.isfinite
+            with mock.patch.object(models.torch, "isfinite", wraps=real_isfinite) as isfinite:
+                token = models.sample_topk(logits, 2, 1.0)
+            self.assertFalse(isfinite.called)
+            self.assertEqual(tuple(token.shape), (1, 1))
+
+            poisoned = logits.clone()
+            poisoned[0, 1] = float("nan")
+            with mock.patch.object(models.torch, "isfinite", wraps=real_isfinite) as isfinite:
+                poisoned_token = models.sample_topk(poisoned, 2, 1.0)
+            self.assertFalse(isfinite.called)
+            self.assertEqual(tuple(poisoned_token.shape), (1, 1))
+        finally:
+            models._CHECK_FINITE_LOGITS = previous
 
 
 class BackboneConfigTest(unittest.TestCase):

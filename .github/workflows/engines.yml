@@ -5,6 +5,8 @@ name: Engines
 # XTTS fakes the model and runs on CPU torch;
 # Whisper takes a fake model and VAD, so faster-whisper is not installed; Grok fakes api.x.ai, so needs no key.
 # Each engine's test dependencies are in its requirements-test.txt, which ai-code-auditor's validate_patch also reads.
+# Each engine is tested on the Python its image runs: 3.12 for Miso (its environment is capped below 3.13), 3.13
+# for the others.
 
 on:
   push:
@@ -35,18 +37,18 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
         working-directory: .
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      # Engines are held to the root pyproject's full ruff rules; these three are linted for errors only (and excluded
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # Engines are held to the root pyproject's full ruff rules; miso and xtts are linted for errors only (and excluded
       # in pyproject.toml) until each is cleaned up (#8). A new engine gets the full rules.
       - name: ruff (errors only)
-        if: contains(fromJSON('["miso", "xtts", "qwen"]'), matrix.engine)
+        if: contains(fromJSON('["miso", "xtts"]'), matrix.engine)
         run: uvx ruff@0.15.16 check --select E9,F63,F7,F82 .
       - name: ruff (full, root config)
-        if: ${{ !contains(fromJSON('["miso", "xtts", "qwen"]'), matrix.engine) }}
+        if: ${{ !contains(fromJSON('["miso", "xtts"]'), matrix.engine) }}
         run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: pytest (miso)
         if: matrix.engine == 'miso'
-        run: uv run --python 3.11 --with-requirements requirements-test.txt python -m pytest -q
+        run: uv run --python 3.12 --with-requirements requirements-test.txt python -m pytest -q
       - name: pytest (${{ matrix.engine }})
         if: matrix.engine != 'miso'
         # XTTS's tests need real torch: the CPU build, which is on PyTorch's index only (PyPI's Linux wheel brings
@@ -54,7 +56,7 @@ jobs:
         env:
           UV_INDEX: ${{ matrix.engine == 'xtts' && 'https://download.pytorch.org/whl/cpu' || '' }}
           UV_INDEX_STRATEGY: ${{ matrix.engine == 'xtts' && 'unsafe-best-match' || 'first-index' }}
-        run: uv run --no-project --python 3.11 --with-requirements requirements-test.txt python -m pytest -q tests
+        run: uv run --no-project --python 3.13 --with-requirements requirements-test.txt python -m pytest -q tests
 
   wyoming:
     runs-on: ubuntu-latest
@@ -63,13 +65,13 @@ jobs:
         working-directory: engines/wyoming
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: ruff (full, root config)
         run: uvx ruff@0.15.16 check . && uvx ruff@0.15.16 format --check .
       - name: imports
-        run: uv run --no-project --python 3.11 --with-requirements requirements.txt python -c "import tts_bridge, asr_bridge"
+        run: uv run --no-project --python 3.13 --with-requirements requirements.txt python -c "import tts_bridge, asr_bridge"
       - name: pytest
-        run: uv run --no-project --python 3.11 --with-requirements requirements.txt --with pytest python -m pytest -q tests
+        run: uv run --no-project --python 3.13 --with-requirements requirements.txt --with pytest python -m pytest -q tests
 
   compose:
     runs-on: ubuntu-latest
@@ -78,7 +80,9 @@ jobs:
       - name: Every profile resolves
         run: |
           for p in miso xtts qwen whisper grok wyoming-xtts wyoming-miso wyoming-qwen wyoming-grok wyoming-whisper; do
-            docker compose --profile "$p" config -q && echo "$p ok"
+            # Two commands, not `config && echo`: errexit ignores a failure on the left of `&&`.
+            docker compose --profile "$p" config -q
+            echo "$p ok"
           done
 
   gpu-tenant:
@@ -86,8 +90,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: >-
-          uv run --no-project --python 3.12 --with "argus-cortex[yaml]>=0.22,<0.23"
+          uv run --no-project --python 3.13 --with "argus-cortex[yaml]>=0.23.0,<0.24"
           python -c "from argus_cortex.gpu_wire import load_tenant_manifest as load;
           m = load('gpu-tenant.yaml'); print(m.tenant, [r.name for r in m.residents])"

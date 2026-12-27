@@ -68,7 +68,7 @@ class AdminAuthTest(unittest.TestCase):
 
 
 def _fail_open_admin_lines(source: str) -> list[int]:
-    """Lines that assign `_admin_open`, or call ``bearer(..., open_when_unset=True)`` anywhere."""
+    """Lines that assign `_admin_open`, or call ``bearer`` anywhere without it being provably closed."""
     return sorted(
         node.lineno
         for node in ast.walk(ast.parse(source))
@@ -81,6 +81,22 @@ def _binds_admin_open(node: ast.AST) -> bool:
         return any(_names_admin_open(target) for target in node.targets)
     if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
         return _names_admin_open(node.target)
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _names_admin_open(node.target)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return any(_names_admin_open(item.optional_vars) for item in node.items if item.optional_vars is not None)
+    if isinstance(node, ast.ExceptHandler):
+        return node.name is not None and node.name == "_admin_open"
+    if isinstance(node, ast.Import):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        return any(
+            alias.asname == "_admin_open" or (alias.asname is None and alias.name == "_admin_open")
+            for alias in node.names
+        )
     return False
 
 
@@ -97,10 +113,17 @@ def _names_admin_open(target: ast.AST) -> bool:
 
 
 def _is_fail_open_bearer(node: ast.Call) -> bool:
+    """A ``bearer(...)`` call that isn't provably closed: only a literal ``False`` for ``open_when_unset``, or leaving it
+    out, is. A variable, a second positional argument or an unpacked ``*args`` / ``**kwargs`` can't be read here."""
     func = node.func
     name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-    return name == "bearer" and any(
-        kw.arg == "open_when_unset" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+    if name != "bearer":
+        return False
+    if len(node.args) > 1 or any(isinstance(arg, ast.Starred) for arg in node.args):
+        return True
+    return any(
+        kw.arg is None
+        or (kw.arg == "open_when_unset" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False))
         for kw in node.keywords
     )
 
@@ -129,6 +152,12 @@ _FAIL_OPEN = {
     "walrus": "if (_admin_open := bearer('K')):\n    pass\n",
     "attribute": "app.state._admin_open = bearer('K')\n",
     "subscript": "globals()['_admin_open'] = bearer('K')\n",
+    "flag from a variable": "x = bearer('K', open_when_unset=OPEN)\n",
+    "flag from an expression": "x = bearer('K', open_when_unset=os.getenv('OPEN') == '1')\n",
+    "truthy flag": "x = bearer('K', open_when_unset=1)\n",
+    "positional flag": "x = bearer('K', True)\n",
+    "unpacked arguments": "x = bearer(*args)\n",
+    "unpacked keywords": "x = bearer('K', **options)\n",
 }
 
 #: Sources it must pass: a bearer that refuses while the token is unset, wherever it is made.
@@ -296,3 +325,39 @@ class UploadBodyCapTest(unittest.TestCase):
 
     def test_other_routes_are_untouched(self):
         self.assertEqual(self.client.get("/clones").status_code, 200)
+
+
+class AnalyzeClipSpoolTest(unittest.TestCase):
+    """/analyze-clips spools each clip to a NamedTemporaryFile; one whose write fails
+    (ENOSPC on a full temp volume, say) must be unlinked too, not left orphaned."""
+
+    def setUp(self):
+        self.spool = tempfile.TemporaryDirectory()
+        self.addCleanup(self.spool.cleanup)
+        # A spool of its own, so the listing below only sees /analyze-clips' files.
+        p = mock.patch.object(tempfile, "tempdir", self.spool.name)
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = TestClient(srv.app)
+
+    def test_a_failed_write_leaves_no_orphaned_temp_file(self):
+        real = tempfile.NamedTemporaryFile
+        created: list[str] = []
+
+        def failing_named_temporary_file(*args, **kwargs):
+            f = real(*args, **kwargs)
+            created.append(f.name)
+
+            def nospc(data):  # ENOSPC on a full temp volume
+                raise OSError(28, "No space left on device")
+
+            f.write = nospc
+            return f
+
+        files = [("audio", ("a.wav", b"x" * 16, "audio/wav"))]
+        with mock.patch.object(tempfile, "NamedTemporaryFile", failing_named_temporary_file):
+            with self.assertRaises(OSError):
+                self.client.post("/analyze-clips", files=files)
+        self.assertEqual(len(created), 1, "the clip was never spooled")
+        leftovers = [p.name for p in Path(self.spool.name).iterdir()]
+        self.assertEqual(leftovers, [], f"orphaned temp files: {leftovers}")

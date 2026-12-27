@@ -22,7 +22,8 @@ bytes), so the byte cap, the channel count, the sample rate and the duration are
 decoded. /transcriptions puts its fetched or base64-decoded bytes through the same caps. On both routes, audio that
 is not WAV or FLAC (a browser's webm/opus recording, mp3, ...) is decoded by the ffmpeg CLI, reading only from a
 pipe (MP4/M4A: a private temp file; see ffmpeg_decode) and only through a demuxer in STT_INPUT_FORMATS, and stopped
-at STT_MAX_SECONDS.
+at STT_MAX_SECONDS. Nothing is stored: the clip and the transcript stay in memory for the request, and the temp
+file is deleted afterwards.
 
 audio_url (/transcriptions) is fetched with argus_cortex.net.afetch: http(s) only, no credentials in the URL, every
 address the host resolves to must be global (no loopback, private, link-local/metadata, CGNAT, reserved, multicast
@@ -81,7 +82,7 @@ import numpy as np
 import structlog
 from argus_cortex import ModelState
 from argus_cortex import settings as suite_settings
-from argus_cortex.auth import admin_bearer, admin_insecure_refusal
+from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.limits import (
     DEFAULT_SAMPLE_RATES,
@@ -92,12 +93,14 @@ from argus_cortex.limits import (
     read_body,
     read_upload,
 )
-from argus_cortex.net import UrlRefused, afetch
+from argus_cortex.net import UrlRefused, afetch, is_loopback_host
 from argus_cortex.service import DependencyCheck, install_health
+from declared import API_TOKEN
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
-from starlette.requests import Request
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import HTTPConnection, Request
 
 logger = structlog.get_logger()
 
@@ -361,7 +364,14 @@ class ModelManager:
                 except Exception as exc:
                     logger.warning("stt_free_failed", error=str(exc) or type(exc).__name__)
             self.state = ModelState.LOADING
-            self.backend = backend_factory()
+            try:
+                self.backend = backend_factory()
+            except Exception as exc:
+                # Factory failure never reaches _shielded, which is what records ERROR for a failed load.
+                self.state = ModelState.ERROR
+                self.error = str(exc) or type(exc).__name__
+                logger.error("stt_transition_failed", error=self.error)
+                raise RuntimeError(f"stt model not ready (state {self.state.value})") from exc
             await self._shielded(self.backend.load, ModelState.GPU)
         elif self.state == ModelState.CPU:
             await self._shielded(self.backend.to_device, ModelState.GPU)
@@ -413,7 +423,8 @@ class ModelManager:
         return True
 
     async def unload(self, force: bool = False) -> bool:
-        """Free the model. False while a lease is held; force waits (up to FORCE_UNLOAD_WAIT_S) for leases to drop.
+        """Free the model. False while a lease is held or when free() fails; force waits (up to
+        FORCE_UNLOAD_WAIT_S) for leases to drop.
 
         A lease holder still runs on its backend, so even a forced unload never frees it under them. The lock stays
         held while it waits, so no new lease or load starts in the meantime.
@@ -438,7 +449,7 @@ class ModelManager:
             except Exception as exc:
                 self.state, self.error = ModelState.ERROR, str(exc) or type(exc).__name__
                 logger.warning("stt_free_failed", error=self.error)
-                return True
+                return False
             self.state = ModelState.UNLOADED
             logger.info("stt_unloaded")
             return True
@@ -554,7 +565,90 @@ async def lifespan(app: FastAPI):
         await mgr.unload(force=True)
 
 
-app = FastAPI(title="argus-echo — Whisper STT", version="1.0.0", lifespan=lifespan)
+# Routes that already take ARGUS_ADMIN_TOKEN keep that check.
+_CALLER_EXEMPT = frozenset(
+    {
+        "/admin/evict",
+        "/admin/unload",
+        "/admin/wake",
+    }
+)
+
+# ── Caller bearer: optional on loopback, required off it ─────────────────────
+# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
+# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
+# and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
+# and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
+# required on loopback too. Read per request. The same block is in every argus-echo engine
+# (tests/test_repo_rules.py checks they match).
+_CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_caller_token_open_logged = False
+
+
+def _caller_token() -> str:
+    return (API_TOKEN.get() or "").strip()
+
+
+def _caller_bind_is_loopback() -> bool:
+    # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
+    # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
+    # server with no published bind uses UVICORN_HOST (unset counts as every interface).
+    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
+    if published:
+        return is_loopback_host(published)
+    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    return is_loopback_host(listen)
+
+
+def _caller_token_required() -> bool:
+    return bool(_caller_token()) or not _caller_bind_is_loopback()
+
+
+def _caller_consumer_tokens_configured() -> bool:
+    clone_tokens = globals().get("_clone_tokens")
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
+
+
+def _caller_matches_consumer(header: str | None) -> bool:
+    bearer_consumer = globals().get("_bearer_consumer")
+    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
+
+
+async def _require_caller(conn: HTTPConnection) -> None:
+    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
+    on engines that define one) when it is required."""
+    global _caller_token_open_logged
+    if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
+        return
+    path = getattr(conn.scope.get("route"), "path", None)
+    if path in _CALLER_EXEMPT:
+        return
+    if not _caller_token_required():
+        if not _caller_token_open_logged:
+            _caller_token_open_logged = True
+            logger.info("caller_token_unset", routes="open because the bind is loopback")
+        return
+    token = _caller_token()
+    if not token and not _caller_consumer_tokens_configured():
+        raise StarletteHTTPException(
+            status_code=503,
+            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
+        )
+    header = conn.headers.get("authorization")
+    ok_api = bool(token) and check_bearer(header, token)
+    ok_consumer = _caller_matches_consumer(header)
+    if not (ok_api or ok_consumer):
+        raise StarletteHTTPException(
+            status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
+        )
+
+
+# ── end of the caller bearer ─────────────────────────────────────────────────
+
+app = FastAPI(
+    title="argus-echo — Whisper STT", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)]
+)
 
 
 def _error(status: int, message: str, retry_after: int | None = None) -> JSONResponse:
@@ -989,6 +1083,26 @@ async def _stream(ws: WebSocket) -> None:
         await ws.send_json({"type": "final", "start": round(start, 3), "end": round(end, 3), **_shift(result, start)})
         return True
 
+    async def step(frame: np.ndarray) -> bool:
+        nonlocal utterance, utt_start_frame, recent, frames_seen, last_partial_frames
+        event = endpointer.feed(vad(frame))
+        if endpointer.in_speech or event == "end":
+            if event == "start":
+                utterance = [*recent, frame]
+                utt_start_frame = frames_seen - len(recent)
+                recent = []
+                last_partial_frames = 0
+            else:
+                utterance.append(frame)
+        else:
+            recent.append(frame)
+            if len(recent) > preroll_frames:
+                recent.pop(0)
+        frames_seen += 1
+        if event == "end":
+            return await finish()
+        return True
+
     while True:
         msg = await ws.receive()
         if msg["type"] == "websocket.disconnect":
@@ -1010,6 +1124,12 @@ async def _stream(ws: WebSocket) -> None:
                 started = True
                 continue
             if kind == "end":
+                if pending:
+                    pad = 2 * VAD_FRAME - len(pending)
+                    frame = np.frombuffer(pending + b"\x00" * pad, dtype="<i2").astype(np.float32) / 32768.0
+                    pending = b""
+                    if not await step(frame):
+                        return
                 if utterance and not await finish():
                     return
                 await ws.close(code=1000)
@@ -1028,21 +1148,7 @@ async def _stream(ws: WebSocket) -> None:
         pcm = np.frombuffer(pending[: n * 2 * VAD_FRAME], dtype="<i2").astype(np.float32) / 32768.0
         pending = pending[n * 2 * VAD_FRAME :]
         for frame in pcm.reshape(n, VAD_FRAME):
-            event = endpointer.feed(vad(frame))
-            if endpointer.in_speech or event == "end":
-                if event == "start":
-                    utterance = [*recent, frame]
-                    utt_start_frame = frames_seen - len(recent)
-                    recent = []
-                    last_partial_frames = 0
-                else:
-                    utterance.append(frame)
-            else:
-                recent.append(frame)
-                if len(recent) > preroll_frames:
-                    recent.pop(0)
-            frames_seen += 1
-            if event == "end" and not await finish():
+            if not await step(frame):
                 return
         if endpointer.in_speech and STREAM_PARTIAL_S > 0 and utterance:
             frames_in = len(utterance)
@@ -1218,9 +1324,15 @@ async def admin_evict():
 @app.post("/admin/unload", dependencies=[Depends(_require_admin)])
 async def admin_unload():
     was_loaded = mgr.state in (ModelState.CPU, ModelState.GPU)
-    if not await mgr.unload():
+    unloaded = await mgr.unload()
+    if not unloaded and mgr.active:
         return _busy()
-    return {"status": "unloaded", "unloaded": was_loaded, "model_state": mgr.state.value, "gpu": _gpu_block()}
+    return {
+        "status": "unloaded" if unloaded else "error",
+        "unloaded": was_loaded and unloaded,
+        "model_state": mgr.state.value,
+        "gpu": _gpu_block(),
+    }
 
 
 @app.post("/admin/wake", dependencies=[Depends(_require_admin)])

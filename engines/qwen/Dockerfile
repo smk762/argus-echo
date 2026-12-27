@@ -2,7 +2,7 @@
 #
 # argus-echo's Qwen3-TTS engine. Build from the repo root:
 #   docker build -f engines/qwen/Dockerfile engines/qwen
-FROM python:3.12-slim
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 WORKDIR /app
 
@@ -16,6 +16,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # library stack. See the file's header for how it was made and how to change it.
 COPY constraints.txt /tmp/constraints.txt
 
+# setuptools first, from PyPI at its pinned version: torch needs it, the base image doesn't bring it, and the
+# PyTorch index used below carries only old releases of it.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -c /tmp/constraints.txt setuptools
+
 # torch + torchaudio with CUDA support (build arg selects wheel index)
 ARG TTS_TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -24,7 +29,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # FastAPI + runtime deps; argus-cortex for the admin bearer check.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
-        "argus-cortex[server,remote,yaml]>=0.22,<0.23"
+        "argus-cortex[server,remote,yaml]>=0.23.0,<0.24"
 
 # TTS-specific packages
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -46,10 +51,11 @@ ARG TTS_MODEL_SIZE=0.6b
 RUN python -c "\
 from qwen_tts import Qwen3TTSModel; \
 size='${TTS_MODEL_SIZE}'.upper(); \
-Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-Base'); \
-Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-CustomVoice')"
+revs={'0.6B':('5d83992436eae1d760afd27aff78a71d676296fc','85e237c12c027371202489a0ec509ded67b5e4b5'),'1.7B':('fd4b254389122332181a7c3db7f27e918eec64e3','0c0e3051f131929182e2c023b9537f8b1c68adfe')}[size]; \
+Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-Base', revision=revs[0]); \
+Qwen3TTSModel.from_pretrained(f'Qwen/Qwen3-TTS-12Hz-{size}-CustomVoice', revision=revs[1])"
 
-COPY tts_server.py .
+COPY declared.py tts_server.py migrate_clones.py ./
 
 # The image's identity, reported in /health as `image` (null when unset, e.g. a local build). release.yml passes the
 # release tag and commit; a container can't read its own digest. Last, so a new revision rebuilds only this layer.

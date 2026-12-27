@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 #
 # argus-echo's Coqui XTTS-v2 engine: zero-shot voice cloning with real streaming
-# output, behind the same HTTP contract as the other engines. Build from the repo root:
+# output, behind the same HTTP contract as the other engines. The build context is
+# engines/xtts; from the repo root:
 #   docker build -f engines/xtts/Dockerfile engines/xtts
 #
 # The XTTS-v2 weights are under the Coqui Public Model License (non-commercial);
 # building this image accepts it (COQUI_TOS_AGREED below).
-FROM python:3.11-slim
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 WORKDIR /app
 
@@ -22,6 +23,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # Every package's exact version (#32): both installs below are constrained by it, so a revision implies its
 # library stack. See the file's header for how it was made and how to change it.
 COPY constraints.txt /tmp/constraints.txt
+
+# setuptools first, from PyPI at its pinned version: torch needs it, the base image doesn't bring it, and the
+# PyTorch index used below carries only old releases of it.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -c /tmp/constraints.txt setuptools
 
 # torch + torchaudio with CUDA support (build arg selects wheel index).
 ARG XTTS_TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
@@ -48,7 +54,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
         coqui-tts "transformers==4.57.5" boto3 soundfile safetensors spacy \
-        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.22,<0.23"
+        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.23.0,<0.24"
 
 # Accept the Coqui Public Model License non-interactively so the model can be
 # fetched at build time and at runtime without a TTY prompt.
@@ -75,7 +81,7 @@ from huggingface_hub import snapshot_download; \
 snapshot_download('${XTTS_HF_REPO}', revision='${XTTS_HF_REVISION}', local_dir='${XTTS_WEIGHTS_DIR}')" \
  && python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}"
 
-COPY xtts_server.py .
+COPY declared.py xtts_server.py migrate_clones.py ./
 
 # The image's identity, reported in /health as `image` (null when unset, e.g. a local build). release.yml passes the
 # release tag and commit; a container can't read its own digest. Last, so a new revision rebuilds only this layer.

@@ -98,6 +98,25 @@ class CloneKeyTests(_CacheCase):
         upstream.assert_not_called()
         self.assertEqual([c.args[0].type for c in handler.write_event.call_args_list], ["audio-start", "audio-stop"])
 
+    async def test_a_clone_listing_that_fails_still_answers_with_a_clip(self):
+        """An unlisted clone id makes _synthesize ask the engine for its clones first. That lookup ran outside the
+        error handling, so a listing it could not use ended the connection with no AudioStart or AudioStop."""
+        unusable = {"clones": 5}  # an engine answering 200 with a body that is no list of clones
+        for name, listing in (
+            ("a body that is no list", _sidecar({"clones": unusable}, [])),
+            (
+                "a lookup that raises",
+                mock.patch.object(tts_bridge, "_fetch_clones", mock.AsyncMock(side_effect=RuntimeError("boom"))),
+            ),
+        ):
+            handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+            handler.write_event = mock.AsyncMock()
+            synth = Synthesize(text="hello", voice=SynthesizeVoice(name="clone:alice"))
+            with listing, self.assertLogs(tts_bridge._LOGGER, level="WARNING"):
+                await handler._synthesize(synth)
+            types = [c.args[0].type for c in handler.write_event.call_args_list]
+            self.assertEqual(types, ["audio-start", "audio-stop"], msg=name)
+
     async def test_blank_text_gets_an_empty_clip_and_no_upstream_request(self):
         for text in ("", "   \n\t"):
             handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
@@ -189,6 +208,28 @@ class SynthesizeStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CloneCacheTests(_CacheCase):
+    async def test_an_owned_clone_is_offered_only_when_a_token_is_sent(self):
+        clones = [
+            {"companion_id": "mine", "voice_clone_id": "voice_clones/mine/prompt.pt", "owner": "argus-mask"},
+            {"companion_id": "open", "voice_clone_id": "voice_clones/open/prompt.pt", "owner": None},
+        ]
+        token = "tok-0123456789abcdef"
+        for url, held, offered in (
+            ("https://xtts.test", token, ["clone:mine", "clone:open"]),
+            ("https://xtts.test", "", ["clone:open"]),
+            ("http://xtts:8031", token, ["clone:open"]),  # withheld from a plain-http host nobody allowed
+        ):
+            with (
+                self.subTest(url=url, token=bool(held)),
+                mock.patch.object(tts_bridge, "XTTS_URL", url),
+                mock.patch.object(tts_bridge, "TTS_TOKEN", held),
+                mock.patch.dict("os.environ", {"ARGUS_ENV_FILE": "off", "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""}),
+                _sidecar({"clones": {"clones": clones}, "health": {"status": "ok"}}, []),
+            ):
+                info = await tts_bridge._build_info()
+            names = [v.name for v in info.tts[0].voices if v.name.startswith("clone:")]
+            self.assertEqual(names, offered)
+
     async def test_deleted_clone_leaves_the_key_cache(self):
         calls = []
         both = {
@@ -223,8 +264,17 @@ class CloneCacheTests(_CacheCase):
         }
         with _sidecar({"clones": body}, []):
             listed = await tts_bridge._fetch_clones()
-        self.assertEqual(len(listed), 2)
+        self.assertEqual(listed, [{"companion_id": "a", "voice_clone_id": "k"}])
         self.assertEqual(tts_bridge._CLONE_KEYS, {"a": "k"})
+
+    def test_a_whitespace_voice_name_falls_back_to_the_default(self):
+        handler = tts_bridge.XttsEventHandler.__new__(tts_bridge.XttsEventHandler)
+        payload = handler._resolve_payload(Synthesize(text="hello", voice=SynthesizeVoice(name="   ")))
+        self.assertEqual(payload["speaker"], tts_bridge.DEFAULT_VOICE or tts_bridge.DEFAULT_SPEAKER)
+
+    def test_an_explicit_empty_language_list_is_kept(self):
+        voice = tts_bridge._voice("ryan", "studio", [])
+        self.assertEqual(voice.languages, [])
 
 
 class UnknownCloneTests(_CacheCase):
@@ -299,6 +349,30 @@ class LanguageTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_read_keeps_the_last_list(self):
         await self._describe({"languages": ["en", "de"]})
         self.assertEqual(await self._describe(RuntimeError("503 loading")), [["en", "de"]] * 2)
+
+    async def test_a_slow_health_check_gives_up_quickly(self):
+        # Describe waits on this read, so it must give up fast when the sidecar hangs. The fake
+        # client records the timeout it was built with.
+        seen = []
+
+        class Hung:
+            def __init__(self, **kwargs):
+                seen.append(kwargs.get("timeout"))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url):
+                raise tts_bridge.httpx.ReadTimeout("health is hung", request=None)
+
+        with mock.patch.object(tts_bridge.httpx, "AsyncClient", Hung):
+            self.assertEqual(await tts_bridge._fetch_languages(), tts_bridge._XTTS_LANGS)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0])
+        self.assertLessEqual(seen[0], 3)
 
     async def test_the_environment_wins_and_health_is_not_read(self):
         calls = []

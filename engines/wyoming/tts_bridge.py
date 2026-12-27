@@ -10,11 +10,13 @@ The bridge is engine-agnostic: it targets whatever sidecar ``TTS_URL`` (or the
 legacy ``XTTS_URL``) points at, and the advertised program name/attribution are
 configurable, so one module powers the `wyoming-xtts`, `wyoming-miso` and `wyoming-qwen`
 services. Every engine streams float32 PCM; the rate is read from X-Sample-Rate.
-``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token (Grok needs one).
+``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token: Grok
+needs one for any voice, the other engines for a clone with an ``owner``.
 
 Voices advertised in the Wyoming `info` response:
   * one built-in studio speaker (``XTTS_DEFAULT_SPEAKER``)
-  * every stored clone from ``GET /clones`` as ``clone:<companion_id>``
+  * every stored clone from ``GET /clones`` as ``clone:<companion_id>``, except an owned one when no token is sent
+    (the engine would refuse to speak in it)
 
 When HA selects a ``clone:<id>`` voice the bridge sends ``voice_clone_id`` to
 the sidecar; any other voice name is forwarded as a built-in ``speaker``.
@@ -33,6 +35,7 @@ from typing import Any
 import httpx
 import numpy as np
 from argus_cortex.net import plaintext_credential_host
+from declared import API_TOKEN
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
@@ -51,9 +54,9 @@ _LOGGER = logging.getLogger(f"wyoming_{PROGRAM_NAME}")
 # Upstream sidecar URL. Prefer the engine-neutral TTS_URL; fall back to the
 # legacy XTTS_URL for back-compat with the original wyoming-xtts config.
 XTTS_URL = (os.getenv("TTS_URL") or os.getenv("XTTS_URL") or "http://xtts:8031").rstrip("/")
-# Bearer token for the engine's synthesis route, for an engine that asks for one (Grok: one of its consumers'
-# ECHO_CLONE_TOKENS tokens). Unset: no header is sent.
-TTS_TOKEN = os.getenv("TTS_TOKEN", "").strip()
+# Bearer token for the engine's synthesis route: one of its consumers' ARGUS_ECHO_CLONE_TOKENS tokens (Grok asks for one
+# always, the other engines for a clone that consumer owns), or ARGUS_ECHO_API_TOKEN when set. Unset: no header is sent.
+TTS_TOKEN = (os.getenv("TTS_TOKEN") or API_TOKEN.get() or "").strip()
 DEFAULT_SPEAKER = os.getenv("XTTS_DEFAULT_SPEAKER", "Claribel Dervla")
 DEFAULT_VOICE = os.getenv("WYOMING_TTS_DEFAULT_VOICE", "").strip()
 DEFAULT_LANGUAGE = os.getenv("WYOMING_TTS_LANGUAGE", "en").strip() or "en"
@@ -98,6 +101,8 @@ _ENV_LANGS = [code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").sp
 SUPPORTED_LANGS = _ENV_LANGS or _XTTS_LANGS
 # The last list the engine's /health gave; kept when a later read fails (a 503 while loading).
 _HEALTH_LANGS: list[str] = []
+# Seconds to wait for /health when Describe reads the languages (it loads no model, so 2 s is ample).
+_LANGUAGE_TIMEOUT = 2.0
 
 
 def _attribution() -> Attribution:
@@ -111,7 +116,7 @@ def _voice(name: str, description: str, languages: list[str] | None = None) -> T
         attribution=_attribution(),
         installed=True,
         version=None,
-        languages=list(languages or SUPPORTED_LANGS),
+        languages=list(SUPPORTED_LANGS if languages is None else languages),
     )
 
 
@@ -121,7 +126,8 @@ async def _fetch_languages() -> list[str]:
     if _ENV_LANGS:
         return list(_ENV_LANGS)
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        # Describe waits on this read: a hung sidecar must fall back to the cached list quickly.
+        async with httpx.AsyncClient(timeout=_LANGUAGE_TIMEOUT) as client:
             resp = await client.get(f"{XTTS_URL}/health")
             resp.raise_for_status()
             body = resp.json()
@@ -157,6 +163,8 @@ async def _fetch_clones() -> list[dict]:
             resp = await client.get(f"{XTTS_URL}/clones")
             resp.raise_for_status()
             clones = resp.json().get("clones", []) or []
+            if not isinstance(clones, list):
+                raise TypeError(f"clones is a {type(clones).__name__}, not a list")
     except Exception as exc:  # noqa: BLE001 — degrade gracefully if XTTS is down
         _LOGGER.warning("could not fetch clones from %s: %s", XTTS_URL, exc)
         return []
@@ -164,16 +172,22 @@ async def _fetch_clones() -> list[dict]:
     # A successful listing is the whole truth: replace the map, so a clone
     # deleted on the sidecar stops resolving here too. (A failed fetch returned
     # above and leaves the last known map in place.)
-    clones = [clone for clone in clones if isinstance(clone, dict)]
+    listed: list[dict] = []
     fresh: dict[str, str] = {}
     for clone in clones:
-        cid = str(clone.get("companion_id") or "").strip()
-        key = str(clone.get("voice_clone_id") or "").strip()
+        if not isinstance(clone, dict):
+            continue
+        cid = clone.get("companion_id")
+        key = clone.get("voice_clone_id")
+        if not isinstance(cid, str) or not isinstance(key, str):
+            continue
+        cid, key = cid.strip(), key.strip()
         if cid and key:
             fresh[cid] = key
+            listed.append(clone)
     _CLONE_KEYS.clear()
     _CLONE_KEYS.update(fresh)
-    return clones
+    return listed
 
 
 async def _fetch_speakers() -> list[str]:
@@ -200,9 +214,8 @@ async def _fetch_speakers() -> list[str]:
 def _clone_key(companion_id: str) -> str:
     """Resolve an advertised clone id to the full S3 key XTTS loads it from.
 
-    XTTS treats ``voice_clone_id`` as the literal S3 object key
-    (``voice_clones/<companion_id>/prompt.pt``), not the bare id — passing the
-    bare id yields a 422. Prefer the key learned from ``/clones``; fall back to
+    XTTS up to 0.4.0 takes only that key (``voice_clones/<companion_id>/prompt.pt``)
+    and answers the bare id with a 422; later versions take both. Prefer the key learned from ``/clones``; fall back to
     the well-known layout when we have not listed clones on this connection.
 
     The id comes from the Wyoming client. A full key is taken only if the
@@ -229,9 +242,13 @@ async def _build_info() -> Info:
 
     languages = await _fetch_languages()
     voices: list[TtsVoice] = [_voice(name, f"{ATTRIBUTION_NAME} studio speaker ({name})", languages) for name in names]
+    has_token = bool(_auth_headers())
     for clone in await _fetch_clones():
         cid = (clone.get("companion_id") or "").strip()
         if not cid:
+            continue
+        if clone.get("owner") and not has_token:
+            _LOGGER.info("not offering clone:%s: it has an owner, and no TTS_TOKEN is sent to the engine", cid)
             continue
         label = clone.get("name") or cid
         voices.append(_voice(f"clone:{cid}", f"Cloned voice: {label}", languages))
@@ -278,7 +295,7 @@ class XttsEventHandler(AsyncEventHandler):
             voice_name = synth.voice.name
             if synth.voice.language:
                 language = synth.voice.language
-        voice_name = (voice_name or DEFAULT_VOICE or DEFAULT_SPEAKER).strip()
+        voice_name = (voice_name or "").strip() or DEFAULT_VOICE or DEFAULT_SPEAKER
 
         payload: dict[str, Any] = {"text": synth.text.strip(), "language": language}
         if voice_name.startswith("clone:"):
@@ -299,7 +316,11 @@ class XttsEventHandler(AsyncEventHandler):
         if cid and "/" not in cid and cid not in _CLONE_KEYS:
             # Not listed since this process started (a Synthesize with no Describe before it): learn the engine's
             # own key before falling back to the voice_clones/<id>/prompt.pt layout, which Grok's ids don't use.
-            await _fetch_clones()
+            # The listing is only a hint: whatever goes wrong with it, this Synthesize is still answered below.
+            try:
+                await _fetch_clones()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("could not learn the engine's clone keys: %s", exc)
 
         try:
             payload = self._resolve_payload(synth)
@@ -356,13 +377,14 @@ _token_refusal_logged = False
 
 def _auth_headers() -> dict[str, str]:
     """The synthesis request's ``Authorization`` header, or nothing. The token never crosses plain http to a host that
-    is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401."""
+    is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401 (Grok) or 422 (an owned clone)."""
     global _token_refusal_logged
     if not TTS_TOKEN:
         return {}
     if host := plaintext_credential_host(XTTS_URL):
         if not _token_refusal_logged:
             _token_refusal_logged = True
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure -- names the variable and the host; the token is never an argument
             _LOGGER.error(
                 "not sending TTS_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
                 host,
