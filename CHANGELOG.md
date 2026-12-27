@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+**Before upgrading**, in this order (each item is explained below):
+
+1. Update the callers: argus-mask 0.8.0 and argus-scout 0.4.0 send a token on synthesis. Give mask `ECHO_API_TOKEN`
+   and its clone token, and set `services.echo.token_env` in scout's config.
+2. If echo is published beyond loopback, set `ARGUS_ECHO_API_TOKEN`; without it synthesis and speech to text answer
+   `503`.
+3. Stop each of Miso, XTTS and Qwen and run `migrate_clones.py --storage-is-trusted` once from its new image. Stored
+   clones answer `422` until then. Add `--keep` if you may go back to 0.4.0.
+4. If you use the Wyoming bridges from another machine, set `WYOMING_BIND`; if their engine needs a token, set
+   `WYOMING_<ENGINE>_TOKEN` and `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS`.
+5. If Miso transcribed clips through `ARGUS_WHISPER_URL`, set `MISO_STT_URL`. If local Grok synthesis relied on
+   `ECHO_CLONE_INSECURE`, set `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE`.
+
 ### Added
 
 - **`X-Echo-Watermark` on every `/synthesise/stream`** says whether the audio carries an AI-generated-audio watermark:
@@ -61,8 +76,24 @@
 - `gpu-tenant.yaml` records that Qwen 1.7b with `both` was tried on dragon's RTX 4060 and did not fit: Base
   loaded, CustomVoice OOMed, peak 7176 MiB on the process (#6). Qwen `vram_mb` stays 5800, the 0.6b `both` figure.
 
+- Grok clamps `optimize_streaming_latency` to xAI's 0-2 range. A value outside it was a `422`.
+- Qwen's `POST /admin/load` takes a body without `checkpoint` as the stock models, as `null` already was. It was a
+  `422`.
+
 ### Fixed
 
+- Miso recovers when the request that was loading the model is cancelled. The state stayed `loading`, and every later
+  request got `503`.
+- Whisper's `/transcribe/stream` transcribes the last part-frame (under 32 ms) sent before `end`. It was dropped.
+- Grok gives back the daily-budget characters of a request xAI answered with no audio.
+- Grok's `GET /clones` answers `502` when xAI has more pages than it reads. It returned a partial list as if it were
+  complete.
+- XTTS treats cuBLAS, cuDNN and NCCL errors as GPU faults: the documented `500`, and an unhealthy `/health`. Only
+  messages containing "cuda" counted, so a broken worker stayed in service.
+- XTTS's clone download fails when S3 can't return `meta.json`. It sent an archive without it.
+- The Wyoming TTS bridge waits 2 s, not 10 s, for XTTS's languages before it answers Describe from its last list.
+- `StreamFormat.from_headers` raises `ValueError` for an unknown `X-Audio-Format`. It raised `KeyError` later, in
+  `sample_width`.
 - XTTS no longer rewrites its stock `model.pth`. coqui-tts saves that legacy file back over itself the first time it
   loads, so a new container's first request failed (`500`, "checkpoint files changed while they were being loaded")
   and every later one ran on a file other than the one checked at build. A legacy fine-tuned `model.pth` now loads
@@ -151,12 +182,16 @@ The access settings below go by their `ARGUS_ECHO_*` names. The old names are de
   token on synthesis too. Give a Wyoming bridge the owner's token with `WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or
   `WYOMING_QWEN_TOKEN` and, on a compose network, name the engine in `WYOMING_XTTS_PLAIN_HTTP_HOSTS` (`xtts:8031`),
   `WYOMING_MISO_PLAIN_HTTP_HOSTS` or `WYOMING_QWEN_PLAIN_HTTP_HOSTS`.
-  **Update these first:** argus-mask and argus-scout send no token on synthesis, and agent-composer's rag-chat sends
-  none to XTTS, so their owned clones stop speaking until they do. Synthesis with a clone now reads its `meta.json`
+  **Update these first:** argus-mask before 0.8.0 and argus-scout before 0.4.0 don't send every token this needs, and
+  agent-composer's rag-chat sent none to XTTS when this was written, so their owned clones stop speaking until they do. Synthesis with a clone now reads its `meta.json`
   from S3 each time, cached or not, so it fails while S3 is down.
-- **A clone's owner can't be lost to a damaged or half-deleted clone.** Miso and Qwen treated a corrupt `meta.json` as
-  "no owner"; they now answer `500`, as XTTS does. XTTS and Qwen delete `meta.json` last, and keep it when S3 refuses
+- **A clone's owner can't be lost to a damaged, half-stored or half-deleted clone.** Miso, XTTS and Qwen treated a
+  corrupt `meta.json` as "no owner"; they now answer `500`. Miso and XTTS stored the prompt before its `meta.json`, so
+  a failed second write left a new clone with no owner; the prompt is now written last. XTTS and Qwen delete `meta.json` last, and keep it when S3 refuses
   another object, as Miso does.
+- **`GET /clones` no longer names a clone's owner** on Miso, XTTS and Qwen. The route takes no token, and it returned the
+  consumer's name from `meta.json`.
+- Miso's clone download `500` no longer carries the exception text; it gives a `request_id` that names the log line.
 - **A Wyoming bridge with no token no longer offers owned clones**, which the engine would refuse to speak in.
 - **`/clone-voice` records an optional consent record id.** The form field `consent_id` is presence- and
   format-checked and written to the clone's `meta.json` on Miso, XTTS and Qwen. Grok keeps no `meta.json`:
