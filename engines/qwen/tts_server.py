@@ -2394,6 +2394,7 @@ async def clone_voice(
                 voice_name=voice_name,
                 owner=consumer,
                 consent_id=consent_id,
+                replace=replace,
             )
 
 
@@ -2410,6 +2411,7 @@ async def _clone_voice_leased(
     voice_name: str = "",
     owner: str | None = None,
     consent_id: str | None = None,
+    replace: bool = False,
 ):
     """Body of ``clone_voice``; the caller holds a ``_mgr.use()`` lease. ``clip`` is ``_decode_clip``'s
     ``(mono float32 samples, sample_rate)``."""
@@ -2454,15 +2456,23 @@ async def _clone_voice_leased(
         "created_at": time.time(),
     }
 
-    def _store_checked() -> bool:
+    def _store_checked() -> str | None:
         with _clone_lock(companion_id):
             if _owned_by_another(companion_id, owner):
-                return False
+                return "owned"
+            if not replace and _clone_stored(s3_key):
+                return "exists"
             _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, clone_prompt)
-            return True
+            return None
 
-    if not await asyncio.to_thread(_store_checked):
+    refusal = await asyncio.to_thread(_store_checked)
+    if refusal == "owned":
         return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
+    if refusal == "exists":
+        return JSONResponse(
+            status_code=409,
+            content={"error": f"Voice clone {companion_id!r} already exists; send replace=true to overwrite"},
+        )
 
     logger.info("voice_cloned", companion_id=companion_id, duration=duration, s3_key=s3_key)
     return {**meta, "duration": duration}

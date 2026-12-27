@@ -1529,6 +1529,91 @@ class ConcurrencyTests(_Base):
             codes = sorted(r.status_code for r in asyncio.run(run()))
         self.assertEqual(codes, [200, 409])
 
+    def test_clone_voice_does_not_overwrite_clone_created_while_rendering(self):
+        # _clone_voice_lock is an asyncio lock that /clones/import does not take, so an import can land while
+        # create_voice_clone_prompt renders off-lock. _store_checked must re-check replace and _clone_stored under
+        # _clone_lock instead of overwriting the imported clone and its metadata.
+        import httpx
+
+        mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+        tokens = f"argus-mask:{mask},agent-composer:{composer}"
+
+        def race(cid, *, replace, import_token):
+            rendering, imported = threading.Event(), threading.Event()
+            base = mock.Mock()
+
+            def slow_prompt(*_args, **_kwargs):
+                rendering.set()
+                self.assertTrue(imported.wait(5))
+                return [icl_item("from clone")]
+
+            base.create_voice_clone_prompt.side_effect = slow_prompt
+            mgr = TTSModelManager()
+            mgr.keep_alive_gpu = mgr.keep_alive_cpu = -1
+            mgr._base_model, mgr._state = base, ModelState.GPU
+            zip_bytes = archive(packed([xvec_item()]), {"companion_id": cid, "name": "Imported"})
+            form = {
+                "companion_id": cid,
+                "reference_text": "from clone",
+                "consent_id": "consent:clone",
+                "replace": str(replace).lower(),
+            }
+
+            async def run():
+                transport = httpx.ASGITransport(app=tts_server.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+                    coro = c.post(
+                        "/clone-voice",
+                        files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                        data=form,
+                        headers={"Authorization": f"Bearer {mask}"},
+                    )
+                    clone_task = asyncio.create_task(coro)
+                    self.assertTrue(await asyncio.to_thread(rendering.wait, 5))
+                    imp_resp = await c.post(
+                        "/clones/import",
+                        files={"archive": ("a.zip", zip_bytes, "application/zip")},
+                        headers={"Authorization": f"Bearer {import_token}"},
+                    )
+                    imported.set()
+                    clone_resp = await clone_task
+                    return imp_resp, clone_resp
+
+            with (
+                mock.patch.object(tts_server, "_mgr", mgr),
+                mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": tokens}),
+            ):
+                return asyncio.run(run())
+
+        # replace=false + same consumer imports during render -> 409, imported prompt and meta preserved.
+        imp_resp, clone_resp = race("no-repl", replace=False, import_token=mask)
+        self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+        self.assertEqual(clone_resp.status_code, 409, clone_resp.text)
+        meta = json.loads(self.s3.objects["voice_clones/no-repl/meta.json"])
+        self.assertEqual(meta["name"], "Imported")
+        self.assertIs(meta.get("imported"), True)
+        self.assertIsNone(meta.get("consent_id"))
+        prompt = tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/no-repl/prompt.safetensors"])
+        self.assertTrue(prompt[0].x_vector_only_mode)
+
+        # replace=true + same consumer imports during render -> 200, rendered clone replaces the import.
+        imp_resp, clone_resp = race("do-repl", replace=True, import_token=mask)
+        self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+        self.assertEqual(clone_resp.status_code, 200, clone_resp.text)
+        meta = json.loads(self.s3.objects["voice_clones/do-repl/meta.json"])
+        self.assertEqual(meta["name"], "do-repl")
+        self.assertNotIn("imported", meta)
+        self.assertEqual(meta["consent_id"], "consent:clone")
+        prompt = tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/do-repl/prompt.safetensors"])
+        self.assertTrue(prompt[0].icl_mode)
+
+        # replace=false + another consumer imports during render -> 404 (not 409), other consumer's clone untouched.
+        imp_resp, clone_resp = race("other", replace=False, import_token=composer)
+        self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+        self.assertEqual(clone_resp.status_code, 404, clone_resp.text)
+        meta = json.loads(self.s3.objects["voice_clones/other/meta.json"])
+        self.assertEqual((meta["owner"], meta["name"]), ("agent-composer", "Imported"))
+
 
 # ── Owned clones (#141, docs/api.md#clone-owners) ─────────────────────────────
 
