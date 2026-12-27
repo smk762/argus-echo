@@ -1049,9 +1049,15 @@ _USERADD_VALUE_OPTS = frozenset(
 )
 
 
+#: Quoted and escaped text, kept as it is, or a comment: a `#` that starts a word. In `a#b` it is an ordinary character.
+_SHELL_COMMENT = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|])#[^\n]*""", re.S)
+
+
 def _shell_commands(script: str) -> list[list[str]]:
+    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") else m[0], script)
     lex = shlex.shlex(script, posix=True, punctuation_chars=";&|")
     lex.whitespace_split = True
+    lex.commenters = ""  # shlex would drop the rest of the line at any `#`, even inside a word
     commands: list[list[str]] = []
     current: list[str] = []
     for tok in lex:
@@ -1079,14 +1085,22 @@ def _run_creates_user(run_instruction: str, username: str, uid: str = "1000") ->
         idx = 1
         while idx < len(tokens):
             tok = tokens[idx]
-            if tok in ("-u", "--uid") and idx + 1 < len(tokens):
+            if tok == "--uid" and idx + 1 < len(tokens):
                 parsed_uid = tokens[idx + 1]
                 idx += 2
             elif tok.startswith("--uid="):
                 parsed_uid = tok.split("=", 1)[1]
                 idx += 1
-            elif tok.startswith("-u") and len(tok) > 2:
-                parsed_uid = tok[2:]
+            elif re.match(r"-[^-]", tok):
+                # Short flags can be joined (`-mu 1000`): the first that takes a value gets the rest, or the next word.
+                at = next((n for n, c in enumerate(tok) if n and (c == "u" or f"-{c}" in _USERADD_VALUE_OPTS)), None)
+                if at is not None:
+                    value = tok[at + 1 :]
+                    if not value and idx + 1 < len(tokens):
+                        idx += 1
+                        value = tokens[idx]
+                    if tok[at] == "u":
+                        parsed_uid = value
                 idx += 1
             elif tok in _USERADD_VALUE_OPTS and idx + 1 < len(tokens):
                 idx += 2
@@ -1098,6 +1112,22 @@ def _run_creates_user(run_instruction: str, username: str, uid: str = "1000") ->
         if parsed_uid == uid and positionals == [username]:
             return True
     return False
+
+
+def test_the_useradd_scan_reads_joined_short_flags() -> None:
+    for flags in ("-u 1000", "-u1000", "-mu 1000", "-lmu1000", "-mg users -u 1000", "-ms /bin/sh -u 1000"):
+        assert _run_creates_user(f"RUN useradd {flags} echo", IMAGE_USER), flags
+    for flags in ("-mu 1001", "-mg 1000", "-gu 1000", "-m"):
+        assert not _run_creates_user(f"RUN useradd {flags} echo", IMAGE_USER), flags
+
+
+def test_the_shell_scan_ends_a_line_only_at_a_real_comment() -> None:
+    assert _shell_commands("echo a#b; rm -rf x") == [["echo", "a#b"], ["rm", "-rf", "x"]]
+    assert _shell_commands("curl http://host/#frag && next") == [["curl", "http://host/#frag"], ["next"]]
+    assert _shell_commands("echo '#a' \"b #c\" && next") == [["echo", "#a", "b #c"], ["next"]]
+    # What a comment says is not run.
+    assert _shell_commands("true # && useradd echo") == [["true"]]
+    assert _shell_commands("true;# it's off\nnext") == [["true"], ["next"]]
 
 
 def test_no_engine_image_runs_as_root() -> None:
@@ -1522,7 +1552,7 @@ def test_the_miso_image_takes_uv_from_a_pinned_image() -> None:
 
 def _unpinned_bases(dockerfile: str) -> list[str]:
     """Each FROM whose image is neither pinned by tag and digest nor a stage named earlier in the file."""
-    stages: set[str] = set()
+    stages = {"scratch"}  # Docker's reserved empty base: it has no tag or digest to pin
     found = []
     for words in (i.split() for i in _instructions(dockerfile) if _keyword(i) == "FROM"):
         image, *alias = [w for w in words[1:] if not w.startswith("--")]
@@ -1546,6 +1576,8 @@ def test_the_base_image_scan_bites() -> None:
     assert _unpinned_bases("from python\n") == ["python"]
     assert _unpinned_bases(f"FROM {pinned} AS build\nFROM --platform=linux/amd64 build\n") == []
     assert _unpinned_bases(f"FROM {pinned} AS build\nFROM debian:13\n") == ["debian:13"]
+    assert _unpinned_bases(f"FROM {pinned} AS build\nFROM scratch\nFROM SCRATCH AS out\n") == []
+    assert _unpinned_bases("FROM scratch:1\nFROM me/scratch\n") == ["scratch:1", "me/scratch"]
 
 
 def test_the_installer_scan_bites() -> None:
@@ -2149,7 +2181,10 @@ def test_miso_names_one_python_everywhere() -> None:
     pinned = (miso / ".python-version").read_text().strip()
     dockerfile = (miso / "Dockerfile").read_text()
     assert re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE) == [pinned]
-    assert re.findall(r"uv sync --python (\d+\.\d+)", dockerfile) == [pinned]
+    # --locked: a uv.lock that no longer matches pyproject.toml fails the build. Without it uv resolves again, and the
+    # image installs versions nobody reviewed.
+    assert re.findall(r"uv sync --locked --python (\d+\.\d+)", dockerfile) == [pinned]
+    assert len(re.findall(r"^[^#\n]*\buv sync\b", dockerfile, flags=re.MULTILINE)) == 1
 
 
 def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
@@ -2167,6 +2202,8 @@ def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
 
 
 def _workflow_permissions(workflow: str) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """The top-level and each job's permissions. A value on the `permissions:` line itself (`write-all`, `read-all`,
+    `{...}`) is kept whole under `*`, so a check that names the scopes it allows fails on one it can't read."""
     top: dict[str, str] = {}
     jobs: dict[str, dict[str, str]] = {}
     in_top_perms = False
@@ -2179,8 +2216,11 @@ def _workflow_permissions(workflow: str) -> tuple[dict[str, str], dict[str, dict
             continue
         indent = len(stripped) - len(stripped.lstrip(" "))
         content = stripped.strip()
+        inline = content.removeprefix("permissions:").strip() if content.startswith("permissions:") else ""
         if indent == 0:
             in_top_perms = content == "permissions:"
+            if inline:
+                top["*"] = inline
             in_jobs = content == "jobs:"
             current_job = None
             in_job_perms = False
@@ -2193,6 +2233,8 @@ def _workflow_permissions(workflow: str) -> tuple[dict[str, str], dict[str, dict
             in_job_perms = False
         elif in_jobs and current_job and indent == 4:
             in_job_perms = content == "permissions:"
+            if inline:
+                jobs[current_job]["*"] = inline
         elif in_jobs and current_job and in_job_perms and indent == 6 and ":" in content:
             k, v = content.split(":", 1)
             jobs[current_job][k.strip()] = v.strip()
@@ -2203,9 +2245,23 @@ def test_release_workflow_scopes_id_token_write_to_pypi_publish_jobs() -> None:
     top, jobs = _workflow_permissions((ROOT / ".github" / "workflows" / "release.yml").read_text())
     assert "id-token" not in top, top
     assert top == {"contents": "read"}
+    assert [name for name, perms in jobs.items() if "*" in perms] == []
     oidc_jobs = {name for name, perms in jobs.items() if perms.get("id-token") == "write"}
     assert oidc_jobs == {"publish-testpypi", "publish-pypi"}
     assert "build" in jobs and "test-install" in jobs
+
+
+def test_the_permissions_scan_keeps_a_value_on_the_permissions_line() -> None:
+    top, jobs = _workflow_permissions(
+        "permissions: write-all  # everything\n"
+        "jobs:\n"
+        "  a:\n    permissions: read-all\n    steps: []\n"
+        "  b:\n    permissions: {id-token: write}\n"
+        "  c:\n    permissions:\n      contents: read\n"
+        "  d:\n    runs-on: x\n"
+    )
+    assert top == {"*": "write-all"}
+    assert jobs == {"a": {"*": "read-all"}, "b": {"*": "{id-token: write}"}, "c": {"contents": "read"}, "d": {}}
 
 
 # Every way a stored clone could reach an unpickler: torch.load (weights_only or not, under any alias), torch.save (which
