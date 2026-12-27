@@ -42,6 +42,10 @@ an engine's bucket or data directory could therefore run code in the engine.
 - Each engine's image carries `migrate_clones.py`, which converts the pickles with the engine stopped
   ([voice-cloning.md](../voice-cloning.md#migrate-stored-clones)). It is the only code that unpickles a clone. It
   deletes a pickle only after its replacement has been written and read back.
+- Storage that anyone but the engine could have written to is not migrated: its clones are deleted and made again.
+  `migrate_clones.py` can't tell, so it refuses to convert until the operator passes `--storage-is-trusted`. `--dry-run`
+  opens no pickle, so it needs no flag (`test_a_dry_run_never_opens_a_pickle` and
+  `test_a_real_run_needs_the_storage_to_be_called_trusted` in each engine's migration tests).
 
 ## Consequences
 
@@ -50,8 +54,8 @@ an engine's bucket or data directory could therefore run code in the engine.
 - Good: a clone is validated the same way whether it was uploaded or stored.
 - Bad: an upgrade needs one manual step per engine, and until it runs old clones answer `422`.
 - Bad: an older version can't read converted clones; `--keep` leaves the pickles for a rollback.
-- Bad: the migration itself unpickles, with `weights_only=True`. Storage that someone else could have written to should
-  be emptied and its clones made again instead.
+- Bad: the migration itself unpickles, with `weights_only=True`, on the operator's word that the storage is trusted.
+- Bad: a dry run can't say whether a clone will convert.
 
 ## When to revisit
 

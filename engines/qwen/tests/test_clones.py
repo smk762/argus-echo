@@ -456,6 +456,9 @@ class LoadPromptTests(_Base):
             )
 
 
+TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
+
+
 class MigrateTests(_Base):
     """migrate_clones.py: stored pickles become prompt.safetensors, and nothing is lost when one can't."""
 
@@ -467,10 +470,10 @@ class MigrateTests(_Base):
         self.s3.put_object(None, self.KEY, saved([self.item]))
 
     def test_a_migrated_clone_loads_and_keeps_its_id(self):
-        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(sorted(self.s3.objects), ["voice_clones/old/prompt.safetensors"])
         self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
-        self.assertEqual(migrate_clones.main([]), 0)  # again: nothing to do
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)  # again: nothing to do
 
     def test_dry_run_changes_nothing_and_keep_leaves_the_pickle(self):
         before = dict(self.s3.objects)
@@ -478,41 +481,63 @@ class MigrateTests(_Base):
             self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
         self.assertIn("pickle would be deleted", out.getvalue())
         self.assertEqual(self.s3.objects, before)
-        self.assertEqual(migrate_clones.main(["--keep"]), 0)
+        self.assertEqual(migrate_clones.main(["--keep", TRUSTED]), 0)
         self.assertEqual(sorted(self.s3.objects), [self.KEY, "voice_clones/old/prompt.safetensors"])
         self.assertEqual([c["companion_id"] for c in self.client.get("/clones").json()["clones"]], ["old"])  # once
+
+    def test_a_dry_run_never_opens_a_pickle(self):
+        with (
+            mock.patch.object(sys.modules["torch"], "load", side_effect=AssertionError("a dry run unpickled a clone")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+        self.assertIn("not opened, so it may still fail", out.getvalue())
+
+    def test_a_real_run_needs_the_storage_to_be_called_trusted(self):
+        before = dict(self.s3.objects)
+        for args in ([], ["--keep"]):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(sys.modules["torch"], "load", side_effect=AssertionError("unpickled")),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as stop,
+            ):
+                migrate_clones.main(args)
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--storage-is-trusted", err.getvalue())
+        self.assertEqual(self.s3.objects, before)
 
     def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(self):
         newer = packed([xvec_item()])
         self.s3.put_object(None, "voice_clones/old/prompt.safetensors", newer)
-        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(self.s3.objects, {"voice_clones/old/prompt.safetensors": newer})
 
     def test_a_clone_made_again_by_an_older_version_replaces_the_kept_copy(self):
         # --keep, back to an older version, the clone made again there, then the upgrade a second time.
-        self.assertEqual(migrate_clones.main(["--keep"]), 0)
+        self.assertEqual(migrate_clones.main(["--keep", TRUSTED]), 0)
         self.s3.put_object(None, self.KEY, saved([icl_item("made again")]))
         self.s3.modified[self.KEY] = max(self.s3.modified.values()) + datetime.timedelta(seconds=1)
-        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(tts_server._load_clone_for(self.KEY, None), [icl_item("made again")])
         self.assertNotIn(self.KEY, self.s3.objects)
 
     def test_a_run_says_where_it_looked_and_how_many_it_found(self):
         self.s3.objects.clear()
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(migrate_clones.main([]), 0)
+            self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertIn(f"0 stored pickle(s) in bucket {tts_server.S3_BUCKET_NAME} at ", out.getvalue())
 
     def test_what_cannot_be_converted_is_left_and_fails_the_run(self):
         self.s3.put_object(None, "voice_clones/bad/prompt.pt", saved({"ref_audio": FakeTensor((8,))}))
-        self.assertEqual(migrate_clones.main([]), 1)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 1)
         self.assertEqual(sorted(self.s3.objects), ["voice_clones/bad/prompt.pt", "voice_clones/old/prompt.safetensors"])
 
     def test_a_refused_delete_is_reported_and_finished_by_the_next_run(self):
         self.s3.refuse_delete.add(self.KEY)
-        self.assertEqual(migrate_clones.main([]), 1)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 1)
         self.s3.refuse_delete.clear()
-        self.assertEqual(migrate_clones.main([]), 0)
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertNotIn(self.KEY, self.s3.objects)
 
 
