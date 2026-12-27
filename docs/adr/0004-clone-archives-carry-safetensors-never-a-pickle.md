@@ -46,10 +46,21 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
   before ADR 0012). An archive whose metadata names another engine is refused (#20, #42).
 - An archive holding only `prompt.pt` gets a `422` saying to re-export it, and the member is never read. If an archive
   carries both, only `prompt.safetensors` is used (#20, #42).
+- `POST /clones/import` needs a named consumer's `ARGUS_ECHO_CLONE_TOKENS` bearer on Miso, XTTS and Qwen, like every
+  clone route: `401` without one, `503` while none is configured. The one opt-out is `ARGUS_ECHO_CLONE_INSECURE=1` on a
+  loopback bind ([ADR 0010](0010-open-clone-routes-with-echo-clone-insecure-only-on-loopback.md)). Refusing pickles
+  doesn't replace that check. `tests/test_repo_rules.py::test_every_clone_route_takes_the_clone_token` and each
+  engine's `test_clone_auth` hold it. Grok has no import route.
 - Stored clones now use the same `voice_clones/<id>/prompt.safetensors` format on Miso, XTTS and Qwen under
-  [ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md) (`voice_clones/<id>/prompt.pt` remains only
-  the opaque public `voice_clone_id` string; any pre-0.3 pickled `prompt.pt` object is refused at runtime until
-  converted by `migrate_clones.py`). When #20 and #42 first shipped, this record had left stored clones as
+  [ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md). `voice_clones/<id>/prompt.pt` names two
+  things:
+  - **The public `voice_clone_id`**, an opaque string every clone keeps. No engine opens a file because a client sent it:
+    the engine takes `<id>` from it and reads `voice_clones/<id>/prompt.safetensors`.
+  - **The stored pickle of a clone made by 0.4 or older**, an object at that same key. When
+    `voice_clones/<id>/prompt.safetensors` is missing and this object exists, the engine answers `422` without reading
+    it. `migrate_clones.py` looks for exactly these objects and writes `prompt.safetensors` beside each.
+
+  When #20 and #42 first shipped, this record had left stored clones as
   server-written `prompt.pt` pickles converted on download; ADR 0012 superseded that storage layout so no engine server
   writes or reads pickles at all.
 - Archive-import enforcement lives in `engines/miso/test_clone_pipeline.py::CloneArchiveSafetyTest` (#20),

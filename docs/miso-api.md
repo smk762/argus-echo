@@ -325,7 +325,7 @@ Request: `multipart/form-data`:
 | `archive` | yes | The zip. Must contain a `prompt.safetensors` (up to 64 MB) with a `ref_audio` tensor; `meta.json` (up to 1 MB) is optional |
 | `companion_id` | no | Id to store under. Default: the archive's `companion_id`, then `voice_name`, then its name. Always slugified |
 | `voice_name` | no | Display name override |
-| `replace` | no | `true` overwrites a clone already stored under the target id, unless another consumer owns it (`404`, [owners](api.md#clone-owners)). Default `false` |
+| `replace` | no | `true` overwrites a clone already stored under the target id, unless another consumer owns it (`404`, [owners](api.md#clone-owners)). A clone with no recorded owner can be replaced by any consumer, on purpose. Either way the caller is recorded as the owner. Default `false` |
 
 `prompt.safetensors` is parsed with `safetensors.torch.load`, which reads a JSON
 header and raw tensor bytes, so an archive cannot run code. Nothing uploaded is
