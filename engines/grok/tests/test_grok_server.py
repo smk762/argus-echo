@@ -58,7 +58,6 @@ def xai(monkeypatch, tmp_path):
     monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
     monkeypatch.setattr(gs, "_voices_cache", (None, []))
-    monkeypatch.setattr(gs, "_spent_day", -1, raising=False)  # each test starts a new day's budget
     monkeypatch.setenv("XAI_API_KEY", KEY)
     yield fake
     asyncio.run(gs._close_client())
@@ -444,6 +443,72 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     xai.routes[("POST", "/v1/tts")] = _tts_ok()
     assert client.post("/synthesise", json={"text": text}).status_code == 200
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
+async def _cut(parts=()):
+    for part in parts:
+        yield part
+    raise httpx.ReadError("xAI hung up")
+
+
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+@pytest.mark.parametrize(("parts", "used"), [((), 0), ((PCM,), 8)])
+def test_a_200_cut_before_any_audio_gives_the_daily_budget_back(xai, monkeypatch, path, parts, used):
+    # xAI's failure, not the caller's: with no audio sent it counts as a 200 with none. Audio already sent is kept.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(200, content=_cut(parts))
+    with contextlib.suppress(Exception):  # the stream aborts after its 200; /synthesise answers an error
+        TestClient(gs.app).post(path, json={"text": "abcdefgh"})
+    assert len(xai.seen) == 1
+    assert gs._spent_today() == used
+
+
+def test_a_client_that_leaves_before_any_audio_keeps_its_charge(xai, monkeypatch):
+    # xAI took the text. A refund here would let a client that always leaves spend past the day's budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+
+    async def leave():
+        response = await gs.synthesise_stream(gs.SynthesiseRequest(text="abcdefgh"))
+
+        async def gone(_message):
+            raise OSError("client disconnected")
+
+        with contextlib.suppress(BaseException):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, gone)
+
+    asyncio.run(leave())
+    assert gs._spent_today() == 8
+
+
+def test_a_held_budget_lock_does_not_stall_the_event_loop(xai, tmp_path):
+    # Another process sharing GROK_DATA_DIR holds the lock: the charge waits for it, and /health still answers.
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    (tmp_path / "daily-chars").mkdir()
+    fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    gs.fcntl.flock(fd, gs.fcntl.LOCK_EX)
+    released = threading.Event()
+
+    def release():
+        released.set()
+        os.close(fd)
+
+    timer = threading.Timer(1.5, release)  # so a server that blocks its loop fails here instead of hanging
+
+    async def run():
+        transport = httpx.ASGITransport(app=gs.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            timer.start()
+            speaking = asyncio.create_task(c.post("/synthesise", json={"text": "hello"}))
+            await asyncio.sleep(0.2)
+            health = await c.get("/health")
+            answered_while_held = not released.is_set()
+            return health.status_code, answered_while_held, (await speaking).status_code
+
+    try:
+        assert asyncio.run(run()) == (200, True, 200)
+    finally:
+        timer.join()
 
 
 @pytest.mark.parametrize("broken", ["unopenable", "symlink", "flock"])
