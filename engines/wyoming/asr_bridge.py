@@ -30,7 +30,7 @@ from functools import partial
 
 import httpx
 from argus_cortex.net import plaintext_credential_host
-from declared import API_TOKEN
+from declared import API_TOKEN, serves_only_this_host
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
 from wyoming.event import Event
@@ -255,7 +255,22 @@ class AsrEventHandler(AsyncEventHandler):
         await self.write_event(Transcript(text=text, language=heard).event())
 
 
+def _token_for(uri: str) -> str:
+    """The token to use when listening on ``uri``. Wyoming has no authentication, so whoever reaches the port spends
+    it: the suite's caller token, which this bridge was not given but found, is only for a port no other host reaches."""
+    if os.getenv("STT_TOKEN") or not STT_TOKEN or serves_only_this_host(uri):
+        return STT_TOKEN
+    _LOGGER.warning(
+        "not sending %s to the engine: this bridge has no authentication and %s may be reached from other hosts. "
+        "Set STT_TOKEN to give the bridge a token, or listen on 127.0.0.1",
+        API_TOKEN.name,
+        uri,
+    )
+    return ""
+
+
 async def main() -> None:
+    global STT_TOKEN
     parser = argparse.ArgumentParser(description="Wyoming ASR bridge for argus-echo's stt engine")
     parser.add_argument("--uri", default=os.getenv("WYOMING_URI", "tcp://0.0.0.0:10300"))
     parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
@@ -264,6 +279,7 @@ async def main() -> None:
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
     _LOGGER.info("Wyoming %s ASR bridge listening on %s -> %s", PROGRAM_NAME, args.uri, STT_URL)
 
+    STT_TOKEN = _token_for(args.uri)
     server = AsyncServer.from_uri(args.uri)
     await server.run(partial(AsrEventHandler))
 

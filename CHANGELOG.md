@@ -6,6 +6,12 @@
 
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
 
+### Fixed
+
+- A Wyoming bridge run by hand no longer sends `ARGUS_ECHO_API_TOKEN` for a port other hosts can reach. Wyoming has no
+  authentication, so anyone who reached the port spent the suite's caller token. **Migration:** a hand-run bridge that
+  relied on it and listens beyond loopback (`WYOMING_URI` defaults to `0.0.0.0`) needs `TTS_TOKEN` or `STT_TOKEN`.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):
