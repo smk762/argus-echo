@@ -91,7 +91,9 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
 - **An older version can't read a converted clone.** Add `--keep` to leave the pickles in place while you might go
   back, and run it again without `--keep` afterwards. If you do go back, run the command again when you next upgrade:
   a clone made again on the older version is then the newer of the two files, and the command keeps the newer one. It
-  goes by the dates in storage, so don't copy the storage somewhere that resets them in between. Anything else that
+  goes by the dates in storage, so don't copy the storage somewhere that resets them in between. For each clone with
+  both files, `--dry-run` prints both dates and the one it would keep: if it has the wrong one, delete the other file
+  before you convert, because the real run deletes the pickle either way. Anything else that
   reads the engine's bucket directly can't use a converted clone either.
 - The command's first line names the storage it looked in and how many pickles it found. `0` where you expected clones
   means it looked in the wrong place.

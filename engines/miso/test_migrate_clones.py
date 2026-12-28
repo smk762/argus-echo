@@ -160,6 +160,23 @@ class MigrateTest(unittest.TestCase):
         with mock.patch.object(self.storage, "get", side_effect=truncated):
             self.assertEqual(migrate_clones.main([TRUSTED]), 1)
         self.assertEqual(real_get("voice_clones/old/prompt.pt"), self.old)
+        self.assertNotIn("voice_clones/old/prompt.safetensors", self.keys())  # newer than the pickle: not left there
+
+    def test_a_target_the_server_cannot_read_is_made_again_from_the_pickle(self):
+        self.storage.put("voice_clones/old/prompt.safetensors", b"corrupt, and newer than the pickle")
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(srv._load_clone("voice_clones/old/prompt.pt")["ref_text"], "old words")
+        self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
+        kept = srv._prompt_to_safetensors({"ref_audio": AUDIO, "ref_text": "new", "speaker": 0})
+        self.storage.put("voice_clones/old/prompt.safetensors", kept)
+        for seconds, clone in ((86400, "prompt.safetensors"), (0, "prompt.pt")):
+            os.utime(self.storage._path("voice_clones/old/prompt.safetensors"), (seconds, seconds))
+            os.utime(self.storage._path("voice_clones/old/prompt.pt"), (3600, 3600))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+            self.assertIn(f"{clone} is the clone by its date (prompt.pt 1970-01-01T01:00:00+00:00", out.getvalue())
 
 
 if __name__ == "__main__":

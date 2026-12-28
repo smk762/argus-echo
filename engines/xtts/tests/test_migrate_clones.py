@@ -211,3 +211,22 @@ def test_an_unloadable_prompt_object_is_rebuilt_from_the_pickle(s3):
     prompt = xs._load_clone_for(KEY, "argus-mask")
     assert torch.equal(prompt["gpt_cond_latent"], GPT) and torch.equal(prompt["speaker_embedding"], SPK)
 
+
+def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(s3, capsys):
+    assert migrate_clones.main(["--keep", TRUSTED]) == 0
+    capsys.readouterr()
+    assert migrate_clones.main(["--dry-run"]) == 0
+    line = capsys.readouterr().out.splitlines()[-1]
+    dates = [s3.modified[k].isoformat(timespec="seconds") for k in (KEY, "voice_clones/old/prompt.safetensors")]
+    assert f"prompt.safetensors is the clone by its date (prompt.pt {dates[0]}, prompt.safetensors {dates[1]})" in line
+
+
+def test_an_older_clone_is_not_put_back_over_a_newer_pickle(s3, monkeypatch):
+    # Put back, it would be the newer file, and the next run would keep it and delete the pickle.
+    target = "voice_clones/old/prompt.safetensors"
+    assert migrate_clones.main(["--keep", TRUSTED]) == 0
+    s3.modified[KEY] = s3._now(100)
+    real = migrate_clones.write
+    monkeypatch.setattr(migrate_clones, "write", lambda key, data: real(key, data + b"x"))
+    assert migrate_clones.main([TRUSTED]) == 1
+    assert KEY in s3.objects and target not in s3.objects
