@@ -9,6 +9,9 @@ variables are still read by name in each bridge.
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
+from argus_cortex.net import is_loopback_host
 from argus_cortex.settings import Setting, service_env
 
 API_TOKEN = Setting(
@@ -19,3 +22,9 @@ API_TOKEN = Setting(
 )
 
 SETTINGS = (API_TOKEN,)
+
+
+def serves_only_this_host(uri: str) -> bool:
+    """Whether only this host can reach a bridge listening on ``uri``: a Unix socket, stdio, or a loopback address."""
+    parts = urlsplit(uri)
+    return parts.scheme in ("unix", "stdio") or is_loopback_host(parts.hostname or "")

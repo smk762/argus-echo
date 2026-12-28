@@ -1512,12 +1512,12 @@ class _UploadBodyCap:
         cap = cap_for()
         lengths = [value for name, value in scope["headers"] if name == b"content-length"]
         if len(lengths) > 1:
-            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+            return await self._bad_length(scope, receive, send, "Duplicate Content-Length")
         raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():
-                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+                return await self._bad_length(scope, receive, send, "Content-Length is not a number")
             if int(raw) > cap:
                 return await self._refuse(scope, receive, send, cap)
         seen = 0
@@ -1554,6 +1554,12 @@ class _UploadBodyCap:
                 logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
                 raise _BodyOverCap("response already started")
             await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _bad_length(scope, receive, send, error: str):
+        # Closed like the 413: the body is unread and its length unknown, so what follows on the socket can't be
+        # told from the next request.
+        await JSONResponse({"error": error}, 400, headers={"Connection": "close"})(scope, receive, send)
 
     @staticmethod
     async def _refuse(scope, receive, send, cap):

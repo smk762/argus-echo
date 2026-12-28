@@ -1,4 +1,5 @@
-"""A bridge given no token of its own sends the engines' caller token, under its ARGUS_ECHO_* name or its old one."""
+"""A bridge given no token of its own sends the engines' caller token, under its ARGUS_ECHO_* name or its old one, but
+only while no other host can reach its port."""
 
 import os
 import subprocess
@@ -26,3 +27,37 @@ def test_the_caller_token_is_the_fallback_under_either_name(module, own):
     assert _token(module, own, ECHO_API_TOKEN="old") == "old"
     assert _token(module, own, ECHO_API_TOKEN="old", ARGUS_ECHO_API_TOKEN="new") == "new"
     assert _token(module, own, ARGUS_ECHO_API_TOKEN="new", **{own: "its-own"}) == "its-own"
+
+
+def _served_token(module, attribute, uri, **env):
+    code = f"""
+import asyncio, sys
+import {module} as bridge
+class Server:
+    @staticmethod
+    def from_uri(uri):
+        return Server()
+    async def run(self, handler):
+        print(repr(bridge.{attribute}))
+bridge.AsyncServer = Server
+sys.argv = ["bridge", "--uri", {uri!r}]
+asyncio.run(bridge.main())
+"""
+    clean = {k: v for k, v in os.environ.items() if not k.endswith("_TOKEN")}
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=ENGINE, env={**clean, **env}, capture_output=True, text=True, check=True
+    )
+    assert "suite-secret" not in out.stderr
+    return out.stdout.strip(), "has no authentication" in out.stderr
+
+
+@pytest.mark.parametrize(("module", "own"), BRIDGES)
+def test_the_caller_token_is_not_spent_for_a_port_other_hosts_reach(module, own):
+    # Wyoming has no authentication: whoever reaches the port would synthesise or transcribe with the suite's token.
+    for uri in ("tcp://0.0.0.0:10200", "tcp://192.168.1.5:10200", "tcp://[::]:10200", "tcp://:10200"):
+        assert _served_token(module, own, uri, ARGUS_ECHO_API_TOKEN="suite-secret") == ("''", True), uri
+    for uri in ("tcp://127.0.0.1:10200", "tcp://[::1]:10200", "unix:///tmp/bridge.sock", "stdio://"):
+        assert _served_token(module, own, uri, ARGUS_ECHO_API_TOKEN="suite-secret") == ("'suite-secret'", False), uri
+    # A token given to the bridge itself is the operator's choice, wherever it listens.
+    env = {"ARGUS_ECHO_API_TOKEN": "suite-secret", own: "its-own"}
+    assert _served_token(module, own, "tcp://0.0.0.0:10200", **env) == ("'its-own'", False)

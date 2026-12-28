@@ -35,7 +35,7 @@ from typing import Any
 import httpx
 import numpy as np
 from argus_cortex.net import plaintext_credential_host
-from declared import API_TOKEN
+from declared import API_TOKEN, serves_only_this_host
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
@@ -402,7 +402,22 @@ def _stream_rate(headers: Any) -> int:
     return rate if 8000 <= rate <= 192000 else SAMPLE_RATE
 
 
+def _token_for(uri: str) -> str:
+    """The token to use when listening on ``uri``. Wyoming has no authentication, so whoever reaches the port spends
+    it: the suite's caller token, which this bridge was not given but found, is only for a port no other host reaches."""
+    if os.getenv("TTS_TOKEN") or not TTS_TOKEN or serves_only_this_host(uri):
+        return TTS_TOKEN
+    _LOGGER.warning(
+        "not sending %s to the engine: this bridge has no authentication and %s may be reached from other hosts. "
+        "Set TTS_TOKEN to give the bridge a token, or listen on 127.0.0.1",
+        API_TOKEN.name,
+        uri,
+    )
+    return ""
+
+
 async def main() -> None:
+    global TTS_TOKEN
     parser = argparse.ArgumentParser(description=f"Wyoming TTS bridge for {PROGRAM_NAME}")
     parser.add_argument("--uri", default=os.getenv("WYOMING_URI", "tcp://0.0.0.0:10200"))
     parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
@@ -411,6 +426,7 @@ async def main() -> None:
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
     _LOGGER.info("Wyoming %s bridge listening on %s → %s", PROGRAM_NAME, args.uri, XTTS_URL)
 
+    TTS_TOKEN = _token_for(args.uri)
     server = AsyncServer.from_uri(args.uri)
     await server.run(partial(XttsEventHandler))
 

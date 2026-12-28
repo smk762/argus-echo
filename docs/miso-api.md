@@ -279,9 +279,8 @@ Response `200`: `{"clones": [<meta.json>, ...]}`, newest first, without any `ref
 
 ## GET /clones/{companion_id}/download
 
-Requires `Authorization: Bearer` with a named consumer's token from `ARGUS_ECHO_CLONE_TOKENS` (`401` without one;
-`503` while no clone tokens are configured, unless `ARGUS_ECHO_CLONE_INSECURE=1` on a loopback bind; see
-[Admin](#admin)). Only a clone's recorded owner may download it ([owners](api.md#clone-owners)).
+Requires `Authorization: Bearer` with a named consumer's token from `ARGUS_ECHO_CLONE_TOKENS` (`401` without one,
+`503` while none is configured; see [Admin](#admin) for the one opt-out). Only a clone's recorded owner may download it ([owners](api.md#clone-owners)).
 
 Response `200`: `application/zip` named `<companion_id>.zip`, holding
 `prompt.safetensors` and, if present, `meta.json`. `404` if the clone does not exist or is owned by another
@@ -417,7 +416,8 @@ These routes need `Authorization: Bearer <ARGUS_ADMIN_TOKEN>` and answer
 opt-out is for a server run by hand on loopback ([api.md](api.md#security)). The clone routes
 (`/clone-voice`, `/clones/import`, `/clones/{companion_id}/download`,
 `DELETE /clones/{companion_id}`) need a named consumer's token from
-`ARGUS_ECHO_CLONE_TOKENS` and are closed (503) while none is configured. Synthesis
+`ARGUS_ECHO_CLONE_TOKENS`: `401` without one, and `503` while none is configured. `ARGUS_ECHO_CLONE_INSECURE=1` opens
+all four, only while no token is configured and only on a loopback bind ([api.md](api.md#security)). Synthesis
 (`/synthesise`, `/synthesise/stream`) in an owned clone's voice needs its owner's token
 ([owners](api.md#clone-owners)); no other route has authentication: see [Security](api.md#security).
 That includes `GET /clones`, on purpose (the Wyoming bridge reads it without a token): anyone who can reach the
