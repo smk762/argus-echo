@@ -6,6 +6,13 @@
 
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
 
+### Fixed
+
+- Miso answers `500` when its clone storage can't be read. It answered `422`, "Voice clone not found", as if the voice
+  were gone.
+- Miso, XTTS, Qwen and Grok close the connection after refusing a duplicate or malformed `Content-Length`.
+- Qwen frees a partly loaded model when a load fails. It could stay in GPU memory until the next load.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):
