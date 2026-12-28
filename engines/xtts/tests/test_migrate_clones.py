@@ -3,7 +3,6 @@
 import datetime
 import io
 import json
-import os
 
 import migrate_clones
 import pytest
@@ -16,9 +15,18 @@ KEY = "voice_clones/old/prompt.pt"  # also the voice_clone_id clients hold
 TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
 
 
+_PAYLOAD_RAN: list[str] = []
+
+
+def _payload(marker: str) -> str:
+    # Pickle records os.system as posix.system, so patching os.system could never see the payload run.
+    _PAYLOAD_RAN.append(marker)
+    return marker
+
+
 class _Evil:
     def __reduce__(self):
-        return (os.system, ("echo pwned",))
+        return (_payload, ("pwned",))
 
 
 def _pickled(obj) -> bytes:
@@ -155,14 +163,13 @@ def test_a_run_says_where_it_looked_and_how_many_it_found(s3, capsys):
         {"gpt_cond_latent": GPT * float("nan"), "speaker_embedding": SPK},
     ],
 )
-def test_what_cannot_be_converted_is_left_and_fails_the_run(s3, monkeypatch, stored):
-    ran = []
-    monkeypatch.setattr(os, "system", ran.append)
+def test_what_cannot_be_converted_is_left_and_fails_the_run(s3, stored):
+    _PAYLOAD_RAN.clear()
     bad = "voice_clones/bad/prompt.pt"
     blob = _pickled(stored)
     s3.put_object(None, bad, blob)
     assert migrate_clones.main([TRUSTED]) == 1
-    assert ran == []
+    assert _PAYLOAD_RAN == []
     assert s3.objects[bad] == blob and "voice_clones/bad/prompt.safetensors" not in s3.objects
     assert KEY not in s3.objects  # one failure doesn't stop the rest
 
@@ -242,3 +249,14 @@ def test_a_bad_copy_that_cannot_be_removed_is_reported(s3, monkeypatch, capsys):
     assert migrate_clones.main([TRUSTED]) == 1
     assert "prompt.safetensors did not read back as written and could not be removed" in capsys.readouterr().err
     assert KEY in s3.objects
+
+
+@pytest.mark.parametrize("args", [["--dry-run"], [TRUSTED]])
+def test_two_files_with_the_same_date_are_both_left(s3, capsys, args):
+    # A copy or a restore can give both one date. Picking either could delete the clone.
+    assert migrate_clones.main(["--keep", TRUSTED]) == 0
+    s3.modified["voice_clones/old/prompt.safetensors"] = s3.modified[KEY]
+    before = dict(s3.objects)
+    assert migrate_clones.main(args) == 1
+    assert "same date" in capsys.readouterr().err
+    assert s3.objects == before

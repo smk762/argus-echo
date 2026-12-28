@@ -14,6 +14,8 @@
   XTTS. It failed on every run.
 - `migrate_clones.py` no longer leaves a `prompt.safetensors` that didn't read back, or puts back an older clone, where
   the next run would take it as the newer one and delete the pickle.
+- `migrate_clones.py` reports a clone whose two files have the same date, and leaves both. It kept
+  `prompt.safetensors` and deleted the pickle.
 
 ## [0.5.0] - 2026-12-27
 

@@ -578,6 +578,17 @@ class MigrateTests(_Base):
         self.assertIn(f"{self.TARGET} did not read back as written and could not be removed", err.getvalue())
         self.assertIn(self.KEY, self.s3.objects)
 
+    def test_two_files_with_the_same_date_are_both_left(self):
+        # A copy or a restore can give both one date. Picking either could delete the clone.
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        self.s3.modified[self.TARGET] = self.s3.modified[self.KEY]
+        before = dict(self.s3.objects)
+        for args in (["--dry-run"], [TRUSTED]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(migrate_clones.main(args), 1)
+            self.assertIn("same date", err.getvalue())
+            self.assertEqual(self.s3.objects, before)
+
     def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
         self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
         noon = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.UTC)

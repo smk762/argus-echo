@@ -104,6 +104,7 @@ class MigrateTest(unittest.TestCase):
     def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(self):
         newer = srv._prompt_to_safetensors({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0})
         self.storage.put("voice_clones/old/prompt.safetensors", newer)
+        os.utime(self.storage._path("voice_clones/old/prompt.pt"), (1, 1))  # not the same clock tick
         with mock.patch.object(torch, "load", side_effect=AssertionError("unpickled for nothing")):
             self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
@@ -179,6 +180,18 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(srv._load_clone("voice_clones/old/prompt.pt")["ref_text"], "old words")
         self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_two_files_with_the_same_date_are_both_left(self):
+        # A copy or a restore can give both one date. Picking either could delete the clone.
+        self.storage.put("voice_clones/old/prompt.safetensors", srv._prompt_to_safetensors({"ref_audio": AUDIO, "ref_text": "new", "speaker": 0}))
+        for name in ("prompt.pt", "prompt.safetensors"):
+            os.utime(self.storage._path(f"voice_clones/old/{name}"), (3600, 3600))
+        before = self.keys()
+        for args in (["--dry-run"], [TRUSTED]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(migrate_clones.main(args), 1)
+            self.assertIn("same date", err.getvalue())
+            self.assertEqual(self.keys(), before)
 
     def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
         kept = srv._prompt_to_safetensors({"ref_audio": AUDIO, "ref_text": "new", "speaker": 0})

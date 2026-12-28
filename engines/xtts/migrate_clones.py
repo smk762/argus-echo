@@ -75,12 +75,17 @@ def load_pickle(data: bytes) -> dict:
 def pick(key: str, target: str, stored: bytes) -> tuple[bool, bool, str]:
     """Which of a clone's two files is the clone: ``(whether it is the pickle, whether the server can read
     prompt.safetensors, what to tell the operator)``. It is the one written last, unless the server can't read
-    prompt.safetensors, which is then made again from the pickle."""
+    prompt.safetensors, which is then made again from the pickle. Raises when the two have the same date."""
     try:
         server._prompt_from_safetensors(stored)
     except Exception:
         return True, False, "; prompt.safetensors was there but can't be read, so the pickle is the clone"
     pickled, saved = modified(key), modified(target)
+    if pickled == saved:
+        raise RuntimeError(
+            f"both files were there with the same date ({when(saved)}), so neither can be taken as the newer: delete the "
+            f"one that is not the clone ({key} or {target}) and run this again"
+        )
     newer = pickled > saved
     return newer, True, (
         f"; both files were there, and {'prompt.pt' if newer else 'prompt.safetensors'} is the clone by its date "
