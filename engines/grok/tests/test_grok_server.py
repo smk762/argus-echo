@@ -256,9 +256,19 @@ def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert served.status_code == 200 and served.headers["content-type"] == "audio/wav"
     with wave.open(io.BytesIO(served.content)) as w:
         assert w.readframes(w.getnframes()) == PCM
-    (tmp_path / "secret.txt").write_text("x")
-    for bad in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):  # nothing but the server's own names
-        assert client.get(f"/media/{bad}").status_code == 404
+    planted = "PLANTED-SECRET"
+    (tmp_path / "secret.txt").write_text(planted)
+    # ..%2Fsecret.txt decodes to ../secret.txt, which joins to DATA_DIR/../secret.txt, not the file above.
+    escaped = tmp_path.parent / f"{tmp_path.name}-secret.txt"
+    escaped.write_text("ESCAPED-SECRET")
+    try:
+        for bad in ("secret.txt", "../secret.txt", f"../{escaped.name}", "0" * 32 + ".wav"):
+            response = client.get("/media/" + quote(bad, safe=""))
+            assert response.status_code == 404, bad
+            assert planted.encode() not in response.content
+            assert b"ESCAPED-SECRET" not in response.content
+    finally:
+        escaped.unlink(missing_ok=True)
 
 
 def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
