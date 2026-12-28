@@ -1358,7 +1358,7 @@ def _read_owners() -> dict[str, str]:
         data = json.loads(_owners_path().read_text())
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         # Unreadable is not "no owners": failing open would let any consumer delete any voice.
         logger.error("grok_owners_unreadable", error=type(exc).__name__)
         raise ApiError(500, "the voice owner records are unreadable") from None
@@ -1405,7 +1405,7 @@ def _read_consents() -> dict[str, str]:
         data = json.loads(_consents_path().read_text())
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         logger.error("grok_consents_unreadable", error=type(exc).__name__)
         raise ApiError(500, "the voice consent records are unreadable") from None
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
@@ -1453,7 +1453,7 @@ async def _record_voice(voice_id: str, consumer: str | None, consent_id: str | N
                 if consent_id is not None:
                     unrecorded = "consent record"
                     _write_consents({**_read_consents(), voice_id: consent_id})
-        except (OSError, ApiError) as exc:  # ApiError: the records became unreadable since the check before the upload
+        except Exception as exc:  # ApiError, OSError, or unexpected read/write failure after the upload
             failure, conflict = exc, False
     if conflict:
         # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they can
@@ -1479,7 +1479,7 @@ async def _forget_voice(voice_id: str, consumer: str | None) -> None:
     try:
         async with _owners_lock:
             _drop_records(voice_id, consumer)
-    except (OSError, ApiError) as exc:
+    except Exception as exc:
         logger.warning("grok_voice_records_left", voice_id=voice_id, error=type(exc).__name__)
 
 

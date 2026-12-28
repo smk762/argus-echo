@@ -151,6 +151,47 @@ def test_consent_records_that_became_unreadable_during_the_upload_delete_the_voi
     assert [q.method for q in xai.seen] == ["POST", "DELETE"]
 
 
+def test_deeply_nested_consent_records_during_the_upload_delete_the_voice(xai, client, mask):
+    depth = sys.getrecursionlimit() + 500
+
+    def create(_request):
+        (gs.DATA_DIR / "consent.json").write_text("[" * depth + "]" * depth)
+        return httpx.Response(201, json=VOICE)
+
+    xai.routes[("POST", "/v1/custom-voices")] = create
+    r = _owned_clone(client)
+    assert r.status_code == 500 and "consent record" in r.json()["error"] and "deleted" in r.json()["error"]
+    assert [q.method for q in xai.seen] == ["POST", "DELETE"]
+
+
+def test_deeply_nested_owner_records_during_the_upload_report_left_at_xai(xai, client, mask):
+    depth = sys.getrecursionlimit() + 500
+
+    def create(_request):
+        (gs.DATA_DIR / "owners.json").write_text("[" * depth + "]" * depth)
+        return httpx.Response(201, json=VOICE)
+
+    xai.routes[("POST", "/v1/custom-voices")] = create
+    xai.routes[("DELETE", "/v1/custom-voices/nlbqfwie")] = httpx.Response(500)
+    r = _owned_clone(client)
+    assert r.status_code == 500 and "left at xAI" in r.json()["error"] and "nlbqfwie" in r.json()["error"]
+    assert [q.method for q in xai.seen] == ["POST", "DELETE"]
+
+
+def test_unexpected_read_failure_during_the_upload_deletes_the_voice(xai, client, monkeypatch, mask):
+    def boom():
+        raise RuntimeError("boom")
+
+    def create(_request):
+        monkeypatch.setattr(gs, "_read_owners", boom)
+        return httpx.Response(201, json=VOICE)
+
+    xai.routes[("POST", "/v1/custom-voices")] = create
+    r = _owned_clone(client)
+    assert r.status_code == 500 and "owner" in r.json()["error"] and "deleted" in r.json()["error"]
+    assert [q.method for q in xai.seen] == ["POST", "DELETE"]
+
+
 @pytest.mark.parametrize("writer", ["_write_owners", "_write_consents"])
 def test_xai_is_never_called_while_the_records_are_locked(xai, client, monkeypatch, mask, writer):
     locked = []
