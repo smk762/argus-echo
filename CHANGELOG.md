@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):
