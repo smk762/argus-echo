@@ -1196,10 +1196,11 @@ def _load_clone(clone_id: str):
     try:
         raw = _storage.get(_prompt_object(key))
     except Exception as exc:
-        unmigrated = False
-        with contextlib.suppress(Exception):  # storage that can't answer is reported as the get's failure
-            unmigrated = _storage.exists(key)
-        if unmigrated:
+        # exists() is False only for an object that isn't there, and raises when storage can't say. So a clone is
+        # "not found" only when it is missing: an outage or a refused read is a server error, which a client retries.
+        if _storage.exists(_prompt_object(key)):
+            raise
+        if _storage.exists(key):
             logger.error("clone_not_migrated", clone_id=clone_id)
             raise CloneNotMigratedError(clone_id) from exc
         raise ValueError(f"Voice clone not found: {clone_id}") from exc
