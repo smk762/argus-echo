@@ -1,5 +1,5 @@
 """The upload routes refuse an oversized body with 413 before it is parsed, so a caller with no clone token can't make
-the engine spool an unlimited multipart body before the 401 (_UploadBodyCap)."""
+the engine spool an unlimited multipart body before the 401 (argus_cortex.server.BodyCap)."""
 
 import asyncio
 import os
@@ -74,7 +74,8 @@ def test_duplicate_content_length_headers_are_400():
         "path": "/clone-voice",
         "headers": [(b"content-length", b"1000"), (b"content-length", b"1")],
     }
-    asyncio.run(SERVER._UploadBodyCap(app)(scope, receive, send))
+    cap = SERVER.BodyCap(app, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
+    asyncio.run(cap(scope, receive, send))
     start = next(m for m in sent if m["type"] == "http.response.start")
     assert start["status"] == 400
 
@@ -97,7 +98,7 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
         await receive()  # this chunk is over the cap
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    cap = SERVER._UploadBodyCap(early)
+    cap = SERVER.BodyCap(early, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
     chunks = [{"type": "http.request", "body": b"x" * 80, "more_body": False}]
 
     async def receive():
@@ -111,7 +112,7 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
     async def run():
         try:
             await cap(scope, receive, send)
-        except SERVER._BodyOverCap:
+        except SERVER.TooLarge:
             return True
         return False
 
@@ -139,6 +140,7 @@ def test_an_ambiguous_content_length_closes_the_connection(lengths):
         "path": "/clone-voice",
         "headers": [(b"content-length", value) for value in lengths],
     }
-    asyncio.run(SERVER._UploadBodyCap(app)(scope, None, send))
+    cap = SERVER.BodyCap(app, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
+    asyncio.run(cap(scope, None, send))
     assert sent[0]["status"] == 400
     assert (b"connection", b"close") in sent[0]["headers"]

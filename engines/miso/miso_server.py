@@ -226,6 +226,7 @@ from argus_cortex.auth import admin_bearer, check_bearer
 from argus_cortex.net import is_loopback_host, plaintext_credential_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.resident import admin_evict, admin_wake
+from argus_cortex.server import BodyCap
 from stt_opt_in import stt_opt_in, stt_url, suite_whisper_ignored
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex import ModelState, clamp01
@@ -305,7 +306,7 @@ MAX_CLIP_BYTES = int(float(os.getenv("MISO_MAX_CLIP_MB", "50")) * 1024 * 1024)
 MAX_ARCHIVE_BYTES = int(float(os.getenv("MISO_MAX_ARCHIVE_MB", "64")) * 1024 * 1024)
 MAX_CLIPS = int(os.getenv("MISO_MAX_CLIPS", "10"))
 # Starlette spools every multipart file to a temp file before a handler runs,
-# so read_upload's caps bound memory, not disk (smk762/voluptas#30). _UploadBodyCap
+# so read_upload's caps bound memory, not disk (smk762/voluptas#30). BodyCap
 # caps the whole body of each upload route first: its files plus form fields
 # and multipart framing (_FORM_SLACK).
 _FORM_SLACK = 1024 * 1024
@@ -2187,77 +2188,7 @@ async def _require_caller(conn: HTTPConnection) -> None:
 # ── end of the caller bearer ─────────────────────────────────────────────────
 
 app = FastAPI(title="Voice Stack — Miso TTS 8B", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)])
-
-
-class _BodyOverCap(Exception):
-    pass
-
-
-class _UploadBodyCap:
-    """Pure-ASGI guard for the upload routes (smk762/voluptas#30).
-
-    A Content-Length over the route's cap is 413 before the body is read, so
-    the multipart parser never runs and nothing is spooled. A chunked body is
-    counted as it streams; once over the cap the parser's next read fails, so
-    at most the cap reaches disk, and whatever the app would answer is
-    replaced by the 413. A malformed Content-Length is 400."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        cap_for = _UPLOAD_BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
-        if cap_for is None or scope["method"] != "POST":
-            return await self.app(scope, receive, send)
-        cap = cap_for()
-        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
-        if len(lengths) > 1:
-            return await self._bad_length(scope, receive, send, "Duplicate Content-Length")
-        raw = lengths[0] if lengths else None
-        if raw is not None:
-            raw = raw.strip()
-            if not raw.isdigit():
-                return await self._bad_length(scope, receive, send, "Content-Length is not a number")
-            if int(raw) > cap:
-                return await self._refuse(scope, receive, send, cap)
-        seen = 0
-        over = False
-
-        async def counted():
-            nonlocal seen, over
-            message = await receive()
-            if message["type"] == "http.request":
-                seen += len(message.get("body", b""))
-                if seen > cap:
-                    over = True
-                    raise _BodyOverCap()
-            return message
-
-        async def guarded(message):
-            if not over:
-                await send(message)
-
-        try:
-            await self.app(scope, counted, guarded)
-        except _BodyOverCap:
-            pass
-        if over:
-            await self._refuse(scope, receive, send, cap)
-
-    @staticmethod
-    async def _bad_length(scope, receive, send, error: str):
-        # Closed like the 413: the body is unread and its length unknown, so what follows on the socket can't be
-        # told from the next request.
-        await JSONResponse({"error": error}, 400, headers={"Connection": "close"})(scope, receive, send)
-
-    @staticmethod
-    async def _refuse(scope, receive, send, cap):
-        logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
-        body = {"error": f"upload is larger than {cap} bytes"}
-        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
-
-
-app.add_middleware(_UploadBodyCap)
+app.add_middleware(BodyCap, path_caps=_UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
 
 
 class ContextSegment(BaseModel):
@@ -2844,8 +2775,8 @@ async def analyze_clips(request: Request):
     body-parsing quirk in some Starlette versions)."""
     too_many = JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
     try:
-        # _UploadBodyCap bounds the bytes; these bound how many parts get spooled within them.
-        # nosemgrep: unbounded-read -- _UploadBodyCap (added to the app above) refuses a body over MISO_MAX_CLIPS clips
+        # BodyCap bounds the bytes; these bound how many parts get spooled within them.
+        # nosemgrep: unbounded-read -- BodyCap (added to the app above) refuses a body over MISO_MAX_CLIPS clips
         form = await request.form(max_files=MAX_CLIPS, max_fields=_MAX_FORM_FIELDS)
     except StarletteHTTPException as exc:
         if "Too many files" in str(exc.detail):

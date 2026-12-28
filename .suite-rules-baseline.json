@@ -76,7 +76,7 @@
    "rule": "peer-url-fallback",
    "path": "engines/wyoming/tts_bridge.py",
    "text": "XTTS_URL = (os.getenv(\"TTS_URL\") or os.getenv(\"XTTS_URL\") or \"http://xtts:8031\").rstrip(\"/\")",
-   "count": 2
+   "count": 1
   }
  ]
 }
