@@ -2420,23 +2420,23 @@ def _vram_shortfalls(manifest: str) -> list[str]:
     pre_peaks: list[float] = []
     resident_peaks: list[float] = []
     name = ""
-    open_block = False
     in_resident = False
+    resident_indent = 0
     for line in manifest.splitlines():
         stripped = line.strip()
         if not stripped:
             in_resident = False
         elif stripped.startswith("#"):
             found = [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
-            if in_resident:
+            indent = len(line) - len(line.lstrip())
+            if in_resident and indent > resident_indent:
                 resident_peaks += found
             else:
+                in_resident = False
                 pre_peaks += found
-        elif match := re.match(r"\s*- name:\s*(\S+)", line):
-            if open_block:  # the block just closed had no vram_mb line: its peaks belong to nobody else
-                resident_peaks = []
-            name = match[1]
-            open_block = True
+        elif match := re.match(r"(\s*)- name:\s*(\S+)", line):
+            resident_indent = len(match[1])
+            name = match[2]
             resident_peaks = pre_peaks
             pre_peaks = []
             in_resident = True
@@ -2444,7 +2444,6 @@ def _vram_shortfalls(manifest: str) -> list[str]:
             short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in resident_peaks if int(match[1]) <= peak]
             resident_peaks = []
             in_resident = False
-            open_block = False
     return short
 
 
@@ -2462,6 +2461,15 @@ def test_vram_budgets_are_above_their_measured_peak() -> None:
         "    vram_mb: 2000\n"
     )
     assert _vram_shortfalls(no_vram_first) == []
+    # A peak comment before the next resident still counts when the previous resident had no vram_mb and no blank line.
+    adjacent_next = (
+        "  # measured peak 2 GB of device memory\n"
+        "  - name: a\n"
+        "  # measured peak 18.1 GB of device memory\n"
+        "  - name: b\n"
+        "    vram_mb: 18500\n"
+    )
+    assert _vram_shortfalls(adjacent_next) == ["b: 18500 MiB <= 18534 MiB"]
     manifest = (ROOT / "gpu-tenant.yaml").read_text()
     assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
     assert _vram_shortfalls(manifest) == []
