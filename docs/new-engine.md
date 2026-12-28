@@ -49,8 +49,9 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 - [ ] `requirements.txt` (what the image installs) and `requirements-test.txt` (what CI installs: the server's
       imports minus the heavy model libraries, which the tests fake). Miso, with a vendored model, locks its own
       `pyproject.toml` / `uv.lock` instead.
-- [ ] A `Dockerfile` from a slim Python base: weights **pinned to a commit** and baked in, the VRAM cap set in the
-      environment, `EXPOSE 8031`, `uvicorn <module>:app --port 8031`. Name the licences in a header comment.
+- [ ] A `Dockerfile` from a slim Python base **pinned by digest** (`FROM python:3.13-slim@sha256:...`, enforced by
+      `test_every_engine_image_pins_its_base_by_digest`): weights **pinned to a commit** and baked in, the VRAM cap set
+      in the environment, `EXPOSE 8031`, `uvicorn <module>:app --port 8031`. Name the licences in a header comment.
 
 ## Tests (`engines/<engine>/tests/`)
 

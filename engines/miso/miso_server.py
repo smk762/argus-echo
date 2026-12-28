@@ -113,6 +113,7 @@ import ctypes
 import functools
 import gc
 import io
+import ipaddress
 import itertools
 import json
 import math
@@ -441,6 +442,20 @@ def _default_public_url() -> str:
     if explicit:
         return explicit
     host = os.getenv("MISO_PUBLIC_HOST", "").strip()
+    if host:
+        if "/" in host or any(ch.isspace() for ch in host):
+            raise ValueError(
+                f"MISO_PUBLIC_HOST must be a host only, not a URL (got {host!r}); use MISO_PUBLIC_URL for a full URL"
+            )
+        candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        if ":" in candidate or host.startswith("[") or host.endswith("]"):
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError as exc:
+                raise ValueError(
+                    f"MISO_PUBLIC_HOST takes a host only, not host:port (got {host!r}); "
+                    "use MISO_PUBLIC_URL for a full URL"
+                ) from exc
     bind = _bind_host().strip()
     if bind.startswith("[") and bind.endswith("]"):
         bind = bind[1:-1]
