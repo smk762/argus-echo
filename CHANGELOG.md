@@ -8,6 +8,10 @@
 
 ### Fixed
 
+- Grok's `/clone-voice` records a voice's owner and consent in one step, and takes back both when either can't be stored.
+  A failed consent write left an owner record for a voice it had deleted.
+- Grok's `DELETE /clones/{voice_id}` can be retried when the consent record couldn't be cleared. The retry got `404`, and
+  the consent record stayed. Neither route holds the records' lock while it waits for xAI.
 - Miso answers `500` when its clone storage can't be read. It answered `422`, "Voice clone not found", as if the voice
   were gone.
 - Miso, XTTS, Qwen and Grok close the connection after refusing a duplicate or malformed `Content-Length`.
