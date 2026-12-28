@@ -2175,6 +2175,11 @@ def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path,
     assert run(broken).returncode != 0
 
 
+def _miso_locked_sync_pythons(dockerfile: str) -> list[str]:
+    # Comment lines are not a live install: a dead `# uv sync --locked --python 3.12` must not satisfy the pin.
+    return re.findall(r"^(?!\s*#).*\buv sync --locked --python (\d+\.\d+)", dockerfile, flags=re.MULTILINE)
+
+
 def test_miso_names_one_python_everywhere() -> None:
     # Miso's environment is locked for one minor version: the image, uv's pin file and the sync must all name it.
     miso = ENGINES / "miso"
@@ -2183,8 +2188,21 @@ def test_miso_names_one_python_everywhere() -> None:
     assert re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE) == [pinned]
     # --locked: a uv.lock that no longer matches pyproject.toml fails the build. Without it uv resolves again, and the
     # image installs versions nobody reviewed.
-    assert re.findall(r"uv sync --locked --python (\d+\.\d+)", dockerfile) == [pinned]
+    assert _miso_locked_sync_pythons(dockerfile) == [pinned]
     assert len(re.findall(r"^[^#\n]*\buv sync\b", dockerfile, flags=re.MULTILINE)) == 1
+
+
+def test_miso_lock_check_ignores_a_commented_locked_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A comment that still names `--locked` must not hide a live `uv sync` that dropped it.
+    miso = tmp_path / "miso"
+    miso.mkdir()
+    (miso / ".python-version").write_text("3.12\n")
+    (miso / "Dockerfile").write_text(
+        "FROM python:3.12-slim\n# uv sync --locked --python 3.12\nRUN uv sync --python 3.12 --no-install-project\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "ENGINES", tmp_path)
+    with pytest.raises(AssertionError):
+        test_miso_names_one_python_everywhere()
 
 
 def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
