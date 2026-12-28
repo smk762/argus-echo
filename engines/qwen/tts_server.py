@@ -714,6 +714,20 @@ def _stretched(render, speed):
     return run
 
 
+def _clear_traceback_frames(exc: BaseException) -> None:
+    """Drop the locals of every finished frame in ``exc``'s traceback and in those of the exceptions chained to it
+    (the retry without sdpa in ``_load`` chains the first attempt's)."""
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        pending += [current.__cause__, current.__context__]
+
+
 class TTSModelManager:
     """Three-state lifecycle: unloaded → gpu → cpu.
 
@@ -905,26 +919,35 @@ class TTSModelManager:
             _release_cuda_cache()
 
     async def _run_load(self) -> None:
+        failure: Exception | None = None
         try:
             await asyncio.to_thread(self._load, DEVICE)
         except Exception as exc:
+            # The frames of a from_pretrained that failed part-way hold the model it was building, and this task keeps
+            # the exception. Clear them first, or _free_models() can't return that memory.
+            _clear_traceback_frames(exc)
+            failure = exc
+        if failure is not None:
             # _load assigns the base model before it loads custom_voice. Free what
             # it got as far as, or that copy stays on the GPU with no idle timer
             # and the retry allocates a second one beside it.
             self._free_models()
             self._state = ModelState.ERROR
-            self._error = str(exc)
+            self._error = str(failure)
             if self._checkpoint is not None:
                 # From /admin/load or a lazy reload after an idle unload: select stock, so the next request loads it
                 # rather than retrying the broken directory. /health and every response then name stock.
                 logger.error(
-                    "tts_checkpoint_dropped", checkpoint=self._checkpoint[0], reason="load failed", error=str(exc)
+                    "tts_checkpoint_dropped", checkpoint=self._checkpoint[0], reason="load failed", error=str(failure)
                 )
-                self._error = f"checkpoint {self._checkpoint[0]}: {exc}"
+                self._error = f"checkpoint {self._checkpoint[0]}: {failure}"
                 self._checkpoint = None
                 self._set_weights(None)
             logger.error("tts_load_failed", error=self._error)
-            raise
+            try:
+                raise failure.with_traceback(None)
+            finally:
+                failure = None
         self._state = ModelState.GPU
         self._error = None
         if self._in_use == 0 and not self._lock.locked():
@@ -1571,12 +1594,12 @@ class _UploadBodyCap:
         cap = cap_for()
         lengths = [value for name, value in scope["headers"] if name == b"content-length"]
         if len(lengths) > 1:
-            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+            return await self._bad_length(scope, receive, send, "Duplicate Content-Length")
         raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():
-                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+                return await self._bad_length(scope, receive, send, "Content-Length is not a number")
             if int(raw) > cap:
                 return await self._refuse(scope, receive, send, cap)
         seen = 0
@@ -1611,6 +1634,12 @@ class _UploadBodyCap:
                 logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
                 raise _BodyOverCap("response already started")
             await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _bad_length(scope, receive, send, error: str):
+        # Closed like the 413: the body is unread and its length unknown, so what follows on the socket can't be
+        # told from the next request.
+        await JSONResponse({"error": error}, 400, headers={"Connection": "close"})(scope, receive, send)
 
     @staticmethod
     async def _refuse(scope, receive, send, cap):

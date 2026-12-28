@@ -12,6 +12,17 @@
   that leaves early still keeps its charge.
 - Grok counts the daily budget off the event loop. A slow disk, or another process holding the budget's lock, stalled
   every request, stream and `/health`.
+- A Wyoming bridge run by hand no longer sends `ARGUS_ECHO_API_TOKEN` for a port other hosts can reach. Wyoming has no
+  authentication, so anyone who reached the port spent the suite's caller token. **Migration:** a hand-run bridge that
+  relied on it and listens beyond loopback (`WYOMING_URI` defaults to `0.0.0.0`) needs `TTS_TOKEN` or `STT_TOKEN`.
+- Grok's `/clone-voice` records a voice's owner and consent in one step, and takes back both when either can't be stored.
+  A failed consent write left an owner record for a voice it had deleted.
+- Grok's `DELETE /clones/{voice_id}` can be retried when the consent record couldn't be cleared. The retry got `404`, and
+  the consent record stayed. Neither route holds the records' lock while it waits for xAI.
+- Miso answers `500` when its clone storage can't be read. It answered `422`, "Voice clone not found", as if the voice
+  were gone.
+- Miso, XTTS, Qwen and Grok close the connection after refusing a duplicate or malformed `Content-Length`.
+- Qwen frees a partly loaded model when a load fails. It could stay in GPU memory until the next load.
 
 ## [0.5.0] - 2026-12-27
 
@@ -44,6 +55,8 @@
   deprecation once; the new name wins when both are set. Error messages name the new ones. **Migration:** rename them in
   `.env` when it suits. In the suite file, keep `ECHO_API_TOKEN` while argus-mask or agent-composer reads it. An image
   built before this ignores the new names: this compose file passes both, a stack of your own must too.
+  `ARGUS_ECHO_TOKEN` is not one of them and has not changed: it is the client's side, the bearer `argus-echo check
+  --speak` sends (or `--token`). The check doesn't read `ARGUS_ECHO_API_TOKEN`.
 - `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
   tokens. A change there took a restart.
 - A Wyoming bridge run by hand falls back to `ARGUS_ECHO_API_TOKEN`, from its environment or the suite file, when it has
