@@ -19,9 +19,19 @@ AUDIO = torch.linspace(-0.5, 0.5, 2400)
 TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
 
 
+_PAYLOAD_RAN: list[str] = []
+
+
+def _payload(marker: str) -> str:
+    # Pickle records os.system as posix.system, so patching os.system could never see the payload run. The unpickler
+    # looks this one up by name, and it records that it ran.
+    _PAYLOAD_RAN.append(marker)
+    return marker
+
+
 class _Boom:
     def __reduce__(self):
-        return (os.system, ("echo pwned",))
+        return (_payload, ("pwned",))
 
 
 def _pickled(obj) -> bytes:
@@ -129,9 +139,11 @@ class MigrateTest(unittest.TestCase):
         evil = pickle.dumps({"ref_audio": _Boom()})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it does not run
         self.storage.put("voice_clones/evil/prompt.pt", evil)
         self.storage.put("voice_clones/other/prompt.pt", _pickled({"gpt_cond_latent": AUDIO}))
-        with mock.patch("os.system") as system:
-            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
-        system.assert_not_called()
+        _PAYLOAD_RAN.clear()
+        self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertEqual(_PAYLOAD_RAN, [])
+        pickle.loads(evil)  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the control: an unrestricted load does run it
+        self.assertEqual(_PAYLOAD_RAN, ["pwned"])
         self.assertEqual(
             self.keys(),
             [
