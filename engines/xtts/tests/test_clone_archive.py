@@ -372,3 +372,19 @@ def test_an_import_keeps_the_archives_consent_and_never_the_replaced_clones(env)
     assert imported({"consent_id": consent}, replace="true") == consent
     for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
         assert imported(unusable, replace="true") is None
+
+
+def test_require_consent_refuses_an_archive_without_one_and_leaves_the_clone(env, monkeypatch):
+    monkeypatch.setenv("ARGUS_ECHO_REQUIRE_CONSENT", "1")
+
+    def imported(meta):
+        meta = json.dumps({"companion_id": "alice", **meta})
+        return _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": meta}), replace="true")
+
+    r = imported({"consent_id": "consent:" + "ab" * 32})
+    assert r.status_code == 200, r.text
+    before = dict(env.s3.objects)
+    for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+        r = imported(unusable)
+        assert r.status_code == 422 and "consent_id" in r.json()["error"], r.text
+    assert env.s3.objects == before

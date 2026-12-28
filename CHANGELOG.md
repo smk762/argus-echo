@@ -9,6 +9,9 @@
 ### Fixed
 
 - `/clones/import` on Miso, XTTS and Qwen keeps the `consent_id` in the archive. Restoring a backup lost it.
+- **`/clones/import` refuses an archive with no valid `consent_id` (`422`) while `ARGUS_ECHO_REQUIRE_CONSENT` is set**, as
+  `/clone-voice` does. It was a way around the setting. **Migration:** to restore an older backup, add `consent_id` to the
+  `meta.json` in its zip.
 
 ## [0.5.0] - 2026-12-27
 

@@ -3622,6 +3622,11 @@ def _import_clone(
     # different one from the clone it replaces, so that clone's consent is never carried over.
     consent_id = src_meta.get("consent_id")
     if not (isinstance(consent_id, str) and _CONSENT_ID_RE.fullmatch(consent_id)):
+        if _require_consent():
+            raise ValueError(
+                "The archive's meta.json names no valid consent_id, which clones/import needs while "
+                "ARGUS_ECHO_REQUIRE_CONSENT is set"
+            )
         consent_id = None
     meta = {
         "voice_clone_id": s3_key,

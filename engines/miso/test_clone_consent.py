@@ -75,3 +75,18 @@ class ImportConsentTest(_LocalStorageCase):
         self.assertEqual(self._import({"consent_id": CONSENT}, replace="true"), CONSENT)
         for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
             self.assertIsNone(self._import(unusable, replace="true"))
+
+    def test_require_consent_refuses_an_archive_without_one_and_leaves_the_clone(self):
+        with mock.patch.dict(os.environ, {"ARGUS_ECHO_REQUIRE_CONSENT": "1"}):
+            self.assertEqual(self._import({"consent_id": CONSENT}), CONSENT)
+            before = self.storage.get("voice_clones/alice/meta.json")
+            for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+                archive = _archive({"ref_audio": torch.full((SR,), 0.5), "speaker": 0}, {"companion_id": "alice", **unusable})
+                r = TestClient(srv.app).post(
+                    "/clones/import",
+                    files={"archive": ("v.zip", archive, "application/zip")},
+                    data={"replace": "true"},
+                )
+                self.assertEqual(r.status_code, 422, r.text)
+                self.assertIn("consent_id", r.json()["error"])
+        self.assertEqual(self.storage.get("voice_clones/alice/meta.json"), before)
