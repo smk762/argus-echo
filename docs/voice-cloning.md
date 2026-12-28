@@ -104,13 +104,15 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
   afterwards.
 - Converting unpickles the stored files, which is the risk the engines no longer take. Do it only if nobody but the
   engine could have written to that storage. `--storage-is-trusted` is you saying so, and the command refuses to
-  convert without it. If you aren't sure, don't: delete the clones and make them again.
+  convert without it. If you aren't sure, don't: empty the `voice_clones/` storage and make the clones again.
 - `--dry-run` opens no pickle, so it is safe on any storage. It can't say whether a clone will convert.
 - XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, and
   that code could have replaced any stored `prompt.pt`. If one of those engines imported an archive you don't trust,
-  don't run the migration: rebuild that host, replace its credentials, delete the stored clones and make them again.
-  Delete and remake the clones of every engine that uses the same S3 credentials too, which is what `compose.yaml` sets up
-  for Miso (when it stores clones in S3), XTTS and Qwen: that code could have written to their buckets.
+  don't run the migration: rebuild that host, replace its credentials, empty the `voice_clones/` storage directly (don't
+  rely on `GET /clones`, which skips a `prompt.pt` with no `meta.json` on XTTS and Miso), and make the clones again.
+  Empty `voice_clones/` and remake the clones of every engine that uses the same S3 credentials too, which is what
+  `compose.yaml` sets up for Miso (when it stores clones in S3), XTTS and Qwen: that code could have written to their
+  buckets.
 
 ## Home Assistant
 

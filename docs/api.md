@@ -457,7 +457,8 @@ deprecation warning, and the new one wins when both are set. A caller that reads
   `ARGUS_ECHO_CLONE_TOKENS` is set). Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because
   the image listens on `0.0.0.0`. In compose, the Wyoming TTS bridges send `WYOMING_<ENGINE>_TOKEN` when set
   and `wyoming-whisper` sends `WYOMING_WHISPER_TOKEN`; none falls back to `ARGUS_ECHO_API_TOKEN`. A bridge run by hand
-  does fall back to it when `TTS_TOKEN` / `STT_TOKEN` is unset or blank, but only while it listens on loopback or a
+  does fall back to it (from its environment or the suite file) when `TTS_TOKEN` / `STT_TOKEN` is unset or empty
+  (a whitespace-only value sends no token and does not fall back), but only while it listens on loopback or a
   Unix socket: Wyoming has no authentication, so on any other address (`WYOMING_URI`'s default, `0.0.0.0`, included)
   it sends no token and logs why.
   `compose.yaml` publishes engine ports on `ECHO_BIND` and Wyoming ports on `WYOMING_BIND`; both default to
