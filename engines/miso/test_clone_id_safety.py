@@ -240,5 +240,44 @@ class CloneIdSafetyTest(unittest.TestCase):
                 srv._load_clone("bad")
 
 
+class StorageOutageTest(unittest.TestCase):
+    """Only a clone that isn't there is "not found": a client told that may drop the voice or make it again."""
+
+    KEY = "voice_clones/alice/prompt.pt"
+
+    def setUp(self):
+        self.store = mock.Mock(spec=srv.Storage)
+        patcher = mock.patch.object(srv, "_storage", self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        srv._clone_cache.clear()
+
+    def test_storage_that_is_down_is_not_a_missing_clone(self):
+        self.store.get.side_effect = self.store.exists.side_effect = ConnectionError("storage is down")
+        with self.assertRaises(ConnectionError):
+            srv._load_clone(self.KEY)
+
+    def test_a_stored_clone_that_could_not_be_read_is_not_missing(self):
+        self.store.get.side_effect = TimeoutError("read timed out")
+        self.store.exists.return_value = True
+        with self.assertRaises(TimeoutError):
+            srv._load_clone(self.KEY)
+
+    def test_a_missing_clone_is_still_not_found(self):
+        self.store.get.side_effect = FileNotFoundError()
+        self.store.exists.return_value = False
+        with self.assertRaisesRegex(ValueError, "not found"):
+            srv._load_clone(self.KEY)
+
+    def test_synthesis_answers_an_outage_with_a_500(self):
+        self.store.get.side_effect = self.store.exists.side_effect = ConnectionError("storage is down")
+        with (
+            mock.patch.object(srv, "_owned_by_another", return_value=False),
+            mock.patch.object(srv._mgr, "ensure_ready", mock.AsyncMock()),
+        ):
+            r = asyncio.run(srv.synthesise(srv.SynthesiseRequest(text="hi", voice_clone_id=self.KEY)))
+        self.assertEqual(r.status_code, 500)
+
+
 if __name__ == "__main__":
     unittest.main()
