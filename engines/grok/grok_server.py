@@ -1423,6 +1423,67 @@ def _write_consents(consents: dict[str, str]) -> None:
         raise
 
 
+async def _record_voice(voice_id: str, consumer: str | None, consent_id: str | None) -> None:
+    """Record a voice this request just made at xAI: its owner and its consent, under one hold of _owners_lock, so no
+    other request sees the one without the other. If either can't be stored the voice is deleted at xAI and what was
+    recorded for it is taken back. That delete is a network call, so it runs with the lock released."""
+    failure: Exception | None = None
+    unrecorded = "owner"
+    async with _owners_lock:
+        try:
+            owners = _read_owners() if consumer is not None else {}
+            existing = owners.get(voice_id)
+            conflict = existing is not None and existing != consumer
+            if not conflict:
+                if consumer is not None and existing is None:
+                    _write_owners({**owners, voice_id: consumer})
+                if consent_id is not None:
+                    unrecorded = "consent record"
+                    _write_consents({**_read_consents(), voice_id: consent_id})
+        except (OSError, ApiError) as exc:  # ApiError: the records became unreadable since the check before the upload
+            failure, conflict = exc, False
+    if conflict:
+        # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they can
+        # delete it.
+        logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
+        raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
+    if failure is None:
+        return
+    logger.error("grok_voice_record_failed", voice_id=voice_id, unrecorded=unrecorded, error=type(failure).__name__)
+    removed = await _discard_voice(voice_id)
+    if removed:
+        await _forget_voice(voice_id, consumer)
+    raise ApiError(
+        500,
+        f"the voice's {unrecorded} could not be stored under GROK_DATA_DIR, so the voice was "
+        + ("deleted" if removed else f"left at xAI with no {unrecorded}: delete {voice_id!r} in the xAI console"),
+    ) from None
+
+
+async def _forget_voice(voice_id: str, consumer: str | None) -> None:
+    """Best effort: drop the records of a voice that is gone from xAI. A record left behind grants nothing, and its
+    owner's DELETE clears it."""
+    try:
+        async with _owners_lock:
+            _drop_records(voice_id, consumer)
+    except (OSError, ApiError) as exc:
+        logger.warning("grok_voice_records_left", voice_id=voice_id, error=type(exc).__name__)
+
+
+def _drop_records(voice_id: str, consumer: str | None) -> None:
+    """Remove a deleted voice's consent, then its owner. The owner goes last because it is what lets a retry of a
+    delete that failed here finish it. The caller holds _owners_lock."""
+    consents = _read_consents()
+    if consents.pop(voice_id, None) is not None:
+        _write_consents(consents)
+    if consumer is None:
+        return  # no consumer: nothing was recorded as owned
+    owners = _read_owners()
+    if owners.get(voice_id) == consumer:
+        del owners[voice_id]
+        _write_owners(owners)
+
+
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
 async def clone_voice(
     consumer: str | None = Depends(_clone_consumer),
@@ -1479,51 +1540,9 @@ async def clone_voice(
     if not isinstance(voice, dict) or not voice.get("voice_id"):
         raise ApiError(502, "xAI's /custom-voices answer has no voice_id")
     item = _clone_item(voice)
-    if consumer is not None:
-        voice_id = item["companion_id"]
-        async with _owners_lock:
-            owners = _read_owners()
-            existing = owners.get(voice_id)
-            if existing is not None and existing != consumer:
-                # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they
-                # can delete it.
-                logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
-                raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
-            if existing != consumer:
-                owners[voice_id] = consumer
-                try:
-                    _write_owners(owners)
-                except OSError as exc:
-                    logger.error("grok_owner_write_failed", voice_id=voice_id, error=type(exc).__name__)
-                    removed = await _discard_voice(voice_id)
-                    raise ApiError(
-                        500,
-                        "the voice's owner could not be recorded under GROK_DATA_DIR, so the voice was "
-                        + (
-                            "deleted"
-                            if removed
-                            else f"left at xAI with no owner: delete {voice_id!r} in the xAI console"
-                        ),
-                    ) from None
+    if consumer is not None or consent_id is not None:
+        await _record_voice(item["companion_id"], consumer, consent_id)
     if consent_id is not None:
-        voice_id = item["companion_id"]
-        async with _owners_lock:
-            consents = _read_consents()
-            consents[voice_id] = consent_id
-            try:
-                _write_consents(consents)
-            except OSError as exc:
-                logger.error("grok_consent_write_failed", voice_id=voice_id, error=type(exc).__name__)
-                removed = await _discard_voice(voice_id)
-                raise ApiError(
-                    500,
-                    "the voice's consent record could not be stored under GROK_DATA_DIR, so the voice was "
-                    + (
-                        "deleted"
-                        if removed
-                        else f"left at xAI with no consent record: delete {voice_id!r} in the xAI console"
-                    ),
-                ) from None
         item = {**item, "consent_id": consent_id}
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
@@ -1560,31 +1579,30 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
     async with _owners_lock:
-        owners = _read_owners()
-        owner = owners.get(voice_id)
-        # A named consumer deletes only a voice recorded as its own. No record is not "anyone's": owners.json may
-        # be lost, or the voice made in the console, by another engine on the same key, or by a /clone-voice whose
-        # owner write and clean-up both failed. The delete at xAI cannot be undone.
-        if owner != consumer:
-            logger.warning(
-                "grok_voice_delete_refused", voice_id=voice_id, consumer=consumer, recorded_owner=owner is not None
-            )
-            raise ApiError(404, f"voice {voice_id!r} not found")
-        try:
-            # nosemgrep: request-url-outbound -- the client's base_url fixes the host; the id is one checked segment
-            r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
-        except httpx.HTTPError as exc:
-            raise _transport_error(exc) from None
-        # A 404 for a voice this consumer still owns on record is a delete already done whose owners
-        # write failed: take it as deleted so the stale record can be cleared, not orphaned for good.
-        already_gone = r.status_code == 404 and owner is not None
+        owner = _read_owners().get(voice_id)
+    # A named consumer deletes only a voice recorded as its own. No record is not "anyone's": owners.json may
+    # be lost, or the voice made in the console, by another engine on the same key, or by a /clone-voice whose
+    # owner write and clean-up both failed. The delete at xAI cannot be undone.
+    if owner != consumer:
+        logger.warning(
+            "grok_voice_delete_refused", voice_id=voice_id, consumer=consumer, recorded_owner=owner is not None
+        )
+        raise ApiError(404, f"voice {voice_id!r} not found")
+    # Not under the lock: every clone and delete waits on it, and this can take as long as xAI does. An id's owner
+    # never changes while the voice exists (a clone that would change it is a 409), so the check above still holds.
+    try:
+        # nosemgrep: request-url-outbound -- the client's base_url fixes the host; the id is one checked segment
+        r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
+    async with _owners_lock:
+        # A 404 for a voice that still had a record here (its owner's, or for ARGUS_ECHO_CLONE_INSECURE's caller its
+        # consent) is a delete already done whose record write failed: take it as deleted so the stale record can be
+        # cleared, not orphaned for good.
+        already_gone = r.status_code == 404 and (owner is not None or voice_id in _read_consents())
         if not (200 <= r.status_code < 300 or already_gone):  # a 204 No Content is a delete done, not an error
             raise _upstream_error(r, r.content, what="delete")
-        if owners.pop(voice_id, None) is not None:
-            _write_owners(owners)
-        consents = _read_consents()
-        if consents.pop(voice_id, None) is not None:
-            _write_consents(consents)
+        _drop_records(voice_id, consumer)
     logger.info("grok_voice_deleted", voice_id=voice_id)
     return {"status": "deleted", "companion_id": voice_id, "objects": 1}
 
