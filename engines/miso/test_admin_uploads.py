@@ -2,6 +2,7 @@
 /analyze-clips and /clones/import. The model manager is mocked; no model loads."""
 
 import ast
+import asyncio
 import importlib.util
 import io
 import tempfile
@@ -10,6 +11,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+import pytest
 from fastapi.testclient import TestClient
 
 import miso_server as srv
@@ -361,3 +363,27 @@ class AnalyzeClipSpoolTest(unittest.TestCase):
         self.assertEqual(len(created), 1, "the clip was never spooled")
         leftovers = [p.name for p in Path(self.spool.name).iterdir()]
         self.assertEqual(leftovers, [], f"orphaned temp files: {leftovers}")
+
+
+@pytest.mark.parametrize(
+    "lengths", [[b"1000", b"1"], [b"1e9"]], ids=["duplicate", "not a number"]
+)
+def test_an_ambiguous_content_length_closes_the_connection(lengths):
+    # The body stays unread, so on a kept-alive connection its bytes could be taken for the next request.
+    sent = []
+
+    async def app(scope, receive, send):
+        raise AssertionError("the request must not reach the app")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/clone-voice",
+        "headers": [(b"content-length", value) for value in lengths],
+    }
+    asyncio.run(srv._UploadBodyCap(app)(scope, None, send))
+    assert sent[0]["status"] == 400
+    assert (b"connection", b"close") in sent[0]["headers"]
