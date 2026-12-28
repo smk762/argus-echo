@@ -37,6 +37,8 @@
   deprecation once; the new name wins when both are set. Error messages name the new ones. **Migration:** rename them in
   `.env` when it suits. In the suite file, keep `ECHO_API_TOKEN` while argus-mask or agent-composer reads it. An image
   built before this ignores the new names: this compose file passes both, a stack of your own must too.
+  `ARGUS_ECHO_TOKEN` is not one of them and has not changed: it is the client's side, the bearer `argus-echo check
+  --speak` sends (or `--token`). The check doesn't read `ARGUS_ECHO_API_TOKEN`.
 - `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
   tokens. A change there took a restart.
 - A Wyoming bridge run by hand falls back to `ARGUS_ECHO_API_TOKEN`, from its environment or the suite file, when it has
