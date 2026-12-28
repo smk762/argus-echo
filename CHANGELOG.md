@@ -147,13 +147,16 @@
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
 - Wyoming bridges publish on `WYOMING_BIND` (default loopback), not `ECHO_BIND`, and compose never gives them
   `ARGUS_ECHO_API_TOKEN` as their engine token (ADR 0014). **Migration:** if you widened `ECHO_BIND` to reach a bridge
-  from another machine, set `WYOMING_BIND` too. A bridge whose engine needs a token is given one in
-  `WYOMING_<ENGINE>_TOKEN`; without it the bridge sends none. Whisper accepts only the `ARGUS_ECHO_API_TOKEN` value, so
-  put that in `WYOMING_WHISPER_TOKEN`. The token goes over plain http, compose's default, only to loopback or a host
-  named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`). Those are empty by default, and
+  from another machine, set `WYOMING_BIND` too (a bridge that holds a token has no authentication of its own, so
+  widening `WYOMING_BIND` lets anyone who reaches it use that token). A bridge whose engine needs a token is given one
+  in `WYOMING_<ENGINE>_TOKEN`; without it the bridge sends none. Whisper accepts only the `ARGUS_ECHO_API_TOKEN` value,
+  so put that in `WYOMING_WHISPER_TOKEN`. The token goes over plain http, compose's default, only to loopback or a host
+  named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`; for a bridge run by hand, the allowlist is
+  `ARGUS_PLAIN_HTTP_KEY_HOSTS`). Those are empty by default, and
   `WYOMING_GROK_PLAIN_HTTP_HOSTS` no longer defaults to `grok:8031`: set it, or the Grok bridge's token stops being
   sent. A bridge run by hand, outside compose, now sends `ARGUS_ECHO_API_TOKEN` (or its old name, `ECHO_API_TOKEN`)
-  when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset or blank, so whoever
+  when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset or empty (a
+  whitespace-only value sends no token and does not fall back), so whoever
   reaches that bridge's port spends the caller token.
 - The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
 - `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
@@ -192,9 +195,10 @@ The access settings below go by their `ARGUS_ECHO_*` names. The old names are de
   ([docs/voice-cloning.md](docs/voice-cloning.md#migrate-stored-clones)). They keep their `voice_clone_id`, name,
   owner and sound. An older version can't read a converted clone: use `--keep` if you may go back. The command
   unpickles the old files, so it refuses to run without that flag: if anyone else could have written to that storage,
-  delete the clones and make them again instead. If an XTTS or Qwen engine
-  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, and
-  delete its clones and make them again instead of migrating them.
+  empty the `voice_clones/` storage and make the clones again instead. If an XTTS or Qwen engine
+  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, replace its
+  credentials, and empty `voice_clones/` and remake the clones on it and every other engine sharing those S3 keys
+  instead of migrating them.
 - **Optional caller bearer `ARGUS_ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
   `/analyze-clips`, and Whisper's STT writes stay open on a loopback bind while the token is unset, and answer
   `503` when the published bind is not loopback until a token is set. Once set, the token is required on
