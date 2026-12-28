@@ -540,6 +540,65 @@ class MigrateTests(_Base):
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertNotIn(self.KEY, self.s3.objects)
 
+    TARGET = "voice_clones/old/prompt.safetensors"
+
+    def test_a_target_the_server_cannot_read_is_made_again_from_the_pickle(self):
+        self.s3.put_object(None, self.TARGET, b"corrupt, and newer than the pickle")
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
+        self.assertNotIn(self.KEY, self.s3.objects)
+
+    def test_a_copy_that_does_not_read_back_is_not_left_for_the_next_run(self):
+        # Nor is the older clone it replaced: put back, it would be the newer file, and win over the pickle.
+        for before in (None, packed([xvec_item()])):
+            with self.subTest(before=before and "an older clone"):
+                if before is not None:
+                    self.s3.put_object(None, self.TARGET, before)
+                    self.s3.modified[self.KEY] = self.s3.modified[self.TARGET] + datetime.timedelta(seconds=1)
+                real, written = migrate_clones.write, []
+
+                def corrupt(key, data, real=real, written=written):
+                    written.append(key)
+                    real(key, packed([xvec_item()]) if len(written) == 1 else data)
+
+                with mock.patch.object(migrate_clones, "write", corrupt):
+                    self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+                self.assertEqual(list(self.s3.objects), [self.KEY])
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
+
+    def test_a_bad_copy_that_cannot_be_removed_is_reported(self):
+        real = migrate_clones.write
+        with (
+            mock.patch.object(migrate_clones, "write", lambda key, data: real(key, packed([xvec_item()]))),
+            mock.patch.object(migrate_clones, "delete", side_effect=RuntimeError("denied")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertIn(f"{self.TARGET} did not read back as written and could not be removed", err.getvalue())
+        self.assertIn(self.KEY, self.s3.objects)
+
+    def test_two_files_with_the_same_date_are_both_left(self):
+        # A copy or a restore can give both one date. Picking either could delete the clone.
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        self.s3.modified[self.TARGET] = self.s3.modified[self.KEY]
+        before = dict(self.s3.objects)
+        for args in (["--dry-run"], [TRUSTED]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(migrate_clones.main(args), 1)
+            self.assertIn("same date", err.getvalue())
+            self.assertEqual(self.s3.objects, before)
+
+    def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        noon = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.UTC)
+        self.s3.modified[self.KEY] = noon
+        for minutes, clone in ((1, "prompt.safetensors"), (-1, "prompt.pt")):
+            self.s3.modified[self.TARGET] = noon + datetime.timedelta(minutes=minutes)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+            self.assertIn(f"{clone} is the clone by its date (prompt.pt 2026-01-01T12:00:00+00:00", out.getvalue())
+
 
 # ── GET /clones ───────────────────────────────────────────────────────────────
 

@@ -19,9 +19,19 @@ AUDIO = torch.linspace(-0.5, 0.5, 2400)
 TRUSTED = "--storage-is-trusted"  # a real run refuses to unpickle without it
 
 
+_PAYLOAD_RAN: list[str] = []
+
+
+def _payload(marker: str) -> str:
+    # Pickle records os.system as posix.system, so patching os.system could never see the payload run. The unpickler
+    # looks this one up by name, and it records that it ran.
+    _PAYLOAD_RAN.append(marker)
+    return marker
+
+
 class _Boom:
     def __reduce__(self):
-        return (os.system, ("echo pwned",))
+        return (_payload, ("pwned",))
 
 
 def _pickled(obj) -> bytes:
@@ -94,6 +104,7 @@ class MigrateTest(unittest.TestCase):
     def test_a_clone_made_again_since_is_not_overwritten_by_its_old_pickle(self):
         newer = srv._prompt_to_safetensors({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0})
         self.storage.put("voice_clones/old/prompt.safetensors", newer)
+        os.utime(self.storage._path("voice_clones/old/prompt.pt"), (1, 1))  # not the same clock tick
         with mock.patch.object(torch, "load", side_effect=AssertionError("unpickled for nothing")):
             self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
@@ -129,9 +140,11 @@ class MigrateTest(unittest.TestCase):
         evil = pickle.dumps({"ref_audio": _Boom()})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the attack payload; the test proves it does not run
         self.storage.put("voice_clones/evil/prompt.pt", evil)
         self.storage.put("voice_clones/other/prompt.pt", _pickled({"gpt_cond_latent": AUDIO}))
-        with mock.patch("os.system") as system:
-            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
-        system.assert_not_called()
+        _PAYLOAD_RAN.clear()
+        self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertEqual(_PAYLOAD_RAN, [])
+        pickle.loads(evil)  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the control: an unrestricted load does run it
+        self.assertEqual(_PAYLOAD_RAN, ["pwned"])
         self.assertEqual(
             self.keys(),
             [
@@ -148,6 +161,47 @@ class MigrateTest(unittest.TestCase):
         with mock.patch.object(self.storage, "get", side_effect=truncated):
             self.assertEqual(migrate_clones.main([TRUSTED]), 1)
         self.assertEqual(real_get("voice_clones/old/prompt.pt"), self.old)
+        self.assertNotIn("voice_clones/old/prompt.safetensors", self.keys())  # newer than the pickle: not left there
+
+    def test_a_bad_copy_that_cannot_be_removed_is_reported(self):
+        real_get = self.storage.get
+        truncated = lambda key: real_get(key)[:-4] if key.endswith("safetensors") else real_get(key)  # noqa: E731
+        with (
+            mock.patch.object(self.storage, "get", side_effect=truncated),
+            mock.patch.object(self.storage, "delete", side_effect=OSError("denied")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertIn("prompt.safetensors did not read back as written and could not be removed", err.getvalue())
+        self.assertIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_a_target_the_server_cannot_read_is_made_again_from_the_pickle(self):
+        self.storage.put("voice_clones/old/prompt.safetensors", b"corrupt, and newer than the pickle")
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(srv._load_clone("voice_clones/old/prompt.pt")["ref_text"], "old words")
+        self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_two_files_with_the_same_date_are_both_left(self):
+        # A copy or a restore can give both one date. Picking either could delete the clone.
+        self.storage.put("voice_clones/old/prompt.safetensors", srv._prompt_to_safetensors({"ref_audio": AUDIO, "ref_text": "new", "speaker": 0}))
+        for name in ("prompt.pt", "prompt.safetensors"):
+            os.utime(self.storage._path(f"voice_clones/old/{name}"), (3600, 3600))
+        before = self.keys()
+        for args in (["--dry-run"], [TRUSTED]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(migrate_clones.main(args), 1)
+            self.assertIn("same date", err.getvalue())
+            self.assertEqual(self.keys(), before)
+
+    def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
+        kept = srv._prompt_to_safetensors({"ref_audio": AUDIO, "ref_text": "new", "speaker": 0})
+        self.storage.put("voice_clones/old/prompt.safetensors", kept)
+        for seconds, clone in ((86400, "prompt.safetensors"), (0, "prompt.pt")):
+            os.utime(self.storage._path("voice_clones/old/prompt.safetensors"), (seconds, seconds))
+            os.utime(self.storage._path("voice_clones/old/prompt.pt"), (3600, 3600))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+            self.assertIn(f"{clone} is the clone by its date (prompt.pt 1970-01-01T01:00:00+00:00", out.getvalue())
 
 
 if __name__ == "__main__":

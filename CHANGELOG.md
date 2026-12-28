@@ -5,6 +5,17 @@
 ### Changed
 
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
+- `migrate_clones.py` (Miso, XTTS, Qwen) prints both dates, and the file it takes as the clone, for each clone stored in
+  both formats. `--dry-run` does too.
+
+### Fixed
+
+- `migrate_clones.py` on Qwen and Miso makes a `prompt.safetensors` the server can't read again from the pickle, as on
+  XTTS. It failed on every run.
+- `migrate_clones.py` no longer leaves a `prompt.safetensors` that didn't read back, or puts back an older clone, where
+  the next run would take it as the newer one and delete the pickle.
+- `migrate_clones.py` reports a clone whose two files have the same date, and leaves both. It kept
+  `prompt.safetensors` and deleted the pickle.
 
 ### Fixed
 
