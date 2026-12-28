@@ -34,8 +34,7 @@ from typing import Any
 
 import httpx
 import numpy as np
-from argus_cortex.net import plaintext_credential_host
-from declared import API_TOKEN, serves_only_this_host
+from declared import API_TOKEN, bearer_headers, serves_only_this_host
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
@@ -379,18 +378,10 @@ def _auth_headers() -> dict[str, str]:
     """The synthesis request's ``Authorization`` header, or nothing. The token never crosses plain http to a host that
     is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401 (Grok) or 422 (an owned clone)."""
     global _token_refusal_logged
-    if not TTS_TOKEN:
-        return {}
-    if host := plaintext_credential_host(XTTS_URL):
-        if not _token_refusal_logged:
-            _token_refusal_logged = True
-            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure -- names the variable and the host; the token is never an argument
-            _LOGGER.error(
-                "not sending TTS_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
-                host,
-            )
-        return {}
-    return {"Authorization": f"Bearer {TTS_TOKEN}"}
+    headers, _token_refusal_logged = bearer_headers(
+        TTS_TOKEN, XTTS_URL, token_var="TTS_TOKEN", logger=_LOGGER, already_logged=_token_refusal_logged
+    )
+    return headers
 
 
 def _stream_rate(headers: Any) -> int:
