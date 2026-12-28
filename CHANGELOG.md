@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):
@@ -21,9 +25,8 @@
 
 - **`X-Echo-Watermark` on every `/synthesise/stream`** says whether the audio carries an AI-generated-audio watermark:
   `none` on Miso (whose `/synthesise` is marked), XTTS and Qwen; `unknown` on Grok, whose audio xAI documents as marked
-  by default but the relay doesn't check. `argus-echo check --speak` reports it and flags `unknown` as **unverified**.
-  **Watermarking is a per-route property, not per engine**: the header describes the stream that carried it, and Miso's
-  stream route is unmarked.
+  by default but the relay doesn't check. `argus-echo check --speak` reports it. **Watermarking is a per-route
+  property, not per engine**: the header describes the stream that carried it, and Miso's stream route is unmarked.
 
 ### Changed
 
