@@ -50,8 +50,9 @@ Wyoming client: the bridge is the caller, and Wyoming itself has no token.
   spends the operator bearer by default.
 - Bad: a deployment that wants a bridge on another machine must set `WYOMING_BIND` and, for an owned
   clone or Grok, give that bridge its own consumer token.
-- Gap: a hand-run bridge can still read `ARGUS_ECHO_API_TOKEN` from its environment; compose is what
-  stops the inherit.
+- A hand-run bridge can still read `ARGUS_ECHO_API_TOKEN` from its environment or the suite file. It uses it only
+  while it listens on loopback or a Unix socket (`engines/wyoming/tests/test_declared.py`); compose stops the inherit
+  altogether.
 
 ## When to revisit
 

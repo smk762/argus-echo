@@ -8,6 +8,9 @@
 
 ### Fixed
 
+- A Wyoming bridge run by hand no longer sends `ARGUS_ECHO_API_TOKEN` for a port other hosts can reach. Wyoming has no
+  authentication, so anyone who reached the port spent the suite's caller token. **Migration:** a hand-run bridge that
+  relied on it and listens beyond loopback (`WYOMING_URI` defaults to `0.0.0.0`) needs `TTS_TOKEN` or `STT_TOKEN`.
 - Grok's `/clone-voice` records a voice's owner and consent in one step, and takes back both when either can't be stored.
   A failed consent write left an owner record for a voice it had deleted.
 - Grok's `DELETE /clones/{voice_id}` can be retried when the consent record couldn't be cleared. The retry got `404`, and
