@@ -1,10 +1,11 @@
 """The upload routes refuse an oversized body with 413 before it is parsed, so a caller with no clone token can't make
-the engine spool an unlimited multipart body before the 401 (_UploadBodyCap)."""
+the engine spool an unlimited multipart body before the 401 (argus_cortex.server.BodyCap)."""
 
 import asyncio
 
 import pytest
 import xtts_server as SERVER
+from argus_cortex.limits import TooLarge
 from fastapi.testclient import TestClient
 
 ROUTES = ("/clone-voice", "/analyze-clips", "/clones/import")
@@ -60,7 +61,9 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
         await receive()  # this chunk is over the cap
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    cap = SERVER._UploadBodyCap(early)
+    cap = SERVER.BodyCap(
+        early, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload"
+    )
     chunks = [{"type": "http.request", "body": b"x" * 80, "more_body": False}]
 
     async def receive():
@@ -74,7 +77,7 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
     async def run():
         try:
             await cap(scope, receive, send)
-        except SERVER._BodyOverCap:
+        except TooLarge:
             return True
         return False
 
@@ -104,6 +107,10 @@ def test_an_ambiguous_content_length_closes_the_connection(lengths):
         "path": "/clone-voice",
         "headers": [(b"content-length", value) for value in lengths],
     }
-    asyncio.run(SERVER._UploadBodyCap(app)(scope, None, send))
+    asyncio.run(
+        SERVER.BodyCap(
+            app, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload"
+        )(scope, None, send)
+    )
     assert sent[0]["status"] == 400
     assert (b"connection", b"close") in sent[0]["headers"]

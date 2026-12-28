@@ -1696,6 +1696,7 @@ def test_an_ambiguous_content_length_closes_the_connection(lengths):
         "path": "/clone-voice",
         "headers": [(b"content-length", value) for value in lengths],
     }
-    asyncio.run(gs._BodyCap(app)(scope, None, send))
+    cap = gs.BodyCap(app, path_caps=gs._BODY_CAPS, methods=("POST",), error_key="error")
+    asyncio.run(cap(scope, None, send))
     assert sent[0]["status"] == 400
     assert (b"connection", b"close") in sent[0]["headers"]

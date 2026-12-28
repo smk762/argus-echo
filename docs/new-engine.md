@@ -36,6 +36,9 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       answers `409` (`_require_admin`, `admin_*`). Log a warning at startup when the token is unset.
 - [ ] **Uploads through `argus_cortex.limits`** (`read_upload`, and `open_audio` for audio): byte, format, channel,
       rate and duration caps are checked before decoding (`transcribe()`).
+- [ ] **Request body cap through `argus_cortex.server.BodyCap`** (`app.add_middleware(BodyCap, path_caps=...,
+      methods=("POST",), error_key="error")`): caps every POST upload/request route before FastAPI spools multipart
+      uploads or parses JSON. Do not define a local body-cap middleware (`tests/test_repo_rules.py` checks).
 - [ ] **Bounded concurrency**: a semaphore sized by an env var and a bounded queue wait that answers
       `503` + `Retry-After` (`_slots`, `run_transcription`). Out of memory is a retryable `503`.
 - [ ] **Never import `argus_echo`** (the engine's environment doesn't have it; `tests/test_repo_rules.py` checks).

@@ -384,6 +384,6 @@ def test_an_ambiguous_content_length_closes_the_connection(lengths):
         "path": "/clone-voice",
         "headers": [(b"content-length", value) for value in lengths],
     }
-    asyncio.run(srv._UploadBodyCap(app)(scope, None, send))
+    asyncio.run(srv.BodyCap(app, path_caps=srv._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")(scope, None, send))
     assert sent[0]["status"] == 400
     assert (b"connection", b"close") in sent[0]["headers"]

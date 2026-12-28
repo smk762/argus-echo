@@ -2593,3 +2593,64 @@ def test_stock_model_downloads_are_pinned_to_a_hub_commit() -> None:
     assert "MISO_TTS_TOKENIZER_REVISION=9535bd9b1d1dea6acafbdc4813b728796aeb28da" in miso
     generator = (ENGINES / "miso" / "generator.py").read_text()
     assert "9535bd9b1d1dea6acafbdc4813b728796aeb28da" in generator
+
+
+def _http_engine_servers() -> list[Path]:
+    servers = sorted(ENGINES.glob("*/*_server.py"))
+    assert len(servers) >= 5, servers
+    return servers
+
+
+def test_every_engine_installs_cortex_body_cap_and_defines_no_local_copy() -> None:
+    for path in _http_engine_servers():
+        tree = ast.parse(path.read_text(), filename=str(path))
+        imports_body_cap = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "argus_cortex.server"
+            and any(a.name == "BodyCap" for a in node.names)
+            for node in ast.walk(tree)
+        )
+        assert imports_body_cap, f"{path.relative_to(ROOT)} does not import BodyCap from argus_cortex.server"
+        installs_body_cap = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_middleware"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "BodyCap"
+            for node in ast.walk(tree)
+        )
+        assert installs_body_cap, f"{path.relative_to(ROOT)} does not install BodyCap middleware"
+        local_caps = [
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef) and (node.name.endswith("BodyCap") or node.name == "_BodyOverCap")
+        ]
+        assert not local_caps, f"{path.relative_to(ROOT)} defines local body-cap class(es): {local_caps}"
+
+
+def test_every_engine_applies_cortex_settings_at_import() -> None:
+    # CLAUDE.md: each engine calls argus_cortex.settings.apply() at import before reading its configuration.
+    for path in _http_engine_servers():
+        tree = ast.parse(path.read_text(), filename=str(path))
+        aliases: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
+                for alias in node.names:
+                    if alias.name == "settings":
+                        aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "argus_cortex.settings":
+                        aliases.add(alias.asname or alias.name)
+        assert aliases, f"{path.relative_to(ROOT)} does not import argus_cortex.settings at module top level"
+        applied = any(
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Attribute)
+            and stmt.value.func.attr == "apply"
+            and isinstance(stmt.value.func.value, ast.Name)
+            and stmt.value.func.value.id in aliases
+            for stmt in tree.body
+        )
+        assert applied, f"{path.relative_to(ROOT)} does not call argus_cortex.settings.apply() at import"

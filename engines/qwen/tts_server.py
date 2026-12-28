@@ -84,6 +84,7 @@ from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.hashing import sha256_cached as _sha256
 from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
 from argus_cortex.net import is_loopback_host
+from argus_cortex.server import BodyCap
 from argus_cortex.service import DependencyCheck, install_health
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
 from fastapi import Depends, FastAPI, File, Form, UploadFile
@@ -1565,90 +1566,14 @@ app = FastAPI(
 
 # Request body caps per upload route: FastAPI parses a body (multipart spooled to
 # disk) before any dependency runs, so without this a caller with no token can
-# send an unlimited body before the 401. Same guard as Miso's _UploadBodyCap.
+# send an unlimited body before the 401.
 _FORM_SLACK = 1024 * 1024
 _UPLOAD_BODY_CAPS = {
     "/analyze-clips": lambda: MAX_CLIPS * CLIP_MAX_BYTES + _FORM_SLACK,
     "/clone-voice": lambda: CLIP_MAX_BYTES + _FORM_SLACK,
     "/clones/import": lambda: _MAX_ARCHIVE_BYTES + _FORM_SLACK,
 }
-
-
-class _BodyOverCap(Exception):
-    pass
-
-
-class _UploadBodyCap:
-    """Pure ASGI: 413 for a POST body over its route's cap (``_UPLOAD_BODY_CAPS``), 400 for a malformed Content-Length.
-
-    A declared Content-Length over the cap is refused before the body is read; a
-    chunked body is counted as it streams, so at most the cap reaches the parser."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        cap_for = _UPLOAD_BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
-        if cap_for is None or scope["method"] != "POST":
-            return await self.app(scope, receive, send)
-        cap = cap_for()
-        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
-        if len(lengths) > 1:
-            return await self._bad_length(scope, receive, send, "Duplicate Content-Length")
-        raw = lengths[0] if lengths else None
-        if raw is not None:
-            raw = raw.strip()
-            if not raw.isdigit():
-                return await self._bad_length(scope, receive, send, "Content-Length is not a number")
-            if int(raw) > cap:
-                return await self._refuse(scope, receive, send, cap)
-        seen = 0
-        over = False
-        # A start already forwarded cannot be followed by the 413's start.
-        started = False
-
-        async def counted():
-            nonlocal seen, over
-            message = await receive()
-            if message["type"] == "http.request":
-                seen += len(message.get("body", b""))
-                if seen > cap:
-                    over = True
-                    raise _BodyOverCap()
-            return message
-
-        async def guarded(message):
-            nonlocal started
-            if over:
-                return
-            if message["type"] == "http.response.start":
-                started = True
-            await send(message)
-
-        with contextlib.suppress(_BodyOverCap):
-            await self.app(scope, counted, guarded)
-        if over:
-            if started:
-                # Raising aborts the response: the server drops the connection, and
-                # the body is left unfinished. A 413 would be a second start.
-                logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
-                raise _BodyOverCap("response already started")
-            await self._refuse(scope, receive, send, cap)
-
-    @staticmethod
-    async def _bad_length(scope, receive, send, error: str):
-        # Closed like the 413: the body is unread and its length unknown, so what follows on the socket can't be
-        # told from the next request.
-        await JSONResponse({"error": error}, 400, headers={"Connection": "close"})(scope, receive, send)
-
-    @staticmethod
-    async def _refuse(scope, receive, send, cap):
-        logger.warning("upload_body_too_large", path=scope.get("path"), cap_bytes=cap)
-        body = {"error": f"upload is larger than {cap} bytes"}
-        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
-
-
-app.add_middleware(_UploadBodyCap)
+app.add_middleware(BodyCap, path_caps=_UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
 
 
 # ── Request / Response models ─────────────────────────────────────────────────

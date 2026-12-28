@@ -94,6 +94,7 @@ from argus_cortex.limits import (
     read_upload,
 )
 from argus_cortex.net import UrlRefused, afetch, is_loopback_host
+from argus_cortex.server import BodyCap
 from argus_cortex.service import DependencyCheck, install_health
 from declared import API_TOKEN
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
@@ -649,6 +650,13 @@ async def _require_caller(conn: HTTPConnection) -> None:
 app = FastAPI(
     title="argus-echo — Whisper STT", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)]
 )
+
+_FORM_SLACK = 1024 * 1024
+_BODY_CAPS = {
+    "/transcribe": lambda: MAX_UPLOAD_BYTES + _FORM_SLACK,
+    "/transcriptions": lambda: (MAX_UPLOAD_BYTES * 4 // 3) + _FORM_SLACK,
+}
+app.add_middleware(BodyCap, path_caps=_BODY_CAPS, methods=("POST",), error_key="error")
 
 
 def _error(status: int, message: str, retry_after: int | None = None) -> JSONResponse:
