@@ -30,7 +30,7 @@ def _bake_checks_weights(run: str) -> bool:
     if not invoked:
         return False
     after = run[invoked.end() :]
-    if "||" in after:
+    if "||" in after or ";" in after:
         return False
     return "xtts_v2.sha256" in run and "XTTS_WEIGHTS_DIR" in run
 
@@ -79,6 +79,8 @@ def test_the_weight_pin_check_requires_the_verifier_to_run_and_fail_the_build() 
         good + " || exit 0",
         good + ' || echo "warning"',
         good + " || :;",
+        good + "; echo done",
+        good + "; cat /dev/null",
     ):
         assert not _bake_checks_weights(masked), masked
     before = (
