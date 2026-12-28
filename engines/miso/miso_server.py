@@ -53,7 +53,6 @@ Env vars:
                           (`topk` on the request, then meta.json). A request
                           below 1 is rejected; other overrides are clamped to 1–200.
   MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
-  MISO_STREAM_CHUNK_MS  — PCM chunk granularity for /synthesise/stream (default 240)
   MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
   MISO_MAX_CLIP_MB      — largest reference clip /clone-voice and /analyze-clips
                           accept, per clip (default 50); larger is 413
@@ -290,7 +289,6 @@ def _num_speakers_from_env() -> int:
 
 
 NUM_SPEAKERS = _num_speakers_from_env()
-STREAM_CHUNK_MS = int(os.getenv("MISO_STREAM_CHUNK_MS", "240"))
 # Incremental decode granularity for /synthesise/stream. Each Miso frame is 80 ms
 # of audio; we decode the first few frames quickly for low first-byte latency,
 # then larger batches to amortise the per-decode overhead.
