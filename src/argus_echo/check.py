@@ -375,5 +375,6 @@ def _check_stream(
         name,
         True,
         f"{audio_s:.2f} s of {fmt.audio_format} {fmt.sample_rate} Hz x{fmt.channels}; "
-        f"first byte {first:.2f} s, total {total:.2f} s (RTF {total / audio_s:.2f}); watermark {watermark}{weights}",
+        f"first byte {first:.2f} s, total {total:.2f} s (RTF {total / audio_s:.2f}); watermark {watermark}"
+        f"{'; unverified' if watermark == 'unknown' else ''}{weights}",
     )
