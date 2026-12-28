@@ -8,7 +8,7 @@ import torch
 from fastapi.testclient import TestClient
 
 import miso_server as srv
-from test_clone_pipeline import SR, CloneVoiceTest, _LocalStorageCase
+from test_clone_pipeline import SR, CloneVoiceTest, _archive, _LocalStorageCase
 
 CONSENT = "consent:" + ("ab" * 32)
 
@@ -59,3 +59,19 @@ class CloneConsentTest(_LocalStorageCase):
         self.assertEqual(r.status_code, 422, r.text)
         self.assertIn("consent_id", r.json()["error"])
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
+
+
+class ImportConsentTest(_LocalStorageCase):
+    def _import(self, meta, **data):
+        archive = _archive({"ref_audio": torch.full((SR,), 0.25), "speaker": 0}, {"companion_id": "alice", **meta})
+        r = TestClient(srv.app).post(
+            "/clones/import", files={"archive": ("v.zip", archive, "application/zip")}, data=data
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        return json.loads(self.storage.get("voice_clones/alice/meta.json"))["consent_id"]
+
+    def test_an_import_keeps_the_archives_consent_and_never_the_replaced_clones(self):
+        self.assertEqual(self._import({"consent_id": CONSENT}), CONSENT)
+        self.assertEqual(self._import({"consent_id": CONSENT}, replace="true"), CONSENT)
+        for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+            self.assertIsNone(self._import(unusable, replace="true"))

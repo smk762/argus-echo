@@ -472,7 +472,8 @@ deprecation warning, and the new one wins when both are set. A caller that reads
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`). `/clone-voice` accepts that record's id as the form field `consent_id` and
   stores it in the clone's `meta.json` (Miso, XTTS, Qwen). Echo does not look the record up: the id is
-  the caller's statement that consent exists. Default off, so a client that sends no id still clones.
+  the caller's statement that consent exists. `/clones/import` keeps the `consent_id` in the archive's
+  `meta.json`, if it has one; it doesn't require one, and never keeps that of a clone it replaces. Default off, so a client that sends no id still clones.
   `ARGUS_ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
   clone lives at xAI, which keeps the voice: the engine stores the id locally in
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the

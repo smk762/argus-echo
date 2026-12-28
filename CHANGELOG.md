@@ -6,6 +6,10 @@
 
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
 
+### Fixed
+
+- `/clones/import` on Miso, XTTS and Qwen keeps the `consent_id` in the archive. Restoring a backup lost it.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):

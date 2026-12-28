@@ -3103,6 +3103,11 @@ def _store_imported_clone(
     name = (name_override or "").strip() or src_name or companion_id
     # name_override skipped the round-trip above, and so can companion_id: bound whichever name was chosen.
     name = name.encode("utf-8", "ignore").decode("utf-8").strip()[:200] if isinstance(name, str) else ""
+    # The archive's own consent record comes back with the clone, so restoring a backup keeps it. The voice may be a
+    # different one from the clone it replaces, so that clone's consent is never carried over.
+    consent_id = src_meta.get("consent_id")
+    if not (isinstance(consent_id, str) and _CONSENT_ID_RE.fullmatch(consent_id)):
+        consent_id = None
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -3113,6 +3118,7 @@ def _store_imported_clone(
         "engine": _ENGINE,
         "imported": True,
         "owner": owner,
+        "consent_id": consent_id,
         "created_at": time.time(),
     }
     _store_clone_objects(companion_id, s3_key, prompt_bytes, meta, items)

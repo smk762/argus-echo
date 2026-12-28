@@ -358,3 +358,17 @@ def test_refuse_unmigrated_ignores_non_botocore_exceptions(env):
             ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
         )
 
+
+def test_an_import_keeps_the_archives_consent_and_never_the_replaced_clones(env):
+    consent = "consent:" + "ab" * 32
+
+    def imported(meta, **form):
+        meta = json.dumps({"companion_id": "alice", **meta})
+        r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": meta}), **form)
+        assert r.status_code == 200, r.text
+        return r.json()["consent_id"]
+
+    assert imported({"consent_id": consent}) == consent
+    assert imported({"consent_id": consent}, replace="true") == consent
+    for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+        assert imported(unusable, replace="true") is None

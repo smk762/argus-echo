@@ -3132,6 +3132,11 @@ def _import_clone(
         raise ValueError(_COMPANION_ID_ERROR)
 
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
+    # The archive's own consent record comes back with the clone, so restoring a backup keeps it. The voice may be a
+    # different one from the clone it replaces, so that clone's consent is never carried over.
+    consent_id = src_meta.get("consent_id")
+    if not (isinstance(consent_id, str) and _CONSENT_ID_RE.fullmatch(consent_id)):
+        consent_id = None
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -3140,6 +3145,7 @@ def _import_clone(
         "total_seconds": float(_number(src_meta.get("total_seconds"), 86400)),
         "imported": True,
         "owner": owner,
+        "consent_id": consent_id,
         "created_at": time.time(),
     }
     with _clone_write_lock(companion_id):

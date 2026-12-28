@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import tts_server  # noqa: E402
 from argus_cortex import ModelState  # noqa: E402
-from test_clones import _Base, icl_item, wav_bytes  # noqa: E402
+from test_clones import _Base, archive, icl_item, wav_bytes  # noqa: E402
 from tts_server import TTSModelManager  # noqa: E402
 
 CONSENT = "consent:" + ("ab" * 32)
@@ -67,3 +67,17 @@ class CloneConsentTests(_Base):
         self.assertEqual(r.status_code, 422, r.text)
         self.assertIn("consent_id", r.json()["error"])
         self.base.create_voice_clone_prompt.assert_not_called()
+
+
+class ImportConsentTests(_Base):
+    def _import(self, meta, **data):
+        zipped = archive(tts_server._prompt_to_safetensors([icl_item()]), {"companion_id": "carol", **meta})
+        r = self.client.post("/clones/import", files={"archive": ("a.zip", zipped, "application/zip")}, data=data)
+        self.assertEqual(r.status_code, 200, r.text)
+        return json.loads(self.s3.objects["voice_clones/carol/meta.json"])["consent_id"]
+
+    def test_an_import_keeps_the_archives_consent_and_never_the_replaced_clones(self):
+        self.assertEqual(self._import({"consent_id": CONSENT}), CONSENT)
+        self.assertEqual(self._import({"consent_id": CONSENT}, replace="true"), CONSENT)
+        for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+            self.assertIsNone(self._import(unusable, replace="true"))

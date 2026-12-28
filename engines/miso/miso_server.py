@@ -3618,6 +3618,11 @@ def _import_clone(
     # Re-serialised from the validated tensors, so the stored prompt holds only what validation passed.
     prompt_bytes = _prompt_to_safetensors(prompt)
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
+    # The archive's own consent record comes back with the clone, so restoring a backup keeps it. The voice may be a
+    # different one from the clone it replaces, so that clone's consent is never carried over.
+    consent_id = src_meta.get("consent_id")
+    if not (isinstance(consent_id, str) and _CONSENT_ID_RE.fullmatch(consent_id)):
+        consent_id = None
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -3628,6 +3633,7 @@ def _import_clone(
         "imported": True,
         "engine": "miso",
         "owner": owner,
+        "consent_id": consent_id,
         "created_at": time.time(),
         **_sampling_meta_fields(src_meta),
     }
