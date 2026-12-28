@@ -230,3 +230,15 @@ def test_an_older_clone_is_not_put_back_over_a_newer_pickle(s3, monkeypatch):
     monkeypatch.setattr(migrate_clones, "write", lambda key, data: real(key, data + b"x"))
     assert migrate_clones.main([TRUSTED]) == 1
     assert KEY in s3.objects and target not in s3.objects
+
+
+def test_a_bad_copy_that_cannot_be_removed_is_reported(s3, monkeypatch, capsys):
+    def denied(key):
+        raise RuntimeError("denied")
+
+    real = migrate_clones.write
+    monkeypatch.setattr(migrate_clones, "write", lambda key, data: real(key, data + b"x"))
+    monkeypatch.setattr(migrate_clones, "delete", denied)
+    assert migrate_clones.main([TRUSTED]) == 1
+    assert "prompt.safetensors did not read back as written and could not be removed" in capsys.readouterr().err
+    assert KEY in s3.objects

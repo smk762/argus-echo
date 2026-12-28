@@ -162,6 +162,18 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(real_get("voice_clones/old/prompt.pt"), self.old)
         self.assertNotIn("voice_clones/old/prompt.safetensors", self.keys())  # newer than the pickle: not left there
 
+    def test_a_bad_copy_that_cannot_be_removed_is_reported(self):
+        real_get = self.storage.get
+        truncated = lambda key: real_get(key)[:-4] if key.endswith("safetensors") else real_get(key)  # noqa: E731
+        with (
+            mock.patch.object(self.storage, "get", side_effect=truncated),
+            mock.patch.object(self.storage, "delete", side_effect=OSError("denied")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertIn("prompt.safetensors did not read back as written and could not be removed", err.getvalue())
+        self.assertIn("voice_clones/old/prompt.pt", self.keys())
+
     def test_a_target_the_server_cannot_read_is_made_again_from_the_pickle(self):
         self.storage.put("voice_clones/old/prompt.safetensors", b"corrupt, and newer than the pickle")
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)

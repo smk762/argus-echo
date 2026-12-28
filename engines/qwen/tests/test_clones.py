@@ -567,6 +567,17 @@ class MigrateTests(_Base):
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
 
+    def test_a_bad_copy_that_cannot_be_removed_is_reported(self):
+        real = migrate_clones.write
+        with (
+            mock.patch.object(migrate_clones, "write", lambda key, data: real(key, packed([xvec_item()]))),
+            mock.patch.object(migrate_clones, "delete", side_effect=RuntimeError("denied")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertIn(f"{self.TARGET} did not read back as written and could not be removed", err.getvalue())
+        self.assertIn(self.KEY, self.s3.objects)
+
     def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
         self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
         noon = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.UTC)

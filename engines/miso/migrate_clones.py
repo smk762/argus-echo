@@ -18,7 +18,6 @@ bypasses (ADR 0012), so run it only on storage that nobody but this engine could
 """
 
 import argparse
-import contextlib
 import datetime
 import io
 import os
@@ -111,11 +110,16 @@ def migrate(*, dry_run: bool = False, keep: bool = False) -> int:
                     if read(target) != data:
                         # Not left there: it is newer than the pickle, so the next run could take it for the clone.
                         # Nor is an older clone that was there put back, for the same reason: the pickle is the clone.
-                        with contextlib.suppress(Exception):
+                        try:
                             if stored is None or readable:
                                 delete(target)
                             else:
                                 write(target, stored)
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"{target} did not read back as written and could not be removed: delete it before you "
+                                f"run this again, or it may be taken for the clone and {key} deleted"
+                            ) from exc
                         raise RuntimeError(f"{target} did not read back as written")
                 if not keep:
                     delete(key)
