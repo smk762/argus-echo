@@ -150,7 +150,7 @@ One generation holds the GPU at a time.
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
 | `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
-| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty, a server bound to a specific address uses that address; a wildcard bind uses the IP its hostname resolves to, unless that IP is loopback (Debian's `127.0.1.1`), in which case it falls back to `127.0.0.1` |
+| `MISO_PUBLIC_HOST` | empty | Host only (no scheme or port; use `MISO_PUBLIC_URL` for a full URL) used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). Passing `host:port` or a URL is refused. If both are empty, a server bound to a specific address uses that address; a wildcard bind uses the IP its hostname resolves to, unless that IP is loopback (Debian's `127.0.1.1`), in which case it falls back to `127.0.0.1` |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
 default to a MinIO on `localhost`, which suits a quick local test only. The

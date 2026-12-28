@@ -69,6 +69,14 @@ class ListenHostTest(unittest.TestCase):
                 os.environ["MISO_PUBLIC_HOST"] = public_host
                 self.assertEqual(srv._default_public_url(), f"http://{expected}:{srv.PORT}")
 
+    def test_public_host_refuses_port_or_url(self):
+        for bad in ("miso.example:8034", "192.0.2.7:8034", "[2001:db8::5]:8034", "http://miso.example", "miso.example/x"):
+            with self.subTest(public_host=bad), mock.patch.dict(os.environ):
+                os.environ.pop("MISO_PUBLIC_URL", None)
+                os.environ["MISO_PUBLIC_HOST"] = bad
+                with self.assertRaises(ValueError):
+                    srv._default_public_url()
+
     def test_a_wildcard_bind_skips_a_loopback_hostname_result(self):
         fake_sock = mock.MagicMock()
         fake_sock.__enter__.return_value = fake_sock
