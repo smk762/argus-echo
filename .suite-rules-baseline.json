@@ -14,13 +14,19 @@
   "cortex-copy",
   "cortex-fs-copy",
   "cortex-private-import",
+  "cortex-read-copy",
   "cortex-util-copy",
+  "credential-plain-http",
   "data-path-join",
   "dockerfile-user-copy",
   "entrypoints-on-top",
   "handler-scans-all",
   "handrolled-health",
+  "http-middleware",
+  "inline-atomic-write",
+  "insightface-import",
   "inter-path-join",
+  "jsonl-splitlines",
   "missing-timeout",
   "model-call-bypass",
   "peer-url-fallback",
@@ -37,57 +43,9 @@
  ],
  "entries": [
   {
-   "rule": "admin-fail-open",
+   "rule": "credential-plain-http",
    "path": "engines/grok/grok_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/miso/miso_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/miso/miso_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/qwen/tts_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/qwen/tts_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/whisper/stt_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/xtts/xtts_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/xtts/xtts_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "dockerfile-user-copy",
-   "path": "tests/test_repo_rules.py",
-   "text": "assert any(\"useradd --uid 1000\" in r for r in _runs(final)), f\"{engine}: no useradd\"",
+   "text": "return {\"Authorization\": f\"Bearer {_api_key()}\"}",
    "count": 1
   },
   {
@@ -106,12 +64,6 @@
    "rule": "entrypoints-on-top",
    "path": "src/argus_echo/cli.py",
    "text": "\"\"\"``argus-echo`` command line.\"\"\"",
-   "count": 1
-  },
-  {
-   "rule": "inter-path-join",
-   "path": "engines/grok/grok_server.py",
-   "text": "tmp = DATA_DIR / f\".{name}.part\"",
    "count": 1
   },
   {
