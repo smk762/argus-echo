@@ -55,7 +55,10 @@ which is affected by GHSA-63cw-57p8-fm3p, fixed only in torch 2.10; Qwen's one-c
   [ADR 0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md). `voice_clones/<id>/prompt.pt` names two
   things:
   - **The public `voice_clone_id`**, an opaque string every clone keeps. No engine opens a file because a client sent it:
-    the engine takes `<id>` from it and reads `voice_clones/<id>/prompt.safetensors`.
+    the engine takes `<id>` from it and reads `voice_clones/<id>/prompt.safetensors`. `<id>` must match
+    `^[A-Za-z0-9_-]{1,64}$`, so it can't hold a `/`, a `.` or an encoded separator. Anything else is refused before
+    storage is read. `engines/miso/test_clone_id_safety.py`, `engines/xtts/tests/test_clone_owner.py` and Qwen's
+    `test_clones.py` hold it.
   - **The stored pickle of a clone made by 0.4 or older**, an object at that same key. When
     `voice_clones/<id>/prompt.safetensors` is missing and this object exists, the engine answers `422` without reading
     it. `migrate_clones.py` looks for exactly these objects and writes `prompt.safetensors` beside each.

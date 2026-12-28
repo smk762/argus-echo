@@ -12,6 +12,7 @@ import os
 import sys
 import types
 import unittest
+import weakref
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -693,6 +694,38 @@ class FailedTransitionTests(_AsyncManagerTests):
         async with mgr.use():
             self.assertEqual(mgr.state, ModelState.GPU)
         self.assertEqual(seen_on_entry, [None, None])  # the retry did not load beside an old copy
+
+    async def test_a_failed_load_keeps_no_half_built_model_alive(self):
+        # The load task keeps its exception, whose traceback reaches from_pretrained's frames and what they built. The
+        # retry without sdpa chains the first attempt's exception, with frames of its own.
+        mgr = TTSModelManager()
+        self.managers.append(mgr)
+        mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, -1
+        built = []
+
+        def from_pretrained(error):
+            half_built = FakeWrapper()
+            built.append(weakref.ref(half_built))
+            raise error
+
+        def load(device):
+            try:
+                from_pretrained(ValueError("no sdpa"))
+            except ValueError:
+                from_pretrained(RuntimeError("CUDA out of memory"))
+
+        alive_when_freeing = []
+        free = mgr._free_models
+
+        def free_models():
+            alive_when_freeing.extend(ref() is not None for ref in built)
+            free()
+
+        mgr._load, mgr._free_models = load, free_models
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            await mgr.ensure_gpu()
+        self.assertEqual(alive_when_freeing, [False, False])  # so the cache release can return their memory
+        self.assertEqual(mgr.state, ModelState.ERROR)
 
     async def test_failed_promotion_frees_the_models(self):
         mgr = _manager(gpu=-1, cpu=-1, managers=self.managers)

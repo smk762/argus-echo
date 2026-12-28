@@ -1612,3 +1612,25 @@ def test_store_wav_refuses_path_traversal_and_unsafe_names(xai, tmp_path):
     gs._store_wav(_MEDIA_STEM, b"\x00\x00")
     assert (tmp_path / _MEDIA_STEM).is_file()
     assert not (tmp_path / f".{_MEDIA_STEM}.part").exists()
+
+
+@pytest.mark.parametrize("lengths", [[b"1000", b"1"], [b"1e9"]], ids=["duplicate", "not a number"])
+def test_an_ambiguous_content_length_closes_the_connection(lengths):
+    # The body stays unread, so on a kept-alive connection its bytes could be taken for the next request.
+    sent = []
+
+    async def app(scope, receive, send):
+        raise AssertionError("the request must not reach the app")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/clone-voice",
+        "headers": [(b"content-length", value) for value in lengths],
+    }
+    asyncio.run(gs._BodyCap(app)(scope, None, send))
+    assert sent[0]["status"] == 400
+    assert (b"connection", b"close") in sent[0]["headers"]

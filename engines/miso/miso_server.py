@@ -1196,10 +1196,11 @@ def _load_clone(clone_id: str):
     try:
         raw = _storage.get(_prompt_object(key))
     except Exception as exc:
-        unmigrated = False
-        with contextlib.suppress(Exception):  # storage that can't answer is reported as the get's failure
-            unmigrated = _storage.exists(key)
-        if unmigrated:
+        # exists() is False only for an object that isn't there, and raises when storage can't say. So a clone is
+        # "not found" only when it is missing: an outage or a refused read is a server error, which a client retries.
+        if _storage.exists(_prompt_object(key)):
+            raise
+        if _storage.exists(key):
             logger.error("clone_not_migrated", clone_id=clone_id)
             raise CloneNotMigratedError(clone_id) from exc
         raise ValueError(f"Voice clone not found: {clone_id}") from exc
@@ -2211,12 +2212,12 @@ class _UploadBodyCap:
         cap = cap_for()
         lengths = [value for name, value in scope["headers"] if name == b"content-length"]
         if len(lengths) > 1:
-            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
+            return await self._bad_length(scope, receive, send, "Duplicate Content-Length")
         raw = lengths[0] if lengths else None
         if raw is not None:
             raw = raw.strip()
             if not raw.isdigit():
-                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
+                return await self._bad_length(scope, receive, send, "Content-Length is not a number")
             if int(raw) > cap:
                 return await self._refuse(scope, receive, send, cap)
         seen = 0
@@ -2242,6 +2243,12 @@ class _UploadBodyCap:
             pass
         if over:
             await self._refuse(scope, receive, send, cap)
+
+    @staticmethod
+    async def _bad_length(scope, receive, send, error: str):
+        # Closed like the 413: the body is unread and its length unknown, so what follows on the socket can't be
+        # told from the next request.
+        await JSONResponse({"error": error}, 400, headers={"Connection": "close"})(scope, receive, send)
 
     @staticmethod
     async def _refuse(scope, receive, send, cap):
