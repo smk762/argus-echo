@@ -164,7 +164,8 @@ SYNTHESIS_INSECURE = _own(
 REQUIRE_CONSENT = _own(
     "REQUIRE_CONSENT",
     "/clone-voice accepts consent_id (the record argus-mask wrote) and stores it with the clone. Unset: a clone\n"
-    "without one still succeeds. 1, true or yes refuses a clone that names none.",
+    "without one still succeeds. 1, true or yes refuses a clone, or an imported archive, that\n"
+    "names none.",
     "ECHO_REQUIRE_CONSENT",
 )
 

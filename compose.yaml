@@ -102,7 +102,7 @@ services:
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone or import without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
@@ -161,7 +161,7 @@ services:
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone or import without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
@@ -217,7 +217,7 @@ services:
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone or import without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
@@ -313,7 +313,7 @@ services:
       # Neither opt-out (ARGUS_ECHO_CLONE_INSECURE, ARGUS_ECHO_GROK_SYNTHESIS_INSECURE) is passed: both need a loopback bind.
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name

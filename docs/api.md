@@ -218,7 +218,7 @@ On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 `POST /clone-voice` is `multipart/form-data` with one or more `audio` files, `reference_text` (the transcript;
 Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
 mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
-voice id). `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
+voice id). `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone, or an imported archive, that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
 `voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns, the full key
@@ -474,8 +474,11 @@ deprecation warning, and the new one wins when both are set. A caller that reads
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`). `/clone-voice` accepts that record's id as the form field `consent_id` and
   stores it in the clone's `meta.json` (Miso, XTTS, Qwen). Echo does not look the record up: the id is
-  the caller's statement that consent exists. Default off, so a client that sends no id still clones.
-  `ARGUS_ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
+  the caller's statement that consent exists. `/clones/import` keeps the `consent_id` in the archive's
+  `meta.json`, if it has a valid one, and never keeps that of a clone it replaces. Default off, so a
+  client that sends no id still clones. `ARGUS_ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a
+  clone, or an imported archive, that names none (`422`). To restore a backup made without one, add
+  `consent_id` to the `meta.json` in the zip. On Grok the
   clone lives at xAI, which keeps the voice: the engine stores the id locally in
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
   voice to that third party. Keep `GROK_DATA_DIR` on a volume, or the records go with the container.
