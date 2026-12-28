@@ -6,6 +6,13 @@
 
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
 
+### Fixed
+
+- Grok gives back the daily-budget characters of a request whose `200` from xAI broke before any audio arrived. A client
+  that leaves early still keeps its charge.
+- Grok counts the daily budget off the event loop. A slow disk, or another process holding the budget's lock, stalled
+  every request, stream and `/health`.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):
