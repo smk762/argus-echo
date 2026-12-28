@@ -5,6 +5,7 @@ import asyncio
 
 import pytest
 import xtts_server as SERVER
+from argus_cortex.limits import TooLarge
 from fastapi.testclient import TestClient
 
 ROUTES = ("/clone-voice", "/analyze-clips", "/clones/import")
@@ -76,7 +77,7 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
     async def run():
         try:
             await cap(scope, receive, send)
-        except SERVER.TooLarge:
+        except TooLarge:
             return True
         return False
 
