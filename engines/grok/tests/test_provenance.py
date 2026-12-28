@@ -19,7 +19,6 @@ def xai(monkeypatch, tmp_path):
     monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
     monkeypatch.setattr(gs, "_voices_cache", (None, []))
-    monkeypatch.setattr(gs, "_spent_day", -1, raising=False)
     monkeypatch.setenv("XAI_API_KEY", KEY)
     yield fake
     asyncio.run(gs._close_client())

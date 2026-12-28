@@ -8,6 +8,10 @@
 
 ### Fixed
 
+- Grok gives back the daily-budget characters of a request whose `200` from xAI broke before any audio arrived. A client
+  that leaves early still keeps its charge.
+- Grok counts the daily budget off the event loop. A slow disk, or another process holding the budget's lock, stalled
+  every request, stream and `/health`.
 - A Wyoming bridge run by hand no longer sends `ARGUS_ECHO_API_TOKEN` for a port other hosts can reach. Wyoming has no
   authentication, so anyone who reached the port spent the suite's caller token. **Migration:** a hand-run bridge that
   relied on it and listens beyond loopback (`WYOMING_URI` defaults to `0.0.0.0`) needs `TTS_TOKEN` or `STT_TOKEN`.

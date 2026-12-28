@@ -566,14 +566,13 @@ def _error(exc: ApiError) -> JSONResponse:
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
 # GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
-# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. Within a process
-# there is one event loop and no await between the check and the add, so concurrent requests can't both take the
-# last of it. Across processes the file is the count: each charge and refund reads it, checks and writes it back
-# under an exclusive lock on daily-chars/.lock, so two processes can't both act on the same total. The count is
-# written under DATA_DIR, keyed by the UTC date, so a restart cannot spend the day's budget again.
+# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. The file is the
+# count: each charge and refund reads it, checks and writes it back under an exclusive lock on daily-chars/.lock, so
+# neither two requests nor two processes can both take the last of it. That waits for the lock and the disk, so the
+# routes run it in a thread (_budget_step), one at a time per process. The count is written under DATA_DIR, keyed by
+# the UTC date, so a restart cannot spend the day's budget again.
 # daily-chars/<YYYY-MM-DD>.json is not a media name, so /media and prune (*.wav) ignore it.
-_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
-_spent_chars = 0
+_budget_gate = asyncio.Lock()
 
 
 def _utc_date(day: int) -> str:
@@ -644,11 +643,8 @@ def _write_spent(day: int, chars: int) -> None:
 
 def _spent_today() -> int:
     """The day's count as the data directory has it now: another process sharing GROK_DATA_DIR may have added to it
-    since this one last looked, so the copy in memory is never the answer."""
-    global _spent_day, _spent_chars
-    today = int(time.time() // 86400)
-    _spent_day, _spent_chars = today, _load_spent(today)
-    return _spent_chars
+    since this one last looked, so no copy is kept in memory."""
+    return _load_spent(int(time.time() // 86400))
 
 
 @contextmanager
@@ -674,16 +670,17 @@ def _budget_unrecorded(reason: str, chars: int, exc: OSError) -> None:
     logger.warning("grok_daily_budget_persist_failed", reason=reason, chars=chars, error=type(exc).__name__)
 
 
-def _charge(chars: int) -> None:
-    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends.
+def _charge(chars: int) -> int:
+    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends. Returns the day
+    (since the epoch, UTC) it was charged to, for _refund.
 
-    The new total is stored before it is kept in memory, so a crash cannot drop a charge that was allowed through.
+    The new total is stored before this returns, so a crash cannot drop a charge that was allowed through.
     A charge that cannot take the budget's lock, or cannot be stored, is refused with a 503.
     """
-    global _spent_chars
     try:
         with _budget_locked():
-            spent = _spent_today()
+            day = int(time.time() // 86400)
+            spent = _load_spent(day)
             if DAILY_CHARS and spent + chars > DAILY_CHARS:
                 logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
                 raise ApiError(
@@ -692,9 +689,8 @@ def _charge(chars: int) -> None:
                     f"({spent} used, {chars} asked); it resets at midnight UTC",
                     retry_after=int(86400 - time.time() % 86400) + 1,
                 )
-            updated = spent + chars
-            _write_spent(_spent_day, updated)
-            _spent_chars = updated
+            _write_spent(day, spent + chars)
+            return day
     except OSError as exc:
         _budget_unrecorded("grok_daily_budget_unrecorded", chars, exc)
         raise ApiError(
@@ -704,14 +700,11 @@ def _charge(chars: int) -> None:
 
 def _refund(chars: int, day: int) -> None:
     """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
-    global _spent_chars
     try:
         with _budget_locked():
             if day != int(time.time() // 86400):
                 return  # the day it was charged to is over
-            updated = max(0, _spent_today() - chars)
-            _write_spent(day, updated)
-            _spent_chars = updated
+            _write_spent(day, max(0, _load_spent(day) - chars))
     except OSError as exc:
         # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again, and a
         # write made without the lock could undo another process's charge. A failed write leaves the previous
@@ -719,17 +712,28 @@ def _refund(chars: int, day: int) -> None:
         _budget_unrecorded("grok_daily_budget_unrefunded", chars, exc)
 
 
+async def _budget_step(step, *args):
+    """Run _charge or _refund in a thread: either can wait on another process's lock and on the disk, and on the event
+    loop that would stall every request, stream and /health. One runs at a time, so a held lock ties up one thread,
+    not the pool. Shielded: a cancelled request (a disconnect) waits for its step, so a charge that was stored is
+    known to the caller that has to give it back."""
+    with anyio.CancelScope(shield=True):
+        async with _budget_gate:
+            return await asyncio.to_thread(step, *args)
+
+
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     """Send POST /tts and return the open streaming response, or raise ApiError before any audio. The text is
-    charged to the day's budget first, and given back if this raises. extensions["grok_charge"] is the (chars, day)
-    taken, so a caller that reads no audio gives it back too — this returns before the body is read."""
+    charged to the day's budget first, and given back if this raises. This returns before the body is read, so
+    extensions["grok_charge"] is the (chars, day) taken: a caller gives it back when xAI's body ends or fails with no
+    audio in it. A caller whose own client left keeps the charge: xAI took the text and may bill it, and a client
+    that could undo its charge by leaving could spend past the day's budget."""
     chars = len(body["text"])
-    _charge(chars)
-    day = _spent_day
+    day = await _budget_step(_charge, chars)
     try:
         response = await _send_tts(client, body)
     except BaseException:
-        _refund(chars, day)
+        await _budget_step(_refund, chars, day)
         raise
     response.extensions["grok_charge"] = (chars, day)
     return response
@@ -1108,7 +1112,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     async def relay() -> AsyncIterator[bytes]:
         carry = b""  # an odd byte split across chunks waits for its other half
         n_bytes = 0
-        finished = False
+        ended = False  # xAI ended the body or it broke, as opposed to our client leaving
         try:
             async for chunk in upstream.aiter_bytes():
                 data = carry + chunk
@@ -1117,17 +1121,18 @@ async def synthesise_stream(req: SynthesiseRequest):
                 if cut:
                     n_bytes += cut
                     yield s16le_to_f32le(data[:cut])
-            finished = True
+            ended = True
         except httpx.HTTPError as exc:
+            ended = True
             # The 200 is sent, so the status can't change. Raising aborts the response: the connection closes without
             # the chunked body's terminator, and the client sees an incomplete response, not a clean end of truncated
             # audio (as on Miso and XTTS). Only the error's type: its text can carry the request.
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
             raise StreamAborted(f"xAI's stream failed: {type(exc).__name__}") from None
         finally:
-            # A finished 200 with no samples is the same as /synthesise's empty-audio 502: xAI rendered nothing.
-            if finished and n_bytes == 0:
-                _refund(*charged)
+            # A 200 that ended or broke with no samples is /synthesise's 502: xAI rendered nothing.
+            if ended and n_bytes == 0:
+                await _budget_step(_refund, *charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
     headers = {
@@ -1156,6 +1161,8 @@ async def synthesise(req: SynthesiseRequest):
                 if len(pcm) > MAX_PCM_BYTES:
                     raise ApiError(502, f"xAI returned more than {MAX_PCM_BYTES // (SAMPLE_RATE * 2)} s of audio")
         except httpx.HTTPError as exc:
+            if len(pcm) < 2:  # not one sample: as for a 200 with no audio, below
+                await _budget_step(_refund, *charged)
             raise _transport_error(exc) from None
         finally:
             await upstream.aclose()
@@ -1163,7 +1170,7 @@ async def synthesise(req: SynthesiseRequest):
         pcm = pcm[:-1]
     if not pcm:
         # 200 with no samples: xAI rendered nothing, so the characters charged before the call are given back.
-        _refund(*charged)
+        await _budget_step(_refund, *charged)
         raise ApiError(502, "xAI returned no audio")
     name = f"{uuid.uuid4().hex}.wav"
     await asyncio.to_thread(_store_wav, name, bytes(pcm))
