@@ -1086,7 +1086,7 @@ def _shell_commands(script: str) -> list[list[str]]:
     commands: list[list[str]] = []
     current: list[str] = []
     for tok in lex:
-        if set(tok) <= set(";&|"):
+        if tok and set(tok) <= set(";&|"):  # an empty word (`""`) is an argument, not a separator
             if current:
                 commands.append(current)
                 current = []
@@ -1153,6 +1153,12 @@ def test_the_shell_scan_ends_a_line_only_at_a_real_comment() -> None:
     # What a comment says is not run.
     assert _shell_commands("true # && useradd echo") == [["true"]]
     assert _shell_commands("true;# it's off\nnext") == [["true"], ["next"]]
+
+
+def test_the_shell_scan_keeps_an_empty_quoted_argument() -> None:
+    assert _shell_commands("cmd \"\" arg && next ''") == [["cmd", "", "arg"], ["next", ""]]
+    # useradd's comment left empty: the user name after it still belongs to the same command.
+    assert _run_creates_user('RUN useradd --uid 1000 -c "" echo', IMAGE_USER)
 
 
 def test_no_engine_image_runs_as_root() -> None:
