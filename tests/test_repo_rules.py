@@ -921,11 +921,23 @@ HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "snapshot_downloa
 WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 
+#: A continuation: a backslash that ends its line (Docker allows blanks after it), with the whitespace around it.
+_CONTINUATION = re.compile(r"(?P<before>[ \t]*)(?<!\\)\\[ \t]*\n(?P<after>[ \t]*)")
+
+
 def _instructions(dockerfile: str) -> list[str]:
-    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    # Docker drops a `#` line even inside a continued instruction. Joining first would paste that text into the RUN.
-    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
-    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
+    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped.
+
+    A word split by a continuation is joined with nothing between, as Docker does; whitespace on either side of the
+    break becomes one space."""
+    # Docker drops a `#` line, and a blank one, even inside a continued instruction. Joining first would paste a
+    # comment's text into the RUN, or end the instruction at the blank line.
+    lines = [
+        line
+        for line in dockerfile.replace("\r\n", "\n").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    joined = _CONTINUATION.sub(lambda m: " " if m["before"] or m["after"] else "", "\n".join(lines))
     return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
@@ -936,6 +948,19 @@ def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
 def test_instructions_drop_a_comment_inside_a_continued_instruction() -> None:
     dockerfile = "RUN apt-get install a \\\n  # note\n  b\nUSER echo\n"
     assert _instructions(dockerfile) == ["RUN apt-get install a b", "USER echo"]
+
+
+def test_instructions_join_a_word_split_by_a_continuation_without_a_space() -> None:
+    assert _instructions("FROM python:3.13\\\n-slim\nUSER echo\n") == ["FROM python:3.13-slim", "USER echo"]
+    assert _instructions("RUN a\\\n  && b\n") == ["RUN a && b"]
+
+
+def test_instructions_continue_where_docker_does() -> None:
+    # Blanks may follow the backslash, and a blank line inside a continued instruction is skipped (BuildKit warns).
+    assert _instructions("RUN a \\ \n  b\nUSER echo\n") == ["RUN a b", "USER echo"]
+    assert _instructions("RUN a \\\n\n  b\nUSER echo\n") == ["RUN a b", "USER echo"]
+    # An escaped backslash at the end of a line continues nothing.
+    assert _instructions("RUN echo a\\\\\nUSER echo\n") == ["RUN echo a\\\\", "USER echo"]
 
 
 def _is_home_env(instruction: str) -> bool:

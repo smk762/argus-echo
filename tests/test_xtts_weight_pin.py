@@ -9,15 +9,11 @@ import re
 from contextlib import redirect_stderr
 from pathlib import Path
 
+from test_repo_rules import _instructions
+
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "engines"
 WEIGHTS = ("config.json", "model.pth", "vocab.json", "speakers_xtts.pth")
-
-
-def _instructions(dockerfile: str) -> list[str]:
-    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
-    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
-    return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
 def _bake_checks_weights(run: str) -> bool:
