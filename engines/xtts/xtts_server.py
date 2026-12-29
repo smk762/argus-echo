@@ -3056,7 +3056,7 @@ async def import_clone(
         return JSONResponse(status_code=409, content={"error": str(exc)})
     except FileNotFoundError as exc:  # another consumer's clone
         return JSONResponse(status_code=404, content={"error": str(exc)})
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:  # OverflowError: zipfile, a member offset of 2**63 or more
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
         request_id = uuid.uuid4().hex[:12]

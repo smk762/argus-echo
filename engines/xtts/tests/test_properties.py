@@ -259,6 +259,17 @@ def _rewritten(archive: bytes, field: str, value: int) -> bytes:
     return _set_field(archive, _directory_entries(archive)[0], field, value)
 
 
+def _far_member(archive: bytes) -> bytes:
+    """A one-member *archive* whose zip64 field puts the member at offset 2**63, past what a seek can take."""
+    directory, end = archive.index(b"PK\x01\x02"), archive.rindex(b"PK\x05\x06")
+    entry, tail = bytearray(archive[directory:end]), bytearray(archive[end:])
+    entry[30:32] = struct.pack("<H", 12)  # the extra field's length
+    entry[42:46] = b"\xff" * 4  # the offset is in the zip64 field
+    entry += struct.pack("<HHQ", 1, 8, 2**63)
+    tail[12:16] = struct.pack("<I", len(entry))
+    return archive[:directory] + bytes(entry) + bytes(tail)
+
+
 @st.composite
 def archives(draw):
     """A clone archive, sound or not: duplicate and nested names, extra entries, any meta.json and prompt, then
@@ -326,6 +337,7 @@ UNREADABLE = {
     "corrupt lzma stream": _rewritten(SOUND, "method", zipfile.ZIP_LZMA),
     "truncated member": _rewritten(_deflated({"prompt.safetensors": VALID_PROMPT}), "compressed", 100),
     "zip version this build can't read": _rewritten(SOUND, "version", 0xFFFF),
+    "member offset too large to seek to": _far_member(SOUND),
 }
 
 
