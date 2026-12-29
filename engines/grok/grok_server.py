@@ -105,38 +105,21 @@ logger = structlog.get_logger()
 suite_settings.apply()
 
 
-def _env_float(name: str, default: float) -> float:
-    """The setting *name* as a finite float, read as ``suite_settings.get_int`` reads an int: *default* when it is
-    unset or blank (``GROK_TIMEOUT_S=`` in an env file), and *default* with a warning naming the variable (never the
-    value) when it is not a finite number, instead of crashing the import."""
-    raw = suite_settings.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if not math.isfinite(value):
-        logger.warning("setting_not_a_number", setting=name, default=default)
-        return default
-    return value
-
-
 API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
 DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
 MAX_CHARS = suite_settings.get_int("GROK_MAX_CHARS", 5000)
 DAILY_CHARS = max(0, suite_settings.get_int("GROK_DAILY_CHARS", 250_000))  # 0: no limit
-TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
-KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
+TIMEOUT_S = suite_settings.get_float("GROK_TIMEOUT_S", 120)
+KEEPALIVE_S = suite_settings.get_float("GROK_KEEPALIVE_S", 300)
 CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
-QUEUE_TIMEOUT_S = _env_float("GROK_QUEUE_TIMEOUT_S", 30)
+QUEUE_TIMEOUT_S = suite_settings.get_float("GROK_QUEUE_TIMEOUT_S", 30)
 TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
 STREAM_LATENCY = min(2, max(0, suite_settings.get_int("GROK_STREAM_LATENCY", 1)))  # in xAI's range, 0-2
-VOICES_TTL_S = _env_float("GROK_VOICES_TTL_S", 3600)
-MAX_CLIP_BYTES = int(_env_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
+VOICES_TTL_S = suite_settings.get_float("GROK_VOICES_TTL_S", 3600)
+MAX_CLIP_BYTES = int(suite_settings.get_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
 DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"))).resolve()
 PUBLIC_URL = os.getenv("GROK_PUBLIC_URL", "http://localhost:8145").strip().rstrip("/")
-MEDIA_TTL_S = _env_float("GROK_MEDIA_TTL_S", 86400)
+MEDIA_TTL_S = suite_settings.get_float("GROK_MEDIA_TTL_S", 86400)
 MEDIA_MAX_FILES = suite_settings.get_int("GROK_MEDIA_MAX_FILES", 500)
 if MEDIA_TTL_S <= 0 and MEDIA_MAX_FILES <= 0:
     # Nothing would ever delete a WAV, so any caller who may synthesise could fill the volume, and a full volume stops
@@ -151,7 +134,7 @@ ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 CAPABILITIES = ["tts"]
 SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing is resampled
 # /synthesise holds the whole reply in memory to write a WAV: bound it (int16 mono), as CONCURRENCY multiplies it.
-MAX_PCM_BYTES = int(_env_float("GROK_MAX_AUDIO_S", 1800) * SAMPLE_RATE * 2)
+MAX_PCM_BYTES = int(suite_settings.get_float("GROK_MAX_AUDIO_S", 1800) * SAMPLE_RATE * 2)
 SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range, and the tts contract's
 STREAM_LATENCY_MIN, STREAM_LATENCY_MAX = 0, 2  # xAI's range: 0 best quality, 2 fastest first audio
 CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)

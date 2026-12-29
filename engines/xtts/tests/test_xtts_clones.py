@@ -250,7 +250,7 @@ def test_delete_and_download_reject_unsafe_companion_id(client, monkeypatch, cid
 
 def test_slug_id_always_yields_a_valid_companion_id():
     for raw in ("Naïve Voice!", "../../etc", "x" * 200, "日本語", ""):
-        assert xs._COMPANION_ID_RE.fullmatch(xs._slug_id(raw)), raw
+        assert xs._COMPANION_ID_RE.fullmatch(xs.slug_id(raw)), raw
 
 
 # ── 54d31d335a: a partial S3 delete is not reported as deleted ────────────────

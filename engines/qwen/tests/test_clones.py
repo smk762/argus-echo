@@ -723,7 +723,7 @@ class DownloadDeleteTests(_Base):
         self.assertIn('filename="alice.zip"', r.headers["content-disposition"])
         zf = zipfile.ZipFile(io.BytesIO(r.content))
         self.assertEqual(sorted(zf.namelist()), ["meta.json", "prompt.safetensors"])
-        meta = tts_server._safetensors_metadata(zf.read("prompt.safetensors"))
+        meta = tts_server.safetensors_metadata(zf.read("prompt.safetensors"))
         self.assertEqual(
             meta,
             {

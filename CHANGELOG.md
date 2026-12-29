@@ -4,6 +4,11 @@
 
 ### Changed
 
+- argus-cortex 0.27. The engines use its `get_float`, `UnreadyHealth`, `safetensors_metadata`, `read_member`, `slug_id`,
+  `time_stretch` and S3 helpers in place of their own copies (#401). What clients see is the same, except the wording of
+  three `422` errors from `/clones/import`: an oversized archive member is now "larger than N bytes", one that isn't
+  stored or deflated "uses an unsupported zip compression method", and a corrupt or encrypted one says "cannot read ...
+  from archive".
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
 - `migrate_clones.py` (Miso, XTTS, Qwen) prints both dates, and the file it takes as the clone, for each clone stored in
   both formats. `--dry-run` does too.

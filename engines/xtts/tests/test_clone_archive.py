@@ -94,7 +94,7 @@ def test_download_carries_prompt_safetensors_and_meta(env):
     zf = zipfile.ZipFile(io.BytesIO(r.content))
     assert sorted(zf.namelist()) == ["meta.json", "prompt.safetensors"]
     data = zf.read("prompt.safetensors")
-    assert xs._safetensors_metadata(data) == {"format": "xtts-clone", "format_version": "1", "engine": "xtts"}
+    assert xs.safetensors_metadata(data) == {"format": "xtts-clone", "format_version": "1", "engine": "xtts"}
 
 
 def test_download_propagates_non_404_s3_errors_on_meta(env):

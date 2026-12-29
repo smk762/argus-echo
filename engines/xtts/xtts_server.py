@@ -97,12 +97,14 @@ import structlog
 from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
 from argus_cortex.net import is_loopback_host
 from argus_cortex.gpu import aregistered, coordinator_from_env
-from argus_cortex.fs import PathRefused, safe_join
+from argus_cortex.fs import PathRefused, safe_join, slug_id
 # sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
 # idle unload) is not hashed again.
 from argus_cortex.hashing import sha256_cached as _sha256
-from argus_cortex.server import BodyCap
+from argus_cortex.limits import read_member, safetensors_metadata
+from argus_cortex.server import BodyCap, UnreadyHealth
 from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex.store import is_s3_not_found, s3_public_url
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
@@ -1084,8 +1086,7 @@ def _s3_public_url() -> str:
     """The public base of returned URLs: S3_PUBLIC_URL, or the endpoint and bucket the objects went to (path-style)
     when it is unset or empty. It used to default to http://localhost:9000/voice whatever those two were, and to
     nothing under compose, so the URLs resolved to no stored object."""
-    explicit = S3_PUBLIC_URL.strip().rstrip("/")
-    return explicit or f"{S3_ENDPOINT_URL.strip().rstrip('/')}/{S3_BUCKET_NAME.strip()}"
+    return s3_public_url(S3_PUBLIC_URL, S3_ENDPOINT_URL, S3_BUCKET_NAME)
 
 
 def _get_s3_client():
@@ -1115,8 +1116,7 @@ def _s3_object_exists(key: str) -> bool:
     try:
         _get_s3_client().head_object(Bucket=S3_BUCKET_NAME, Key=key)
     except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code", ""))
-        if code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             return False
         raise
     return True
@@ -1162,10 +1162,7 @@ def _clone_stored(clone_key: str) -> bool:
 
 def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
     """Raise ``CloneNotMigratedError`` if a clone whose prompt could not be read is still an older version's pickle."""
-    response = getattr(exc, "response", None)
-    error = response.get("Error") if isinstance(response, dict) else None
-    code = str(error.get("Code", "")) if isinstance(error, dict) else ""
-    if code in ("404", "NoSuchKey", "NotFound") and _s3_object_exists(clone_id):
+    if is_s3_not_found(exc) and _s3_object_exists(clone_id):
         logger.error("clone_not_migrated", clone_id=clone_id)
         raise CloneNotMigratedError(clone_id) from exc
 
@@ -1188,7 +1185,7 @@ def _get_clone_latents(clone_id: str):
         error_code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
         _refuse_unmigrated(clone_id, exc)
         logger.error("clone_latent_s3_error", clone_id=clone_id, error_code=error_code)
-        if error_code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             raise ValueError(f"Voice clone not found: {clone_id}") from exc
         raise
     try:
@@ -2312,7 +2309,7 @@ def _read_s3_bytes(key: str) -> bytes | None:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
     except ClientError as exc:
-        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             return None
         raise
     return buf.getvalue()
@@ -2365,7 +2362,7 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
     except ClientError as exc:
-        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             return False
         raise  # S3 failing is not "no owner": the route answers 500
     try:
@@ -2751,32 +2748,13 @@ def _prompt_to_safetensors(prompt: dict) -> bytes:
     return save(arrays, metadata=metadata)
 
 
-def _safetensors_metadata(data: bytes) -> dict:
-    """The ``__metadata__`` string map from a safetensors header, read as JSON (no tensors)."""
-    if len(data) < 8:
-        raise ValueError("prompt.safetensors is truncated")
-    header_len = int.from_bytes(data[:8], "little")
-    if header_len > len(data) - 8:
-        raise ValueError("prompt.safetensors has a malformed header")
-    try:
-        header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(f"prompt.safetensors has a malformed header: {exc}") from exc
-    if not isinstance(header, dict):
-        raise ValueError("prompt.safetensors has a malformed header")
-    metadata = header.get("__metadata__") or {}
-    if not (isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values())):
-        raise ValueError("prompt.safetensors metadata must map names to strings")
-    return metadata
-
-
 def _prompt_from_safetensors(data: bytes) -> dict:
     """Parse and validate a prompt.safetensors, uploaded or stored, into latents. Only safetensors' own parser touches the
     bytes (into numpy arrays): no pickle, no torch.load. Raises ``ValueError``."""
     import numpy as np
     from safetensors.numpy import load
 
-    metadata = _safetensors_metadata(data)
+    metadata = safetensors_metadata(data, what="prompt.safetensors")
     engine = metadata.get("engine")
     if engine is not None and engine.strip().lower() != "xtts":
         raise ValueError(f"prompt.safetensors is a {engine[:32]!r} clone, not an XTTS one")
@@ -2831,7 +2809,7 @@ def _build_clone_zip(companion_id: str) -> bytes:
     try:
         client.download_fileobj(S3_BUCKET_NAME, meta_key, meta_buf)
     except ClientError as exc:
-        if str(exc.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             have_meta = False
         else:
             raise
@@ -2944,15 +2922,6 @@ async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_
     return {"status": "deleted", "companion_id": companion_id, "objects": objects}
 
 
-def _slug_id(value: str) -> str:
-    """A valid companion id (``_COMPANION_ID_RE``) from free text."""
-    s = (value or "").strip().lower()
-    out = "".join(ch if ch.isascii() and ch.isalnum() else "-" for ch in s).strip("-")
-    while "--" in out:
-        out = out.replace("--", "-")
-    return out[:64].strip("-") or f"imported-{int(time.time())}"
-
-
 _MAX_PROMPT_BYTES = 64 * 1024 * 1024
 _MAX_META_BYTES = 64 * 1024
 _MAX_ARCHIVE_ENTRIES = 16
@@ -2962,33 +2931,6 @@ _MAX_ARCHIVE_BYTES = _MAX_PROMPT_BYTES + 1024 * 1024
 
 class CloneExistsError(Exception):
     """The import's target companion_id already has a clone (and replace was not set)."""
-
-
-def _read_member(z, name: str, limit: int) -> bytes:
-    """Read one archive member, refusing it past ``limit`` bytes by its declared
-    size and by what decompression actually yields (a header can lie)."""
-    import zipfile
-
-    info = z.getinfo(name)
-    if info.file_size > limit:
-        raise ValueError(f"{name} is unexpectedly large")
-    # zipfile reads a deflated member only as far as it is asked to (limit + 1 below), but it can't bound reading a
-    # bzip2, LZMA or zstd one, so the cap would not hold for those. This engine's own archives are deflated.
-    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-        raise ValueError(
-            f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
-            "(only stored and deflated members are read)"
-        )
-    try:
-        with z.open(name) as f:
-            data = f.read(limit + 1)
-    except Exception as exc:
-        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
-        # CRC, an encrypted member, a corrupt or truncated stream.
-        raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
-    if len(data) > limit:
-        raise ValueError(f"{name} is unexpectedly large")
-    return data
 
 
 def _import_clone(
@@ -3029,12 +2971,12 @@ def _import_clone(
             )
         raise ValueError(f"Archive does not contain {_ARCHIVE_PROMPT}")
 
-    prompt = _prompt_from_safetensors(_read_member(z, prompt_name, _MAX_PROMPT_BYTES))
+    prompt = _prompt_from_safetensors(read_member(z, prompt_name, _MAX_PROMPT_BYTES))
 
     src_meta: dict = {}
     meta_name = next((n for n in names if n.rsplit("/", 1)[-1] == "meta.json"), None)
     if meta_name:
-        meta_raw = _read_member(z, meta_name, _MAX_META_BYTES)  # oversized: ValueError → 422
+        meta_raw = read_member(z, meta_name, _MAX_META_BYTES)  # oversized: ValueError → 422
         try:
             src_meta = json.loads(meta_raw.decode("utf-8"))
         except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
@@ -3054,8 +2996,8 @@ def _import_clone(
     num_clips = _number(src_meta.get("num_clips"), 1000)
 
     companion_id = _text(companion_override) or _text(src_meta.get("companion_id"))
-    companion_id = _slug_id(companion_id or _text(name_override) or _text(src_meta.get("name")) or "imported-voice")
-    if not _COMPANION_ID_RE.fullmatch(companion_id):  # _slug_id guarantees it; belt and braces
+    companion_id = slug_id(companion_id or _text(name_override) or _text(src_meta.get("name")) or "imported-voice")
+    if not _COMPANION_ID_RE.fullmatch(companion_id):  # slug_id guarantees it; belt and braces
         raise ValueError(_COMPANION_ID_ERROR)
 
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
@@ -3114,7 +3056,7 @@ async def import_clone(
         return JSONResponse(status_code=409, content={"error": str(exc)})
     except FileNotFoundError as exc:  # another consumer's clone
         return JSONResponse(status_code=404, content={"error": str(exc)})
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:  # OverflowError: zipfile, a member offset of 2**63 or more
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
         request_id = uuid.uuid4().hex[:12]
@@ -3196,27 +3138,10 @@ async def _model_check() -> DependencyCheck:
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
-class _UnreadyHealth:
-    """Answers ``GET /health`` with the engine's own ``503`` while it cannot serve (``_health_unready``); every
-    other request, and ``/health`` while it serves, goes on to the app. Pure ASGI, so streams are not buffered."""
-
-    def __init__(self, app) -> None:
-        self.app = app
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/health":
-            body = await _health_unready()
-            if body is not None:
-                response = JSONResponse(body, status_code=503, headers={"Cache-Control": "no-store"})
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
-
-
 # GET /health is argus-cortex's ServiceHealth (service, version, status, started_at, capabilities, checks, build,
 # peer) with ResidentHealth's fields and the engine's own beside it. No readiness=: the 503s stay the ones above,
 # which argus-proof and the container healthcheck read. The check only reads state, so it is not cached.
-app.add_middleware(_UnreadyHealth)
+app.add_middleware(UnreadyHealth, check=_health_unready)
 install_health(
     app,
     service="argus-echo",
