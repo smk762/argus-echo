@@ -21,6 +21,23 @@ RENAMED = {
     "ARGUS_ECHO_REQUIRE_CONSENT": "ECHO_REQUIRE_CONSENT",
     "ARGUS_ECHO_GROK_SYNTHESIS_INSECURE": "GROK_SYNTHESIS_INSECURE",
 }
+# Whisper's settings had two old names: WHISPER_* in .env, and STT_* in the container, where compose put them.
+WHISPER = {
+    name: old for name, old in ((s.name, s.aliases[0]) for s in SETTINGS if s.aliases) if old not in RENAMED.values()
+}
+# Read by whisper's server only: compose has never passed them, so .env.example doesn't list them.
+WHISPER_ENGINE_ONLY = {
+    f"ARGUS_ECHO_WHISPER_{name}"
+    for name in (
+        "COMPUTE_TYPE",
+        "CONCURRENCY",
+        "MAX_DECODES",
+        "STREAM_MIN_SILENCE_MS",
+        "STREAM_MAX_UTTERANCE_S",
+        "STREAM_PARTIAL_S",
+        "VAD_THRESHOLD",
+    )
+}
 # Read by the docker compose command or compose.suite.yaml, or only by a server started by hand.
 NOT_IN_COMPOSE = {
     "COMPOSE_FILE",
@@ -83,7 +100,7 @@ def test_env_example_is_the_one_the_settings_render() -> None:
 
 
 def test_every_host_variable_of_compose_is_declared() -> None:
-    assert set(COMPOSE) - set(BY_NAME) - set(RENAMED.values()) == PEER_URLS
+    assert set(COMPOSE) - set(BY_NAME) - set(RENAMED.values()) - set(WHISPER.values()) == PEER_URLS
     assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
 
 
@@ -91,10 +108,17 @@ def _mismatched_compose_defaults(
     settings: tuple[Setting, ...],
     compose: dict[str, set[str | None]],
 ) -> dict[str, tuple[str, set[str | None] | None]]:
+    def used(setting: Setting) -> set[str | None] | None:
+        # A renamed one falls back to its old name, which carries the default: ${NEW:-${OLD:-default}}.
+        for old in setting.aliases:
+            if compose.get(setting.name) == {f"${{{old}:-{setting.default}}}"}:
+                return compose.get(old)
+        return compose.get(setting.name)
+
     return {
-        setting.name: (setting.default, compose.get(setting.name))
+        setting.name: (setting.default, used(setting))
         for setting in settings
-        if setting.default is not None and compose.get(setting.name) != {setting.default}
+        if setting.default is not None and used(setting) != {setting.default}
     }
 
 
@@ -132,14 +156,24 @@ def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
 
 
 def test_the_renamed_settings_keep_their_old_names() -> None:
-    assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {new: (old,) for new, old in RENAMED.items()}
+    assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {
+        new: (old,) for new, old in (RENAMED | WHISPER).items()
+    }
+    assert WHISPER and all(new == f"ARGUS_ECHO_{old}" for new, old in WHISPER.items())
 
 
 @pytest.mark.parametrize("path", DECLARED, ids=lambda path: path.parent.name)
 def test_an_engines_own_copy_matches(path: Path) -> None:
     # Engines don't share code, so each declares what it reads: a name, alias or default changed in one must reach all.
     for setting in _load(path):
+        if setting.name in WHISPER_ENGINE_ONLY:
+            assert setting.name not in BY_NAME
+            continue
         ours = BY_NAME[setting.name]
+        if setting.name in WHISPER:
+            stt = WHISPER[setting.name].replace("WHISPER_", "STT_", 1)
+            assert (setting.aliases, setting.default) == ((stt,), ours.default), setting
+            continue
         assert (setting.aliases, setting.default, setting.secret) == (ours.aliases, ours.default, ours.secret), setting
 
 
@@ -151,7 +185,7 @@ def test_every_engine_declares_its_access_settings() -> None:
         "xtts": caller | clone,
         "qwen": caller | clone,
         "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"},
-        "whisper": caller,
+        "whisper": caller | set(WHISPER) | WHISPER_ENGINE_ONLY,
         "wyoming": caller,
     }
 
@@ -165,6 +199,24 @@ def test_compose_hands_every_engine_an_access_setting_under_both_names() -> None
         passed = len(re.findall(rf"^      {new}:(?:\s+#.*)?$", compose, re.M))
         mirrored = len(re.findall(rf"^      {old}: \$\{{{new}:-\$\{{{old}:-\}}\}}", compose, re.M))
         assert passed == mirrored > 0, new
+
+
+def test_compose_hands_whisper_each_setting_under_both_names() -> None:
+    # As above: an older image would drop a tighter cap, format list or redirect limit without a word.
+    compose = (ROOT / "compose.yaml").read_text()
+    for new, old in WHISPER.items():
+        value = re.escape(f"${{{new}:-${{{old}:-{BY_NAME[new].default}}}}}")
+        stt = old.replace("WHISPER_", "STT_", 1)
+        for name in (new, stt):
+            assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
+
+
+def test_whispers_server_reads_no_renamed_setting_by_its_name() -> None:
+    server = (ROOT / "engines" / "whisper" / "stt_server.py").read_text()
+    names = {n for s in _load(ROOT / "engines" / "whisper" / "declared.py") for n in (s.name, *s.aliases)}
+    assert not {name for name in names if f'"{name}"' in server}
+    dockerfile = (ROOT / "engines" / "whisper" / "Dockerfile").read_text()
+    assert not {name for name in names if re.search(rf"^(?:ENV|ARG) {name}=", dockerfile, re.M)}
 
 
 def test_no_engine_reads_an_access_setting_past_its_declaration() -> None:
