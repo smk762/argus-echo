@@ -6,6 +6,7 @@ import json
 
 import migrate_clones
 import pytest
+import safetensors.numpy
 import torch
 import xtts_server as xs
 from botocore.exceptions import ClientError
@@ -217,6 +218,27 @@ def test_an_unloadable_prompt_object_is_rebuilt_from_the_pickle(s3):
     assert KEY not in s3.objects
     prompt = xs._load_clone_for(KEY, "argus-mask")
     assert torch.equal(prompt["gpt_cond_latent"], GPT) and torch.equal(prompt["speaker_embedding"], SPK)
+
+
+@pytest.mark.parametrize("fails", ["the server", "the parser"])
+def test_a_failure_that_is_not_the_files_leaves_both(s3, monkeypatch, capsys, fails):
+    # The stored clone is good and the newer of the two: taking it for corrupt would replace it with the old pickle.
+    target = "voice_clones/old/prompt.safetensors"
+    s3.put_object(None, target, xs._prompt_to_safetensors({"gpt_cond_latent": GPT * 0.5, "speaker_embedding": SPK}))
+    before = dict(s3.objects)
+    owner, name = (xs, "_prompt_from_safetensors") if fails == "the server" else (safetensors.numpy, "load")
+    real, calls = getattr(owner, name), []
+
+    def fails_once(data):  # as when memory is short for a moment
+        calls.append(data)
+        if len(calls) == 1:
+            raise MemoryError("out of memory")
+        return real(data)
+
+    monkeypatch.setattr(owner, name, fails_once)
+    assert migrate_clones.main([TRUSTED]) == 1
+    assert "out of memory" in capsys.readouterr().err
+    assert s3.objects == before
 
 
 def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(s3, capsys):

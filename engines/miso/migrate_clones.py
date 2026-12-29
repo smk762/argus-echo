@@ -76,10 +76,13 @@ def load_pickle(data: bytes) -> dict:
 def pick(key: str, target: str, stored: bytes) -> tuple[bool, bool, str]:
     """Which of a clone's two files is the clone: ``(whether it is the pickle, whether the server can read
     prompt.safetensors, what to tell the operator)``. It is the one written last, unless the server can't read
-    prompt.safetensors, which is then made again from the pickle. Raises when the two have the same date."""
+    prompt.safetensors, which is then made again from the pickle. Raises when the two have the same date, or when
+    reading prompt.safetensors failed for a reason that is not the file's (no memory, a missing package)."""
     try:
         server._prompt_from_safetensors(stored)
-    except Exception:
+    except ValueError as exc:  # what the server raises for a file it can't use
+        if isinstance(exc.__cause__, MemoryError):  # it wraps whatever the parser raised
+            raise
         return True, False, "; prompt.safetensors was there but can't be read, so the pickle is the clone"
     pickled, saved = modified(key), modified(target)
     if pickled == saved:

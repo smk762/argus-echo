@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import safetensors.torch
 import torch
 
 import migrate_clones
@@ -38,6 +39,18 @@ def _pickled(obj) -> bytes:
     buf = io.BytesIO()
     torch.save(obj, buf)
     return buf.getvalue()
+
+
+def _fails_once(exc: Exception, real):
+    calls = []
+
+    def fake(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise exc
+        return real(*args, **kwargs)
+
+    return fake
 
 
 class MigrateTest(unittest.TestCase):
@@ -180,6 +193,27 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(srv._load_clone("voice_clones/old/prompt.pt")["ref_text"], "old words")
         self.assertNotIn("voice_clones/old/prompt.pt", self.keys())
+
+    def test_a_failure_that_is_not_the_files_leaves_both(self):
+        # The stored clone is good and the newer of the two: taking it for corrupt would replace it with the old pickle.
+        newer = srv._prompt_to_safetensors({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0})
+        self.storage.put("voice_clones/old/prompt.safetensors", newer)
+        os.utime(self.storage._path("voice_clones/old/prompt.pt"), (1, 1))
+        real_read, real_load = srv._prompt_from_safetensors, safetensors.torch.load
+        for owner, name, real in (
+            (srv, "_prompt_from_safetensors", real_read),
+            (safetensors.torch, "load", real_load),
+        ):
+            # Only the first read fails, as when memory is short for a moment.
+            with (
+                self.subTest(fails=name),
+                mock.patch.object(owner, name, side_effect=_fails_once(MemoryError("out of memory"), real)),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+            self.assertIn("out of memory", err.getvalue())
+            self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
+            self.assertEqual(self.storage.get("voice_clones/old/prompt.pt"), self.old)
 
     def test_two_files_with_the_same_date_are_both_left(self):
         # A copy or a restore can give both one date. Picking either could delete the clone.

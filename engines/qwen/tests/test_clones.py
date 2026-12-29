@@ -31,6 +31,7 @@ except ImportError:
 
 import migrate_clones  # noqa: E402
 import numpy as np  # noqa: E402
+import safetensors.numpy  # noqa: E402
 import soundfile as sf  # noqa: E402
 import tts_server  # noqa: E402
 from argus_cortex import ModelState  # noqa: E402
@@ -547,6 +548,28 @@ class MigrateTests(_Base):
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
         self.assertNotIn(self.KEY, self.s3.objects)
+
+    def test_a_failure_that_is_not_the_files_leaves_both(self):
+        # The stored clone is good and the newer of the two: taking it for corrupt would replace it with the old pickle.
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        before = dict(self.s3.objects)
+        for owner, name in ((tts_server, "_prompt_from_safetensors"), (safetensors.numpy, "load")):
+            real, calls = getattr(owner, name), []
+
+            def fails_once(data, real=real, calls=calls):  # as when memory is short for a moment
+                calls.append(data)
+                if len(calls) == 1:
+                    raise MemoryError("out of memory")
+                return real(data)
+
+            with (
+                self.subTest(fails=name),
+                mock.patch.object(owner, name, fails_once),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+            self.assertIn("out of memory", err.getvalue())
+            self.assertEqual(self.s3.objects, before)
 
     def test_a_copy_that_does_not_read_back_is_not_left_for_the_next_run(self):
         # Nor is the older clone it replaced: put back, it would be the newer file, and win over the pickle.
