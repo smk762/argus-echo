@@ -768,6 +768,44 @@ def test_the_key_is_never_logged_or_returned(xai, client, capsys):
     assert KEY not in json.dumps(logs, default=str) + "".join(answers) + out.out + out.err
 
 
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream", "/speakers", "/clone-voice", "/clones/abcdefgh"])
+def test_the_key_never_crosses_plain_http(xai, client, monkeypatch, path):
+    def call():
+        if path == "/speakers":
+            return client.get(path)
+        if path == "/clone-voice":
+            return client.post(path, files={"audio": ("a.wav", b"clip")}, data={"companion_id": "bob"})
+        if path.startswith("/clones/"):
+            return client.delete(path)
+        return client.post(path, json={"text": "hi"})
+
+    monkeypatch.setattr(gs, "API_BASE", "http://xai-proxy:8080/v1")
+    r = call()
+    assert xai.seen == []  # nothing was sent, so neither was the key
+    if path != "/speakers":  # which falls back to the built-in list
+        assert r.status_code == 503 and "plain http to xai-proxy:8080" in r.text
+    assert KEY not in r.text
+
+
+def test_health_says_the_key_would_cross_plain_http(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "API_BASE", "http://xai-proxy:8080/v1")
+    body = client.get("/health").json()
+    assert (body["status"], body["model_state"]) == ("degraded", "error")
+    assert "plain http to xai-proxy:8080" in body["error"] and KEY not in json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    ("base", "allowed"),
+    [("http://127.0.0.1:8080/v1", ""), ("http://xai-proxy:8080/v1", "xai-proxy:8080"), ("https://xai-proxy/v1", "")],
+)
+def test_the_key_goes_to_https_loopback_or_a_listed_host(xai, client, monkeypatch, base, allowed):
+    monkeypatch.setattr(gs, "API_BASE", base)
+    monkeypatch.setenv("ARGUS_PLAIN_HTTP_KEY_HOSTS", allowed)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise/stream", json={"text": "hi"}).status_code == 200
+    assert xai.seen[0].headers["authorization"] == f"Bearer {KEY}"
+
+
 # ── voices ──
 
 

@@ -24,7 +24,8 @@ xAI assigns a custom voice its own id (8 lowercase characters), so a clone's ``c
 /clone-voice answers with it, /clones lists it as both ``companion_id`` and ``voice_clone_id``, and a synthesis
 request passes it as ``voice_clone_id``. The ``companion_id`` sent to /clone-voice becomes the voice's name.
 
-The API key is sent only to GROK_API_BASE, in the Authorization header, and never logged or echoed: errors carry
+The API key is sent only to GROK_API_BASE, in the Authorization header, over https (plain http only to loopback or a
+host in ARGUS_PLAIN_HTTP_KEY_HOSTS; otherwise every call to xAI is a 503 that says so), and never logged or echoed: errors carry
 xAI's status and a truncated message body, never request headers.
 
 Env vars:
@@ -88,7 +89,7 @@ from argus_cortex import settings as suite_settings
 from argus_cortex.auth import check_bearer
 from argus_cortex.fs import PathRefused, safe_join, safe_name
 from argus_cortex.limits import TooLarge, read_upload
-from argus_cortex.net import is_loopback_host
+from argus_cortex.net import PLAIN_HTTP_KEY_HOSTS_VAR, is_loopback_host, plaintext_credential_host
 from argus_cortex.server import BodyCap
 from argus_cortex.service import DependencyCheck, install_health
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT, SYNTHESIS_INSECURE
@@ -263,16 +264,26 @@ class StreamAborted(RuntimeError):
     """A /synthesise/stream body that ended before the utterance was complete."""
 
 
-def _api_key() -> str:
-    key = os.environ.get("XAI_API_KEY", "").strip()
-    if not key:
-        raise ApiError(503, "XAI_API_KEY is not set on this engine: it is required to call Grok Voice")
-    return key
+def _plain_http_refusal() -> str | None:
+    """Why the key may not be sent to GROK_API_BASE (argus-cortex's rule: never in the clear off this machine, unless
+    the host is listed), or None when it may."""
+    if host := plaintext_credential_host(API_BASE):
+        return (
+            f"GROK_API_BASE is plain http to {host}, which would send XAI_API_KEY in the clear: use https, or add the "
+            f"host to {PLAIN_HTTP_KEY_HOSTS_VAR}"
+        )
+    return None
 
 
 def _auth() -> dict[str, str]:
-    """The Authorization header, read per request so a new key needs no restart. 503 when unset."""
-    return {"Authorization": f"Bearer {_api_key()}"}
+    """The Authorization header for GROK_API_BASE, read per request so a new key needs no restart. 503 when the key is
+    unset or would cross the network in the clear."""
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if not key:
+        raise ApiError(503, "XAI_API_KEY is not set on this engine: it is required to call Grok Voice")
+    if refusal := _plain_http_refusal():
+        raise ApiError(503, refusal)
+    return {"Authorization": f"Bearer {key}"}
 
 
 _http: httpx.AsyncClient | None = None
@@ -1563,8 +1574,11 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
 # ── Health ────────────────────────────────────────────────────────────────────
 
 
-def _key_set() -> bool:
-    return bool(os.environ.get("XAI_API_KEY", "").strip())
+def _key_problem() -> str | None:
+    """Why this engine can't call xAI (``_auth`` would answer 503), or None."""
+    if not os.environ.get("XAI_API_KEY", "").strip():
+        return "XAI_API_KEY is not set"
+    return _plain_http_refusal()
 
 
 @functools.lru_cache(maxsize=1)
@@ -1582,7 +1596,7 @@ def _runtime() -> dict:
 
 
 def _health_fields() -> dict:
-    ready = _key_set()
+    problem = _key_problem()
     body = {
         "engine": "grok",
         "languages": sorted(v for v in LANGUAGES.values() if v != "auto"),
@@ -1592,7 +1606,7 @@ def _health_fields() -> dict:
         "hosted": True,
         "api_base": API_BASE,
         "default_voice": DEFAULT_VOICE,
-        "model_state": "cpu" if ready else "error",
+        "model_state": "error" if problem else "cpu",
         "daily_chars": {"limit": DAILY_CHARS or None, "used": _spent_today()},
         # Whether /synthesise and /synthesise/stream need a consumer's bearer token right now (they are 503 while
         # this is true and no token is configured).
@@ -1601,14 +1615,14 @@ def _health_fields() -> dict:
         "idle_s": round(time.time() - _last_used, 1) if _last_used and not _active else None,
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},
     }
-    if not ready:
-        body["error"] = "XAI_API_KEY is not set"
+    if problem:
+        body["error"] = problem
     return body
 
 
 async def _key_check() -> DependencyCheck:
-    ok = _key_set()
-    return DependencyCheck(ok=ok, detail=None if ok else "XAI_API_KEY is not set")
+    problem = _key_problem()
+    return DependencyCheck(ok=problem is None, detail=problem)
 
 
 install_health(
@@ -1622,5 +1636,5 @@ install_health(
     check_ttl_s=0,
 )
 
-if not _key_set():
-    logger.warning("xai_api_key_unset", hint="set XAI_API_KEY; every synthesis request answers 503 until then")
+if _startup_problem := _key_problem():
+    logger.warning("xai_api_key_unusable", hint=f"{_startup_problem}; every synthesis request answers 503 until then")

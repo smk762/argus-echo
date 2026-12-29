@@ -37,6 +37,9 @@
   A failed consent write left an owner record for a voice it had deleted.
 - Grok's `DELETE /clones/{voice_id}` can be retried when the consent record couldn't be cleared. The retry got `404`, and
   the consent record stayed. Neither route holds the records' lock while it waits for xAI.
+- Grok no longer sends `XAI_API_KEY` over plain `http://` to a `GROK_API_BASE` that is not loopback. Calls to xAI answer
+  `503` and `/health` is `degraded`. **Migration:** if you front xAI with a plain-http proxy, use https or name its
+  host in `ARGUS_PLAIN_HTTP_KEY_HOSTS` in the suite file.
 - Miso answers `500` when its clone storage can't be read. It answered `422`, "Voice clone not found", as if the voice
   were gone.
 - Miso, XTTS, Qwen and Grok close the connection after refusing a duplicate or malformed `Content-Length`.

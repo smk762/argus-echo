@@ -135,7 +135,9 @@ Grok keeps no `meta.json`: a named `consent_id` is stored in `GROK_DATA_DIR/cons
 
 The engine authenticates as the operator's xAI team with `XAI_API_KEY` (`Authorization: Bearer`). The key is read
 for each request (a new key applies on the next request, without a restart), sent only to `GROK_API_BASE`
-(redirects aren't followed), and never logged or returned in an answer. Every utterance spends your xAI credit,
+(redirects aren't followed), and never logged or returned in an answer. It never crosses plain `http://` to a host that
+is not loopback or in `ARGUS_PLAIN_HTTP_KEY_HOSTS` (compose doesn't pass that to Grok: set it in the suite file). With
+such a `GROK_API_BASE` every call that needs xAI answers `503`, and `/health` is `degraded` and says why. Every utterance spends your xAI credit,
 so three things bound who can spend it and how much:
 
 - **A consumer's token.** Unlike the GPU engines' synthesis routes, `POST /synthesise` and
@@ -175,7 +177,7 @@ an X or SuperGrok login are often refused by the TTS endpoint. The engine theref
 | Variable | Default | |
 | --- | --- | --- |
 | `XAI_API_KEY` | (none) | Required. Also read from the suite file |
-| `GROK_API_BASE` | `https://api.x.ai/v1` | |
+| `GROK_API_BASE` | `https://api.x.ai/v1` | Where the key is sent: https, unless the host is loopback or in `ARGUS_PLAIN_HTTP_KEY_HOSTS` |
 | `GROK_DEFAULT_VOICE` | `eve` | Voice when a request names none |
 | `GROK_MAX_CHARS` | `5000` | Longest `text`. Limits what one request can cost |
 | `GROK_DAILY_CHARS` | `250000` | Most characters sent to xAI per UTC day. One total for the engine, shared by every consumer (not per caller) and by every process that shares `GROK_DATA_DIR`; past it synthesis is `429` until midnight UTC. Stored there as `daily-chars/<YYYY-MM-DD>.json`, keyed by the UTC date, so a restart does not clear it. `0` means no limit |
