@@ -2219,7 +2219,15 @@ def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path,
 
 def _miso_locked_sync_pythons(dockerfile: str) -> list[str]:
     # Comment lines are not a live install: a dead `# uv sync --locked --python 3.12` must not satisfy the pin.
-    return re.findall(r"^(?!\s*#).*\buv sync --locked --python (\d+\.\d+)", dockerfile, flags=re.MULTILINE)
+    live = [line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")]
+    return re.findall(r"\buv sync --locked --python (\d+\.\d+)", "\n".join(live))
+
+
+def test_the_locked_sync_scan_reads_every_sync_on_a_line() -> None:
+    dockerfile = (
+        "# uv sync --locked --python 3.10\nRUN uv sync --locked --python 3.11 && uv sync --locked --python 3.12\n"
+    )
+    assert _miso_locked_sync_pythons(dockerfile) == ["3.11", "3.12"]
 
 
 def test_miso_names_one_python_everywhere() -> None:
