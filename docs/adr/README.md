@@ -21,6 +21,13 @@ Records 0001 to 0007 were backfilled by an agent from `CLAUDE.md`, `INVARIANTS.m
 is **proposed** until a person reads it against its sources and accepts it; accepting one changes its `status` here
 and in its front matter. Later records are written with the change that makes the decision.
 
+**Proposed** says nobody has signed the record off, not that its decision is waiting: `dev` already works as the
+proposed records below say. So 0008 is superseded although 0011 is still proposed. The engine follows 0011, which keeps
+0008's token requirement on Grok's synthesis and changes only the development opt-out.
+
+The date is the day the decision was made. The number only names the record, so read the order of decisions from the
+dates: 0013 is a day older than 0012, because both reached `dev` as 0012 and the older one was renumbered.
+
 | ADR | Title | Status | Date |
 |---|---|---|---|
 | [0001](0001-each-engine-is-its-own-server-environment-and-image.md) | Each engine is its own server, Python environment and image; engines never import `argus_echo` | proposed | 2026-11-17 |
