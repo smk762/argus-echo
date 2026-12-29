@@ -555,19 +555,19 @@ in memory and posts it to `/transcribe`.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), read directly by `open_audio` when 1 or 2 channels (averaged) at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz; or any audio (including a WAV or FLAC `open_audio` refuses, such as 12 kHz) that ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...; `none` accepts `open_audio` WAV/FLAC only), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), read directly by `open_audio` when 1 or 2 channels (averaged) at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz; or any audio (including a WAV or FLAC `open_audio` refuses, such as 12 kHz) that ffmpeg can demux with a format in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...; `none` accepts `open_audio` WAV/FLAC only), resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
-The upload is read through argus-cortex's `read_upload`, so the byte cap (`STT_MAX_UPLOAD_MB`, default 50) holds
-first. WAV and FLAC then go through `open_audio`, which checks channels, rate and duration (`STT_MAX_SECONDS`,
+The upload is read through argus-cortex's `read_upload`, so the byte cap (`ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB`, default 50) holds
+first. WAV and FLAC then go through `open_audio`, which checks channels, rate and duration (`ARGUS_ECHO_WHISPER_MAX_SECONDS`,
 default 600) before a sample is decoded; one `open_audio` refuses (a rate outside the list above, such as 12 kHz) goes
-to ffmpeg as well unless `STT_INPUT_FORMATS=none`. Other formats go through ffmpeg too, exactly as on `/transcriptions`
+to ffmpeg as well unless `ARGUS_ECHO_WHISPER_INPUT_FORMATS=none`. Other formats go through ffmpeg too, exactly as on `/transcriptions`
 (below):
-it reads only the audio (a pipe, or a private temp file for MP4/M4A), may use only a demuxer in `STT_INPUT_FORMATS`
-(`none`: WAV/FLAC only), and stops past `STT_MAX_SECONDS` (`413`). Undecodable audio is `400`. At most
-`STT_MAX_DECODES` requests (default 2, shared with `/transcriptions`) decode at once; the rest wait up to
-`STT_QUEUE_TIMEOUT_S`, then get `503`. Nothing is stored.
+it reads only the audio (a pipe, or a private temp file for MP4/M4A), may use only a demuxer in `ARGUS_ECHO_WHISPER_INPUT_FORMATS`
+(`none`: WAV/FLAC only), and stops past `ARGUS_ECHO_WHISPER_MAX_SECONDS` (`413`). Undecodable audio is `400`. At most
+`ARGUS_ECHO_WHISPER_MAX_DECODES` requests (default 2, shared with `/transcriptions`) decode at once; the rest wait up to
+`ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S`, then get `503`. Nothing is stored.
 
 ```json
 {
@@ -587,12 +587,12 @@ is empty for silence. Times are seconds from the start of the clip.
 
 | Status | When |
 | --- | --- |
-| `400` | Undecodable audio, or a format not in `STT_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
+| `400` | Undecodable audio, or a format not in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
 | `413` | Over the byte cap or the duration cap |
 | `422` | Unknown `language` |
-| `503` | Loading, out of GPU memory, or every transcription or decode slot busy for `STT_QUEUE_TIMEOUT_S` (default 30); with `Retry-After` |
+| `503` | Loading, out of GPU memory, or every transcription or decode slot busy for `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S` (default 30); with `Retry-After` |
 
-Transcriptions run one at a time (`STT_CONCURRENCY`); later requests queue for up to `STT_QUEUE_TIMEOUT_S`.
+Transcriptions run one at a time (`ARGUS_ECHO_WHISPER_CONCURRENCY`); later requests queue for up to `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S`.
 Whisper writes numbers as digits (`7.30`, `12%`): normalise both sides before scoring a transcript against a script.
 
 ### `POST /transcriptions`
@@ -617,36 +617,36 @@ Exactly one of `audio_url` and `audio_base64`: both is `422`, neither `400`.
 it says nothing about the transcript. No segments or word times: use `/transcribe` for those.
 
 The audio gets the same caps as a `/transcribe` upload before anything is decoded: the request body is capped at the
-base64 size of `STT_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
-download, the format and the duration (`STT_MAX_SECONDS`) are checked as on `/transcribe`. At most
-`STT_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `STT_QUEUE_TIMEOUT_S`, then get
+base64 size of `ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
+download, the format and the duration (`ARGUS_ECHO_WHISPER_MAX_SECONDS`) are checked as on `/transcribe`. At most
+`ARGUS_ECHO_WHISPER_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S`, then get
 `503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the list under `/transcribe`,
-such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
+such as 12 kHz) goes to ffmpeg as well, unless `ARGUS_ECHO_WHISPER_INPUT_FORMATS=none`. Anything else is decoded by the
 ffmpeg CLI (in the image): the bytes go in on a pipe, and `-protocol_whitelist pipe` stops anything inside them (a
 playlist, a reference) from opening a file or the network. MP4/M4A/MOV is the exception, because its index often
 comes after the audio (ffmpeg's and most recorders' default without faststart) and the demuxer must seek back to it,
 which a pipe can't do: those bytes are written to a private temporary file (0600, in a 0700 directory, deleted
 afterwards) that ffmpeg opens with `-protocol_whitelist file` and `-enable_drefs 0`, so an MP4's external data
-references are never followed. `-format_whitelist` allows only the demuxers in `STT_INPUT_FORMATS` (plain audio
+references are never followed. `-format_whitelist` allows only the demuxers in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (plain audio
 containers by default: WAV, MP3, Ogg/Opus, FLAC, WebM/Matroska, MP4/M4A, AAC, AIFF, CAF, AMR, AU; no playlists),
-and output stops just past `STT_MAX_SECONDS`. `STT_INPUT_FORMATS=none` accepts WAV and FLAC only. Nothing is stored.
+and output stops just past `ARGUS_ECHO_WHISPER_MAX_SECONDS`. `ARGUS_ECHO_WHISPER_INPUT_FORMATS=none` accepts WAV and FLAC only. Nothing is stored.
 
 Unlike `/transcribe`, it runs faster-whisper's Silero VAD filter, which drops silence before Whisper runs
-(`STT_VAD_FILTER`, default `1`), as composer's sidecar did: Whisper is prone to inventing text for silence, and
+(`ARGUS_ECHO_WHISPER_VAD_FILTER`, default `1`), as composer's sidecar did: Whisper is prone to inventing text for silence, and
 audio fetched from a URL is often unedited.
-`/transcribe` keeps it off so its segment times cover the whole clip; set `STT_VAD_FILTER=0` for the same here.
+`/transcribe` keeps it off so its segment times cover the whole clip; set `ARGUS_ECHO_WHISPER_VAD_FILTER=0` for the same here.
 
 `audio_url` is fetched with argus-cortex's `afetch`:
 
 - `http` and `https` only, and no `user:password@`.
 - Every address the host resolves to must be public: loopback, private, link-local (cloud metadata), CGNAT,
   multicast, reserved and unspecified addresses are refused, IPv4 inside IPv6 included, unless the host (`host` or
-  `host:port`) is in `STT_AUDIO_URL_ALLOWED_HOSTS` (e.g. `minio:9000`).
+  `host:port`) is in `ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS` (e.g. `minio:9000`).
 - The connection is pinned to the address that was checked (`Host` and TLS SNI keep the name), so a DNS rebind
   between the check and the connect can't move it.
-- Redirects are not followed (`STT_AUDIO_URL_MAX_REDIRECTS`, default `0`); when they are, every hop is checked again.
-- The body is capped at `STT_MAX_UPLOAD_MB` as it streams (a larger `Content-Length` is refused before reading), and
-  the whole fetch at `STT_DOWNLOAD_TIMEOUT` seconds (default 30). Environment proxies are ignored.
+- Redirects are not followed (`ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS`, default `0`); when they are, every hop is checked again.
+- The body is capped at `ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB` as it streams (a larger `Content-Length` is refused before reading), and
+  the whole fetch at `ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT` seconds (default 30). Environment proxies are ignored.
 
 A refused URL answers `{"error": "audio_url is not an allowed http(s) URL"}` (`400`) and a failed download (refused
 connection, timeout, redirect, a non-200 answer) `{"error": "Could not download audio_url"}` (`502`), whatever the
@@ -654,7 +654,7 @@ reason; the reason is logged, never the resolved address.
 
 | Status | When |
 | --- | --- |
-| `400` | Neither field, bad base64, a refused `audio_url`, undecodable audio, or a format not in `STT_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
+| `400` | Neither field, bad base64, a refused `audio_url`, undecodable audio, or a format not in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
 | `413` | Body, download, decoded bytes or duration over its cap |
 | `422` | Both fields, a body that isn't the JSON object above, or an unknown `language` |
 | `502` | `audio_url` could not be downloaded |
@@ -673,15 +673,15 @@ model faster-whisper ships, on the CPU) and transcribes each one.
 3. The client sends audio as binary frames: 16 kHz mono little-endian int16, at most 1 MiB a frame, split
    anywhere (an odd byte is carried to the next frame).
 4. While an utterance is open the server sends `{"type": "partial", "start", "text"}` every
-   `STT_STREAM_PARTIAL_S` (default 1.0) seconds of speech; each replaces the last.
-5. After `STT_STREAM_MIN_SILENCE_MS` of silence (default 600), or `STT_STREAM_MAX_UTTERANCE_S` of speech (default
+   `ARGUS_ECHO_WHISPER_STREAM_PARTIAL_S` (default 1.0) seconds of speech; each replaces the last.
+5. After `ARGUS_ECHO_WHISPER_STREAM_MIN_SILENCE_MS` of silence (default 600), or `ARGUS_ECHO_WHISPER_STREAM_MAX_UTTERANCE_S` of speech (default
    30), it sends `{"type": "final", "start", "end", ...}` with the `POST /transcribe` fields. Every time is seconds
    from the start of the stream; an utterance starts 200 ms before the detected onset, and `end` includes the
    silence that closed it.
 6. `{"type": "end"}` flushes the open utterance (its final) and closes the socket.
 
 A bad control message, a bad `language` or an oversized frame gets `{"type": "error", "error"}` and a close.
-At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next gets an error and close code
+At most `ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next gets an error and close code
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
 the GPU. Silence alone loads nothing. Nothing is stored.
 

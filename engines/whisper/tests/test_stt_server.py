@@ -981,7 +981,7 @@ class IntSettingTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[-1].split(), ["5", "1", "1"])  # structlog's warnings go to stdout
-        self.assertIn("STT_BEAM_SIZE", r.stdout + r.stderr)
+        self.assertIn("ARGUS_ECHO_WHISPER_BEAM_SIZE", r.stdout + r.stderr)
         self.assertNotIn("five-ish", r.stdout + r.stderr)
 
 

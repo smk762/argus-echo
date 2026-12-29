@@ -8,8 +8,9 @@ compose's (tests/test_settings.py compares the two). No engine imports this modu
 it reads in its own ``engines/<engine>/declared.py``, and the same test holds the shared ones to this list.
 
 Echo's own variables are being renamed ``ARGUS_ECHO_<NAME>``, with the old names still read. Done so far: who may call
-an engine, and clone consent (the "Access" section). ``MISO_*``, ``XTTS_*``, ``QWEN_*``, ``WHISPER_*``, ``GROK_*`` and
-``WYOMING_*`` still have their old names. What keeps its name for good:
+an engine, clone consent (the "Access" section), and Whisper's settings, whose old name is ``WHISPER_*`` here and
+``STT_*`` in the engine. ``MISO_*``, ``XTTS_*``, ``QWEN_*``, ``GROK_*`` and ``WYOMING_*`` still have their old names.
+What keeps its name for good:
 
 * third-party names (``HF_*``, ``S3_*``, ``XAI_API_KEY``, ``NVIDIA_VISIBLE_DEVICES``, ``COMPOSE_*``);
 * cortex's (``ARGUS_ADMIN_TOKEN``, ``ARGUS_GPU_*``, ``ARGUS_PLAIN_HTTP_KEY_HOSTS``);
@@ -29,12 +30,18 @@ _MISO = "Miso"
 _XTTS = "XTTS-v2"
 _QWEN = "Qwen3-TTS"
 _WYOMING = "Wyoming bridges"
-_WHISPER = "Whisper (speech to text); compose maps WHISPER_* onto the engine's STT_* variables"
+_WHISPER = "Whisper (speech to text)"
 _GROK = "Grok Voice (hosted by xAI; docs/grok.md)"
 
 
 def _own(name: str, help: str, old: str, *, secret: bool = False) -> Setting:  # noqa: A002 - Setting's own field name
     return Setting(service_env("echo", name), help, aliases=(old,), secret=secret, section=_ACCESS)
+
+
+def _whisper(name: str, help: str, default: str) -> Setting:  # noqa: A002 - Setting's own field name
+    return Setting(
+        service_env("echo", f"WHISPER_{name}"), help, default=default, aliases=(f"WHISPER_{name}",), section=_WHISPER
+    )
 
 
 def _port(name: str, default: str, what: str) -> Setting:
@@ -419,45 +426,35 @@ _WYOMING_SETTINGS = (
 
 # ── Whisper ──────────────────────────────────────────────────────────
 _WHISPER_SETTINGS = (
-    Setting("WHISPER_DEVICE", "cuda or cpu.", default="cuda", section=_WHISPER),
-    Setting("WHISPER_PRELOAD", "1 loads the model at startup.", default="0", section=_WHISPER),
-    Setting(
-        "WHISPER_KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="300", section=_WHISPER
-    ),
-    Setting("WHISPER_KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="600", section=_WHISPER),
-    Setting("WHISPER_BEAM_SIZE", "Beam search width.", default="5", section=_WHISPER),
-    Setting("WHISPER_MAX_UPLOAD_MB", "Largest upload.", default="50", section=_WHISPER),
-    Setting("WHISPER_MAX_SECONDS", "Longest audio in one request.", default="600", section=_WHISPER),
-    Setting("WHISPER_QUEUE_TIMEOUT_S", "Seconds a request waits for its turn.", default="30", section=_WHISPER),
-    Setting("WHISPER_STREAM_MAX_SESSIONS", "Live streams at once.", default="4", section=_WHISPER),
-    Setting(
-        "WHISPER_VAD_FILTER",
+    _whisper("DEVICE", "cuda or cpu.", default="cuda"),
+    _whisper("PRELOAD", "1 loads the model at startup.", default="0"),
+    _whisper("KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="300"),
+    _whisper("KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="600"),
+    _whisper("BEAM_SIZE", "Beam search width.", default="5"),
+    _whisper("MAX_UPLOAD_MB", "Largest upload.", default="50"),
+    _whisper("MAX_SECONDS", "Longest audio in one request.", default="600"),
+    _whisper("QUEUE_TIMEOUT_S", "Seconds a request waits for its turn.", default="30"),
+    _whisper("STREAM_MAX_SESSIONS", "Live streams at once.", default="4"),
+    _whisper(
+        "VAD_FILTER",
         "POST /transcriptions: 1 has Silero VAD drop silence before Whisper runs (/transcribe never uses it).",
         default="1",
-        section=_WHISPER,
     ),
-    Setting(
-        "WHISPER_AUDIO_URL_ALLOWED_HOSTS",
+    _whisper(
+        "AUDIO_URL_ALLOWED_HOSTS",
         "audio_url is fetched only from hosts whose every address is public. List trusted internal hosts (`host` or\n"
         "`host:port`, comma-separated) to allow them anyway, e.g. minio:9000.",
         default="",
-        section=_WHISPER,
     ),
-    Setting(
-        "WHISPER_AUDIO_URL_MAX_REDIRECTS",
-        "Redirects followed (each re-checked): 0 = none.",
-        default="0",
-        section=_WHISPER,
-    ),
-    Setting("WHISPER_DOWNLOAD_TIMEOUT", "Seconds for the audio_url download.", default="30", section=_WHISPER),
-    Setting(
-        "WHISPER_INPUT_FORMATS",
+    _whisper("AUDIO_URL_MAX_REDIRECTS", "Redirects followed (each re-checked): 0 = none.", default="0"),
+    _whisper("DOWNLOAD_TIMEOUT", "Seconds for the audio_url download.", default="30"),
+    _whisper(
+        "INPUT_FORMATS",
         "ffmpeg demuxers for audio that isn't WAV/FLAC (never a playlist demuxer such as hls or concat); none = WAV/FLAC\n"
         "only.",
         default="wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au",
-        section=_WHISPER,
     ),
-    Setting("WHISPER_DECODE_TIMEOUT", "Seconds ffmpeg may take.", default="120", section=_WHISPER),
+    _whisper("DECODE_TIMEOUT", "Seconds ffmpeg may take.", default="120"),
 )
 
 # ── Grok ─────────────────────────────────────────────────────────────
