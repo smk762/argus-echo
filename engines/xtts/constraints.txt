@@ -19,7 +19,7 @@ annotated-doc==0.0.7
 annotated-types==0.8.0
 anyascii==0.3.3
 anyio==4.16.0
-argus-cortex==0.27.0
+argus-cortex==0.28.0
 attrs==26.1.0
 audioop-lts==0.3.1
 audioread==3.1.0

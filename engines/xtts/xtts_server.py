@@ -94,22 +94,28 @@ from typing import Literal, Optional
 from urllib.parse import quote, urlsplit
 
 import structlog
-from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
-from argus_cortex.net import is_loopback_host
+from argus_cortex.auth import (
+    ConsumerCall,
+    ConsumerTokens,
+    admin_bearer,
+    admin_insecure_refusal,
+    consumer_bearer,
+    published_on_loopback,
+)
+from argus_cortex.consent import consent_id_from
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join, slug_id
 # sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
 # idle unload) is not hashed again.
 from argus_cortex.hashing import sha256_cached as _sha256
 from argus_cortex.limits import read_member, safetensors_metadata
-from argus_cortex.server import BodyCap, UnreadyHealth
+from argus_cortex.server import BodyCap, UnreadyHealth, api_token
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex.store import is_s3_not_found, s3_public_url
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
-from starlette.requests import HTTPConnection, Request
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import Request
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -1403,77 +1409,46 @@ _CALLER_EXEMPT = frozenset({
     "/clones/{companion_id}",
 })
 
-# ── Caller bearer: optional on loopback, required off it ─────────────────────
-# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
-# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
-# and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
-# and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
-# required on loopback too. Read per request. The same block is in every argus-echo engine
-# (tests/test_repo_rules.py checks they match).
-_CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_caller_token_open_logged = False
+def _listen_host() -> str:
+    """The address this server listens on. Unset is every interface, as in the image."""
+    return os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
 
 
-def _caller_token() -> str:
-    return (API_TOKEN.get() or "").strip()
+# ── Clone routes: named consumer tokens (argus-cortex's consumer_bearer) ─────
+# The routes that create, export, replace or delete a stored voice need the bearer token of a consumer named in
+# ARGUS_ECHO_CLONE_TOKENS (`argus-mask:<hex>,agent-composer:<hex>`). The consumer's name is logged on every call and
+# recorded as the clone's `owner` on create and import. With no token configured they are closed (503), unless
+# ARGUS_ECHO_CLONE_INSECURE opens them for local development on a loopback bind.
 
 
-def _caller_bind_is_loopback() -> bool:
-    # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
-    # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
-    # server with no published bind uses UVICORN_HOST (unset counts as every interface).
-    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
-    if published:
-        return is_loopback_host(published)
-    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
-    return is_loopback_host(listen)
+def _log_skipped_token(variable: str, entry: int, reason: str) -> None:
+    logger.warning("clone_token_entry_skipped", variable=variable, entry=entry, reason=reason)
 
 
-def _caller_token_required() -> bool:
-    return bool(_caller_token()) or not _caller_bind_is_loopback()
+def _log_clone_call(call: ConsumerCall) -> None:
+    if call.outcome == "refused":
+        logger.warning("clone_route_refused", route=call.route)
+    elif call.outcome == "insecure":
+        logger.warning("clone_route_call", consumer=None, route=call.route, insecure=True)
+    else:
+        logger.info("clone_route_call", consumer=call.consumer, route=call.route)
 
 
-def _caller_consumer_tokens_configured() -> bool:
-    clone_tokens = globals().get("_clone_tokens")
-    bearer_consumer = globals().get("_bearer_consumer")
-    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
+_CONSUMERS = ConsumerTokens(CLONE_TOKENS, on_skipped=_log_skipped_token)
+_clone_consumer = consumer_bearer(
+    _CONSUMERS, insecure=CLONE_INSECURE, listen_host=_listen_host, on_call=_log_clone_call
+)
 
+# ── Caller bearer: optional on loopback, required off it (argus-cortex's api_token) ──
+# Every other write takes ARGUS_ECHO_API_TOKEN or a consumer's token. Unset, those routes stay open while the port is
+# published on loopback (compose passes that address as ARGUS_PUBLISHED_BIND; the image listens on 0.0.0.0), else 503.
+_require_caller = api_token(
+    API_TOKEN,
+    open_without_token=lambda: published_on_loopback(_listen_host()),
+    exempt_paths=_CALLER_EXEMPT,
+    consumers=_CONSUMERS,
+)
 
-def _caller_matches_consumer(header: str | None) -> bool:
-    bearer_consumer = globals().get("_bearer_consumer")
-    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
-
-
-async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
-    on engines that define one) when it is required."""
-    global _caller_token_open_logged
-    if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
-        return
-    path = getattr(conn.scope.get("route"), "path", None)
-    if path in _CALLER_EXEMPT:
-        return
-    if not _caller_token_required():
-        if not _caller_token_open_logged:
-            _caller_token_open_logged = True
-            logger.info("caller_token_unset", routes="open because the bind is loopback")
-        return
-    token = _caller_token()
-    if not token and not _caller_consumer_tokens_configured():
-        raise StarletteHTTPException(
-            status_code=503,
-            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
-        )
-    header = conn.headers.get("authorization")
-    ok_api = bool(token) and check_bearer(header, token)
-    ok_consumer = _caller_matches_consumer(header)
-    if not (ok_api or ok_consumer):
-        raise StarletteHTTPException(
-            status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
-        )
-
-
-# ── end of the caller bearer ─────────────────────────────────────────────────
 
 app = FastAPI(title="Voice Stack — XTTS-v2", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)])
 
@@ -1548,7 +1523,7 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
     t_req = time.monotonic()
-    consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
+    consumer = _CONSUMERS.consumer(request.headers.get("authorization") if request is not None else None)
     # The lease keeps the model where it is (GPU, or CPU for device "cpu" or a
     # fallback) from latent resolution to the end of inference; the idle eviction
     # can't move it mid-synthesis. A promotion with no room raises GpuUnavailable
@@ -1674,7 +1649,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Model still loading"})
 
-    consumer = _bearer_consumer(request.headers.get("authorization") if request is not None else None)
+    consumer = _CONSUMERS.consumer(request.headers.get("authorization") if request is not None else None)
     speed = _effective_speed(req.speed)
     loop = asyncio.get_running_loop()
 
@@ -2375,91 +2350,10 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     return owner is not None and owner != consumer
 
 
-# ── Clone routes: named consumer tokens ──────────────────────────────────────
-# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
-# token is one of ARGUS_ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
-# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
-# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
-# With no token configured the routes are closed (503) unless ARGUS_ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
-# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
-# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
-_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_CLONE_TOKEN_MIN_LEN = 16
-_clone_tokens_warned: set[str] = set()
-
-
-def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
-    # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
-    # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
-    if (CLONE_INSECURE.get() or "").lower() not in ("1", "true", "yes"):
-        return False
-    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
-    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
-    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
-
-
-def _clone_tokens() -> list[tuple[str, str]]:
-    """The usable ``(consumer, token)`` pairs of ARGUS_ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
-    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
-    listed earlier; each is warned about once, by its position, never its content."""
-    pairs: list[tuple[str, str]] = []
-    taken: set[str] = set()
-    entries = [e for e in re.split(r"[\s,]+", CLONE_TOKENS.get() or "") if e]
-    for number, entry in enumerate(entries, start=1):
-        name, sep, token = entry.partition(":")
-        problem = None
-        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
-            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
-        elif token in taken:
-            problem = "its token is already another entry's"
-        if problem:
-            if f"{number}:{problem}" not in _clone_tokens_warned:
-                _clone_tokens_warned.add(f"{number}:{problem}")
-                logger.warning("clone_token_entry_skipped", variable=CLONE_TOKENS.name, entry=number, reason=problem)
-            continue
-        taken.add(token)
-        pairs.append((name, token))
-    return pairs
-
-
-async def _clone_consumer(conn: HTTPConnection) -> str | None:
-    """The consumer calling a clone route, or None when ARGUS_ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
-    route = f"{conn.scope.get('method', '')} {conn.url.path}"
-    tokens = _clone_tokens()
-    if not tokens:
-        if _clone_insecure():
-            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
-            return None
-        raise StarletteHTTPException(
-            status_code=503, detail=f"{CLONE_TOKENS.name} is not configured, so this route is closed"
-        )
-    header = conn.headers.get("authorization")
-    consumer = None
-    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
-        if check_bearer(header, token) and consumer is None:
-            consumer = name
-    if consumer is None:
-        logger.warning("clone_route_refused", route=route)
-        raise StarletteHTTPException(
-            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
-        )
-    logger.info("clone_route_call", consumer=consumer, route=route)
-    return consumer
-
-
-# ── end of the clone routes' guard ───────────────────────────────────────────
 
 # ── Clone consent: optional record id, required when ARGUS_ECHO_REQUIRE_CONSENT is set
-# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
-# record's id as the form field `consent_id` and stores it with the clone. Echo does not
-# look the record up. Default off, so existing clients keep working. ARGUS_ECHO_REQUIRE_CONSENT=1
-# (1, true or yes) refuses a clone that names none.
-
-_CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ARGUS_ECHO_REQUIRE_CONSENT is set"
-_CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
+# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that record's id as the form field
+# `consent_id` and stores it with the clone. Echo does not look the record up. Off by default.
 
 
 def _require_consent() -> bool:
@@ -2468,28 +2362,12 @@ def _require_consent() -> bool:
 
 def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
     """``(consent_id, error)``. ``error`` is set when the form is refused."""
-    value = (raw or "").strip()
-    if not value:
-        if _require_consent():
-            return None, _CONSENT_REQUIRED_ERROR
-        return None, None
-    if not _CONSENT_ID_RE.fullmatch(value):
-        return None, _CONSENT_ID_ERROR
-    return value, None
+    try:
+        return consent_id_from(raw, required_by=REQUIRE_CONSENT.name if _require_consent() else None), None
+    except ValueError as exc:
+        return None, str(exc)
 
 
-# ── end of the clone consent
-
-
-
-def _bearer_consumer(header: str | None) -> str | None:
-    """The ARGUS_ECHO_CLONE_TOKENS consumer whose token ``header`` carries, or None (no token, a wrong one, none configured).
-    Every token is compared, so the time taken doesn't say which one matched."""
-    consumer = None
-    for name, token in _clone_tokens():
-        if check_bearer(header, token) and consumer is None:
-            consumer = name
-    return consumer
 
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
@@ -3003,14 +2881,15 @@ def _import_clone(
     s3_key = f"voice_clones/{companion_id}/prompt.pt"
     # The archive's own consent record comes back with the clone, so restoring a backup keeps it. The voice may be a
     # different one from the clone it replaces, so that clone's consent is never carried over.
-    consent_id = src_meta.get("consent_id")
-    if not (isinstance(consent_id, str) and _CONSENT_ID_RE.fullmatch(consent_id)):
-        if _require_consent():
-            raise ValueError(
-                "The archive's meta.json names no valid consent_id, which clones/import needs while "
-                "ARGUS_ECHO_REQUIRE_CONSENT is set"
-            )
+    try:
+        consent_id = consent_id_from(src_meta.get("consent_id"))
+    except ValueError:
         consent_id = None
+    if consent_id is None and _require_consent():
+        raise ValueError(
+            "The archive's meta.json names no valid consent_id, which clones/import needs while "
+            f"{REQUIRE_CONSENT.name} is set"
+        )
     meta = {
         "voice_clone_id": s3_key,
         "companion_id": companion_id,
@@ -3056,7 +2935,7 @@ async def import_clone(
         return JSONResponse(status_code=409, content={"error": str(exc)})
     except FileNotFoundError as exc:  # another consumer's clone
         return JSONResponse(status_code=404, content={"error": str(exc)})
-    except (ValueError, OverflowError) as exc:  # OverflowError: zipfile, a member offset of 2**63 or more
+    except ValueError as exc:
         return JSONResponse(status_code=422, content={"error": str(exc)})
     except Exception as exc:
         request_id = uuid.uuid4().hex[:12]
@@ -3166,10 +3045,6 @@ install_health(
 # listens on loopback (UVICORN_HOST; unset counts as every interface, which is what the image sets) and
 # ARGUS_PUBLISHED_BIND is set and loopback. It never applies in a container. A set token always wins. All of it is
 # read per request, so rotating the token needs no restart. The same rule holds on every argus-echo engine.
-def _listen_host() -> str:
-    return os.environ.get("UVICORN_HOST", "0.0.0.0")
-
-
 _require_admin = admin_bearer(listen_host=_listen_host)
 
 

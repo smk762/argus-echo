@@ -38,17 +38,18 @@ so a published engine could be opened by an environment variable meant for a lap
   still wins. Compose does not pass `ECHO_CLONE_INSECURE` through: it cannot apply in a container.
 - This narrows ADR 0008's opt-in. It does not supersede that record: the token requirement, the `401`, and the admin
   gate stand.
-- `_clone_insecure` in `engines/{grok,miso,xtts,qwen}` carries it out. Each engine's `test_clone_auth.py` enforces
+- argus-cortex's `consumer_bearer` carries it out (each engine had its own `_clone_insecure` until cortex 0.28). Each engine's `test_clone_auth.py` enforces
   the loopback cases (`test_the_insecure_opt_in_counts_only_on_a_loopback_bind` on Grok and XTTS,
   `test_the_insecure_opt_in_stays_closed_off_a_loopback_bind` on Miso and Qwen).
-  `tests/test_repo_rules.py::test_every_tts_engine_carries_the_same_clone_route_guard` keeps the copies aligned.
+  `tests/test_repo_rules.py::test_every_tts_engine_guards_its_clone_routes_with_cortexs_consumer_check` checks
+  each engine uses it.
 
 ## Consequences
 
 - Good: `ECHO_CLONE_INSECURE=1` cannot open clone routes, or Grok's billed synthesis, on a published bind.
 - Bad: a hand-run server that set only `ECHO_CLONE_INSECURE=1` now also needs `UVICORN_HOST=127.0.0.1` and
   `ARGUS_PUBLISHED_BIND=127.0.0.1`, as the admin opt-out already required.
-- Gap: the guard is still copied per engine until cortex grows a named-consumer check (ADR 0008).
+- The gap this left, a guard copied per engine, closed when cortex 0.28 gained a named-consumer check (#401).
 
 ## When to revisit
 

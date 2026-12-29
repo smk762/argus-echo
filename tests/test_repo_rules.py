@@ -1525,10 +1525,10 @@ def test_groks_synthesis_routes_take_the_consumer_token() -> None:
     source = (ENGINES / "grok/grok_server.py").read_text()
     for route in ("/synthesise", "/synthesise/stream"):
         assert f'@app.post("{route}", dependencies=[Depends(_synthesis_consumer)])' in source, route
-    # _synthesis_consumer hands a configured token to the clone routes' check, and has its own opt-out: the clone
-    # routes' ECHO_CLONE_INSECURE must never open billed synthesis.
-    guard = source[source.index("async def _synthesis_consumer") :].split("\n\n\n", 1)[0]
-    assert "_clone_consumer(conn)" in guard and "_clone_insecure" not in guard
+    # It has its own opt-out: the clone routes' ARGUS_ECHO_CLONE_INSECURE must never open billed synthesis.
+    assert _assigned(source, "_synthesis_consumer") == (
+        "consumer_bearer(_CONSUMERS, insecure=SYNTHESIS_INSECURE, listen_host=_listen_host, on_call=_log_synthesis_call)"
+    )
 
 
 def test_the_clone_route_scan_bites() -> None:
@@ -1702,36 +1702,25 @@ def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
 GPU_SERVERS = ("miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py", "whisper/stt_server.py")
 
 
-def _block(source: str, start: str, end: str) -> str:
-    """The text from the line that starts with *start* to the line that starts with *end*, both included."""
-    lines = source.splitlines(keepends=True)
-    first = next(i for i, line in enumerate(lines) if line.startswith(start))
-    last = next(i for i, line in enumerate(lines) if i > first and line.startswith(end))
-    return "".join(lines[first : last + 1])
+def _assigned(source: str, name: str) -> str:
+    """The expression the module assigns to *name*, on one line. It must be assigned once, so nothing replaces it."""
+    values = [
+        ast.unparse(node.value)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+    ]
+    assert len(values) == 1, (name, values)
+    return values[0]
 
 
-def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
-    # Engines don't share code, so the named-consumer guard is copied: a fix to one copy must reach them all.
-    blocks = {
-        path: _block((ENGINES / path).read_text(), "# ── Clone routes: named consumer tokens", "# ── end of the clone")
-        for path in CLONE_GUARDED
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
-    assert "_clone_consumer" in next(iter(blocks.values()))
-
-
-def test_every_tts_engine_carries_the_same_clone_consent() -> None:
-    # Engines don't share code, so the consent form check is copied: a fix to one copy must reach them all.
-    blocks = {
-        path: _block(
-            (ENGINES / path).read_text(),
-            "# ── Clone consent: optional record id",
-            "# ── end of the clone consent",
-        )
-        for path in CLONE_GUARDED
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
-    assert "_consent_from_form" in next(iter(blocks.values()))
+def test_every_tts_engine_guards_its_clone_routes_with_cortexs_consumer_check() -> None:
+    for path in CLONE_GUARDED:
+        source = (ENGINES / path).read_text()
+        assert _assigned(source, "_CONSUMERS") == "ConsumerTokens(CLONE_TOKENS, on_skipped=_log_skipped_token)", path
+        assert _assigned(source, "_clone_consumer") == (
+            "consumer_bearer(_CONSUMERS, insecure=CLONE_INSECURE, listen_host=_listen_host, on_call=_log_clone_call)"
+        ), path
 
 
 CALLER_GUARDED = (
@@ -1741,24 +1730,28 @@ CALLER_GUARDED = (
     "whisper/stt_server.py",
     "grok/grok_server.py",
 )
+#: Where a consumer's token passes the caller gate too: the engines whose synthesis reads the consumer from it.
+CALLER_TAKES_CONSUMERS = {"miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py"}
 
 
-def test_every_engine_carries_the_same_caller_bearer() -> None:
-    # Engines don't share code, so the optional caller bearer is copied: a fix to one copy must reach them all.
-    blocks = {
-        path: _block(
-            (ENGINES / path).read_text(),
-            "# ── Caller bearer: optional on loopback, required off it",
-            "# ── end of the caller bearer",
-        )
-        for path in CALLER_GUARDED
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
-    body = next(iter(blocks.values()))
-    assert "_require_caller" in body and "ECHO_API_TOKEN" in body
+def test_every_engine_holds_its_other_writes_to_cortexs_api_token() -> None:
     for path in CALLER_GUARDED:
         source = (ENGINES / path).read_text()
+        consumers = ", consumers=_CONSUMERS" if path in CALLER_TAKES_CONSUMERS else ""
+        assert _assigned(source, "_require_caller") == (
+            "api_token(API_TOKEN, open_without_token=lambda: published_on_loopback(_listen_host()), "
+            f"exempt_paths=_CALLER_EXEMPT{consumers})"
+        ), path
         assert "Depends(_require_caller)" in source, path
+
+
+def test_every_engine_counts_an_unset_listen_host_as_every_interface() -> None:
+    # The guards above open without a token only on loopback, so a loopback default here would open them in the image.
+    for path in CALLER_GUARDED:
+        tree = ast.parse((ENGINES / path).read_text())
+        (listen,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_listen_host"]
+        returned = ast.unparse(listen.body[-1])
+        assert returned == "return os.environ.get('UVICORN_HOST', '0.0.0.0').strip()", path
 
 
 def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
@@ -2690,12 +2683,25 @@ def test_every_engine_installs_cortex_body_cap_and_defines_no_local_copy() -> No
 # What the engines take from argus-cortex, each of which was once a copy in two or more of them (#401).
 _CORTEX_HELPERS = frozenset(
     {
+        "api_token",
+        "bearer_consumer",
+        "check_bearer",
+        "clone_consumer",
+        "clone_insecure",
+        "clone_tokens",
+        "consent_id_from",
+        "consumer_bearer",
+        "ConsumerTokens",
         "env_float",
         "get_float",
         "is_s3_not_found",
+        "loopback_only",
+        "published_on_loopback",
         "read_member",
+        "require_caller",
         "safetensors_metadata",
         "slug_id",
+        "synthesis_consumer",
         "time_stretch",
         "TimeStretcher",
         "UnreadyHealth",

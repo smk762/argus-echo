@@ -4,6 +4,13 @@
 
 ### Changed
 
+- argus-cortex 0.28. The engines use its `consumer_bearer`, `api_token` and `consent_id_from` in place of their own copies
+  of the clone route guard, the caller token gate and the consent check (#401). Who gets in is the same. Refusing a clone
+  with no consent id now says "a consent_id is required while ARGUS_ECHO_REQUIRE_CONSENT is set". The development
+  opt-outs also read `ARGUS_PUBLISHED_BIND` from the suite file while the server runs, not only from its environment.
+- **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
+  `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
+  isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
 - argus-cortex 0.27. The engines use its `get_float`, `UnreadyHealth`, `safetensors_metadata`, `read_member`, `slug_id`,
   `time_stretch` and S3 helpers in place of their own copies (#401). What clients see is the same, except the wording of
   three `422` errors from `/clones/import`: an oversized archive member is now "larger than N bytes", one that isn't

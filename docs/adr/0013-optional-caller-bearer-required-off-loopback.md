@@ -48,7 +48,7 @@ beside them.
 - With `ECHO_API_TOKEN` unset, gated writes stay open when `ARGUS_PUBLISHED_BIND` (compose's `ECHO_BIND`) is
   loopback, and close off loopback (`503` while no token is configured; `401` once `ECHO_API_TOKEN` or, on
   Miso/XTTS/Qwen, `ECHO_CLONE_TOKENS` is set). A set `ECHO_API_TOKEN` is required on loopback too.
-- Each engine carries the same copied guard; `tests/test_repo_rules.py` keeps the copies aligned.
+- Each engine uses argus-cortex's `api_token`; `tests/test_repo_rules.py` checks they set it up the same way.
   Each engine's `test_caller_auth.py` enforces the bind and token cases.
 
 ## Consequences

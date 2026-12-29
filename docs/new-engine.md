@@ -34,6 +34,10 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       `argus_cortex.auth.admin_bearer(listen_host=...)` reading `UVICORN_HOST` (the image sets it, and passes no
       `--host`): **closed (503) when the token is unset**, with no hand-written opt-out. A busy model
       answers `409` (`_require_admin`, `admin_*`). Log a warning at startup when the token is unset.
+- [ ] **Callers through `argus_cortex.server.api_token`**, on the app: `ARGUS_ECHO_API_TOKEN`, open without it only while
+      `published_on_loopback(...)`, exempting the routes that take another token. Clone routes take
+      `argus_cortex.auth.consumer_bearer`. Copy the setup from `engines/whisper/` or, with clones, `engines/qwen/`;
+      `tests/test_repo_rules.py` checks it is the same in each.
 - [ ] **Uploads through `argus_cortex.limits`** (`read_upload`, and `open_audio` for audio): byte, format, channel,
       rate and duration caps are checked before decoding (`transcribe()`).
 - [ ] **Request body cap through `argus_cortex.server.BodyCap`** (`app.add_middleware(BodyCap, path_caps=...,

@@ -54,7 +54,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -c /tmp/constraints.txt fastapi "uvicorn[standard]" structlog python-multipart \
         coqui-tts "transformers==4.57.5" boto3 soundfile safetensors spacy \
-        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.27.0,<0.28"
+        silero-vad pyloudnorm noisereduce "argus-cortex[server,remote,yaml]>=0.28.0,<0.29"
 
 # Accept the Coqui Public Model License non-interactively so the model can be
 # fetched at build time and at runtime without a TTY prompt.
