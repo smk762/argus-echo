@@ -283,7 +283,14 @@ It answers `503 {"status": "loading"}` while a model loads. XTTS also answers `5
 context, so the worker needs a restart. (An out-of-memory is a `503 GPU OOM` on the request and can be retried.)
 Miso answers `503` with `"status": "stuck"` ([miso-api.md](miso-api.md#get-health)). These `503` bodies are the
 engines' own, not `ServiceHealth` (whose `status` is only `ok`, `degraded` or `starting`): the ones with fields
-keep every field above except the `ServiceHealth` ones.
+keep every field above except the `ServiceHealth` ones. A client that knows only `ServiceHealth` should go by the HTTP
+status and take any `503` as not ready. One that reads the body can tell them apart:
+
+| `503` `status` | Engines | Nearest `ServiceHealth` meaning |
+| --- | --- | --- |
+| `loading` | Miso, XTTS, Qwen, Whisper | `starting`: wait and ask again |
+| `gpu_error` | XTTS | None: the worker needs a restart |
+| `stuck` | Miso | None: see [miso-api.md](miso-api.md#get-health) |
 
 Two blocks identify what is running, so a client (argus-proof's run manifest) can pin it:
 

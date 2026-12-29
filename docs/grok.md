@@ -39,7 +39,9 @@ Home Assistant: `docker compose --profile wyoming-grok up -d` starts a Wyoming b
 built-in voice and custom voice. Give it a consumer's token as `WYOMING_GROK_TOKEN` (add a `wyoming:<token>` pair to
 `ARGUS_ECHO_CLONE_TOKENS`); without one every utterance is an empty clip, since the engine answers `401`. The bridge
 sends the token over https, to loopback, or over plain http only to a host explicitly listed in
-`WYOMING_GROK_PLAIN_HTTP_HOSTS` (empty by default; set `grok:8031` to opt in on an isolated compose network).
+`WYOMING_GROK_PLAIN_HTTP_HOSTS` (empty by default; set `grok:8031` to opt in on an isolated compose network). Compose
+passes that list to this bridge as its `ARGUS_PLAIN_HTTP_KEY_HOSTS`, the name the bridge itself reads and its log
+gives; the host's own `ARGUS_PLAIN_HTTP_KEY_HOSTS` does not reach it.
 
 **The bridge's port is a way to spend that token without holding it.** Wyoming has no authentication, so anything
 that can reach `10244` can synthesise through the bridge, billed to your xAI team, up to `GROK_DAILY_CHARS` a day.
@@ -146,7 +148,7 @@ so three things bound who can spend it and how much:
   call, never the token. `/health` reports `synthesis_token_required`. A client that switches engines by URL has
   to send the token to this one: the Wyoming bridge takes it as `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose),
   `argus-echo check --speak` as `ARGUS_ECHO_TOKEN` or `--token`. Neither sends it over plain http to a host that
-  is not loopback or in `ARGUS_PLAIN_HTTP_KEY_HOSTS`.
+  is not loopback or in its `ARGUS_PLAIN_HTTP_KEY_HOSTS` (for the compose bridge, set `WYOMING_GROK_PLAIN_HTTP_HOSTS`).
 - **The bind.** Compose publishes the port on `ECHO_BIND`, `127.0.0.1` by default. From another machine, reach
   it over https so the token never crosses the network in cleartext.
 - **The daily budget.** The engine counts the characters it sends to xAI each UTC day and refuses synthesis with
