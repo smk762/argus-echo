@@ -69,7 +69,6 @@ import contextlib
 import functools
 import gc
 import json
-import math
 import os
 import subprocess
 import tempfile
@@ -94,7 +93,7 @@ from argus_cortex.limits import (
     read_upload,
 )
 from argus_cortex.net import UrlRefused, afetch, is_loopback_host
-from argus_cortex.server import BodyCap
+from argus_cortex.server import BodyCap, UnreadyHealth
 from argus_cortex.service import DependencyCheck, install_health
 from declared import API_TOKEN
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
@@ -111,23 +110,6 @@ logger = structlog.get_logger()
 suite_settings.apply()
 
 
-def _env_float(name: str, default: float) -> float:
-    """The setting *name* as a finite float, read as ``suite_settings.get_int`` reads an int: *default* when it is
-    unset or blank (``STT_KEEP_ALIVE_GPU=`` in an env file), and *default* with a warning naming the variable (never the
-    value) when it is not a finite number, instead of crashing the import."""
-    raw = suite_settings.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if not math.isfinite(value):
-        logger.warning("setting_not_a_number", setting=name, default=default)
-        return default
-    return value
-
-
 # The weights: the CTranslate2 conversion of openai/whisper-large-v3-turbo that faster-whisper's own
 # "large-v3-turbo" alias downloads (MIT, like the original), pinned to one commit.
 MODEL_REPO = os.getenv("STT_MODEL", "mobiuslabsgmbh/faster-whisper-large-v3-turbo")
@@ -140,28 +122,28 @@ DEVICE = os.getenv("STT_DEVICE", "cuda")
 COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "float16" if DEVICE.startswith("cuda") else "int8")
 BEAM_SIZE = suite_settings.get_int("STT_BEAM_SIZE", 5)
 PRELOAD = os.getenv("STT_PRELOAD", "0") == "1"
-KEEP_ALIVE_GPU = _env_float("STT_KEEP_ALIVE_GPU", 300)
-KEEP_ALIVE_CPU = _env_float("STT_KEEP_ALIVE_CPU", 600)
+KEEP_ALIVE_GPU = suite_settings.get_float("STT_KEEP_ALIVE_GPU", 300)
+KEEP_ALIVE_CPU = suite_settings.get_float("STT_KEEP_ALIVE_CPU", 600)
 CONCURRENCY = max(1, suite_settings.get_int("STT_CONCURRENCY", 1))
-QUEUE_TIMEOUT_S = _env_float("STT_QUEUE_TIMEOUT_S", 30)
+QUEUE_TIMEOUT_S = suite_settings.get_float("STT_QUEUE_TIMEOUT_S", 30)
 #: How long a forced unload (shutdown) waits for held leases to drop before giving up without freeing the model.
 FORCE_UNLOAD_WAIT_S = 30.0
 MAX_DECODES = max(1, suite_settings.get_int("STT_MAX_DECODES", 2))
-MAX_UPLOAD_BYTES = int(_env_float("STT_MAX_UPLOAD_MB", 50) * 1024 * 1024)
-MAX_SECONDS = _env_float("STT_MAX_SECONDS", 600)
+MAX_UPLOAD_BYTES = int(suite_settings.get_float("STT_MAX_UPLOAD_MB", 50) * 1024 * 1024)
+MAX_SECONDS = suite_settings.get_float("STT_MAX_SECONDS", 600)
 STREAM_MAX_SESSIONS = max(1, suite_settings.get_int("STT_STREAM_MAX_SESSIONS", 4))
 STREAM_MIN_SILENCE_MS = suite_settings.get_int("STT_STREAM_MIN_SILENCE_MS", 600)
-STREAM_MAX_UTTERANCE_S = _env_float("STT_STREAM_MAX_UTTERANCE_S", 30)
-STREAM_PARTIAL_S = _env_float("STT_STREAM_PARTIAL_S", 1.0)
-VAD_THRESHOLD = _env_float("STT_VAD_THRESHOLD", 0.5)
+STREAM_MAX_UTTERANCE_S = suite_settings.get_float("STT_STREAM_MAX_UTTERANCE_S", 30)
+STREAM_PARTIAL_S = suite_settings.get_float("STT_STREAM_PARTIAL_S", 1.0)
+VAD_THRESHOLD = suite_settings.get_float("STT_VAD_THRESHOLD", 0.5)
 # /transcriptions (agent-composer's route). Its byte and duration caps are MAX_UPLOAD_BYTES and MAX_SECONDS.
 VAD_FILTER = os.getenv("STT_VAD_FILTER", "1") == "1"
 AUDIO_URL_ALLOWED_HOSTS = tuple(
     h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip()
 )
 AUDIO_URL_MAX_REDIRECTS = max(0, suite_settings.get_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
-DOWNLOAD_TIMEOUT = _env_float("STT_DOWNLOAD_TIMEOUT", 30)
-DECODE_TIMEOUT = _env_float("STT_DECODE_TIMEOUT", 120)
+DOWNLOAD_TIMEOUT = suite_settings.get_float("STT_DOWNLOAD_TIMEOUT", 30)
+DECODE_TIMEOUT = suite_settings.get_float("STT_DECODE_TIMEOUT", 120)
 # Demuxers ffmpeg may pick (it probes the content, whatever the URL says). Plain audio/AV containers only: a playlist
 # or concat demuxer (hls, concat, ...) would open other resources named inside the audio. Names are ffmpeg's.
 _INPUT_FORMATS_RAW = os.getenv("STT_INPUT_FORMATS", "wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au")
@@ -1255,27 +1237,10 @@ async def _model_check() -> DependencyCheck:
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
-class _UnreadyHealth:
-    """Answers ``GET /health`` with the engine's own ``503`` while it cannot serve (``_health_unready``); every
-    other request, and ``/health`` while it serves, goes on to the app. Pure ASGI, so streams are not buffered."""
-
-    def __init__(self, app) -> None:
-        self.app = app
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/health":
-            body = await _health_unready()
-            if body is not None:
-                response = JSONResponse(body, status_code=503, headers={"Cache-Control": "no-store"})
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
-
-
 # GET /health is argus-cortex's ServiceHealth (service, version, status, started_at, capabilities, checks, build,
 # peer) with ResidentHealth's fields and the engine's own beside it. No readiness=: the 503s stay the ones above,
 # which the container healthcheck reads. The check only reads state, so it is not cached.
-app.add_middleware(_UnreadyHealth)
+app.add_middleware(UnreadyHealth, check=_health_unready)
 install_health(
     app,
     service="argus-echo",

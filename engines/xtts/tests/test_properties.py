@@ -157,7 +157,7 @@ def _prompt_file(gpt, spk) -> bytes:
 @example(data=struct.pack("<Q", 5000) + b"[" * 5000)  # a header nested past the JSON parser's recursion limit
 def test_a_prompt_is_refused_with_value_error_or_is_finite_float32_of_the_exact_shape(env, data):  # noqa: F811
     try:
-        metadata = xs._safetensors_metadata(data)
+        metadata = xs.safetensors_metadata(data)
     except ValueError:
         metadata = None
     else:
@@ -166,7 +166,7 @@ def test_a_prompt_is_refused_with_value_error_or_is_finite_float32_of_the_exact_
         prompt = xs._prompt_from_safetensors(data)
     except ValueError:
         return
-    assert metadata is not None  # the header it read is one _safetensors_metadata reads too
+    assert metadata is not None  # the header it read is one safetensors_metadata reads too
     _assert_is_an_xtts_prompt(prompt)
 
 
@@ -182,7 +182,7 @@ def test_a_valid_prompt_round_trips(env, length, fill, spot, at):  # noqa: F811
     spk = np.full((1, xs._SPEAKER_EMBEDDING_DIM, 1), spot, np.float32)
     gpt[0, length - 1, at], spk[0, at, 0] = spot, fill
     data = xs._prompt_to_safetensors({"gpt_cond_latent": gpt, "speaker_embedding": spk})
-    assert xs._safetensors_metadata(data)["engine"] == "xtts"
+    assert xs.safetensors_metadata(data)["engine"] == "xtts"
     prompt = xs._prompt_from_safetensors(data)
     _assert_is_an_xtts_prompt(prompt)
     assert np.array_equal(prompt["gpt_cond_latent"], gpt) and np.array_equal(prompt["speaker_embedding"], spk)
@@ -379,7 +379,7 @@ def test_a_member_that_is_not_stored_or_deflated_is_refused(env, method):  # noq
         zf.writestr("prompt.safetensors", VALID_PROMPT)
     response = _import(env, buf.getvalue())
     assert response.status_code == 422, (response.status_code, response.text)
-    assert "Cannot read prompt.safetensors" in response.json()["error"]
+    assert "prompt.safetensors uses an unsupported zip compression method" in response.json()["error"]
     assert env.s3.objects == {}
 
 

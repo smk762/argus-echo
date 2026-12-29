@@ -460,7 +460,7 @@ class ImportCloneTest(_LocalStorageCase):
     def test_deeply_nested_prompt_header_is_a_validation_error(self):
         header = b"[" * 100_000
         with self.assertRaisesRegex(ValueError, "malformed header"):
-            srv._safetensors_metadata(len(header).to_bytes(8, "little") + header)
+            srv.safetensors_metadata(len(header).to_bytes(8, "little") + header)
 
     def test_non_string_meta_ids_are_ignored(self):
         out = srv._import_clone(_archive({"ref_audio": torch.zeros(SR)}, {"companion_id": 7, "name": ["x"]}), "", "")
@@ -740,15 +740,17 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
 
         for member in ("prompt.safetensors", "meta.json"):
             cases = {
-                "bad crc": patched(member, 16, 4, lambda crc: crc ^ 1),
-                "encrypted": patched(member, 8, 2, lambda flags: flags | 0x1),
-                "unknown compression": patched(member, 10, 2, lambda _method: 99),
+                f"cannot read {member}": (
+                    patched(member, 16, 4, lambda crc: crc ^ 1),  # a bad CRC
+                    patched(member, 8, 2, lambda flags: flags | 0x1),  # encrypted
+                ),
+                f"{member} uses an unsupported zip compression method": (patched(member, 10, 2, lambda _method: 99),),
             }
-            for label, archive in cases.items():
-                with self.subTest(member=member, case=label):
+            for error, archive in ((error, a) for error, archives in cases.items() for a in archives):
+                with self.subTest(error=error):
                     r = self._import(archive, companion_id="bob")
                     self.assertEqual(r.status_code, 422, r.text)
-                    self.assertIn(f"Cannot read {member}", r.json()["error"])
+                    self.assertIn(error, r.json()["error"])
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
     def test_oversized_members_are_refused(self):
@@ -756,11 +758,11 @@ class CloneArchiveSafetyTest(_LocalStorageCase):
         with mock.patch.object(srv, "_MAX_PROMPT_BYTES", 1024):
             r = self._import(archive)
         self.assertEqual(r.status_code, 422, r.text)
-        self.assertIn("unexpectedly large", r.json()["error"])
+        self.assertIn("prompt.safetensors is larger than 1024 bytes", r.json()["error"])
         with mock.patch.object(srv, "_MAX_META_BYTES", 8):
             r = self._import(_archive({"ref_audio": torch.zeros(SR)}, {"name": "much too long"}))
         self.assertEqual(r.status_code, 422, r.text)
-        self.assertIn("meta.json is unexpectedly large", r.json()["error"])
+        self.assertIn("meta.json is larger than 8 bytes", r.json()["error"])
         self.assertEqual(self.storage.list_keys("voice_clones/"), [])
 
     def test_download_of_a_missing_clone_is_404(self):

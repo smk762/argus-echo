@@ -197,7 +197,7 @@ def test_prompt_assertion_checks_every_code_frame():
 @example(data=struct.pack("<Q", 5000) + b"[" * 5000)  # a header nested past the JSON parser's recursion limit
 def test_a_prompt_is_refused_with_value_error_or_is_one_valid_prompt_item(env, data):
     try:
-        metadata = tts_server._safetensors_metadata(data)
+        metadata = tts_server.safetensors_metadata(data)
     except ValueError:
         metadata = None
     else:
@@ -206,7 +206,7 @@ def test_a_prompt_is_refused_with_value_error_or_is_one_valid_prompt_item(env, d
         items = tts_server._prompt_from_safetensors(data)
     except ValueError:
         return
-    assert metadata is not None  # the header it read is one _safetensors_metadata reads too
+    assert metadata is not None  # the header it read is one safetensors_metadata reads too
     _assert_is_a_qwen_prompt(items)
 
 
@@ -255,7 +255,7 @@ def test_the_small_float_strategy_is_exact_in_every_archive_dtype(env, values):
 @given(item=prompt_items())
 def test_a_valid_prompt_round_trips(env, item):
     data = packed([item])
-    assert tts_server._safetensors_metadata(data)["engine"] == tts_server._ENGINE
+    assert tts_server.safetensors_metadata(data)["engine"] == tts_server._ENGINE
     items = tts_server._prompt_from_safetensors(data)
     _assert_is_a_qwen_prompt(items)
     assert items == [item]
@@ -470,5 +470,5 @@ def test_a_member_that_is_not_stored_or_deflated_is_refused(env, method):
         zf.writestr("prompt.safetensors", VALID_PROMPT)
     response = _import(env, buf.getvalue())
     assert response.status_code == 422, (response.status_code, response.text)
-    assert "Cannot read prompt.safetensors" in response.json()["error"]
+    assert "prompt.safetensors uses an unsupported zip compression method" in response.json()["error"]
     assert env.s3.objects == {}

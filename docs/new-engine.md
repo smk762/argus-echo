@@ -24,8 +24,8 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       `model_state`, `busy` (a bool), `idle_s`, and a memory-only `gpu` block, plus `engine`, `model`, `device` and
       **`capabilities`**, and `languages` (plus `honoured_fields` on a TTS engine; docs/api.md, Health)
       (`_health_fields()`, `_gpu_block()`). A failed load is `status: degraded`, still `200`
-      (argus-iris raises on anything else). `503 {"status": "loading"}` while loading, answered by the
-      `_UnreadyHealth` middleware (`_health_unready()`), not by `readiness=`.
+      (argus-iris raises on anything else). `503 {"status": "loading"}` while loading, answered by
+      `app.add_middleware(argus_cortex.server.UnreadyHealth, check=_health_unready)`, not by `readiness=`.
 - [ ] **A model manager**: `unloaded -> loading -> gpu <-> cpu -> unloaded`. Work holds a lease for its whole run;
       evict and unload wait for leases to drop; keep-alive timers demote GPU to RAM, then free it; a negative
       keep-alive pins that stage; a load runs shielded so a cancelled request can't strand `loading`

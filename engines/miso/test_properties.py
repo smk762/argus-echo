@@ -196,7 +196,7 @@ def _assert_is_a_miso_prompt(prompt: dict) -> None:
 @example(data=struct.pack("<Q", 5000) + b"[" * 5000, fallback="")  # nested past the JSON parser's recursion limit
 def test_a_prompt_is_refused_with_value_error_or_is_a_non_empty_float32_clip(data, fallback):
     try:
-        metadata = srv._safetensors_metadata(data)
+        metadata = srv.safetensors_metadata(data)
     except ValueError:
         metadata = None
     else:
@@ -205,7 +205,7 @@ def test_a_prompt_is_refused_with_value_error_or_is_a_non_empty_float32_clip(dat
         prompt = srv._prompt_from_safetensors(data, fallback)
     except ValueError:
         return
-    assert metadata is not None  # the header it read is one _safetensors_metadata reads too
+    assert metadata is not None  # the header it read is one safetensors_metadata reads too
     _assert_is_a_miso_prompt(prompt)
 
 
@@ -218,7 +218,7 @@ def test_a_prompt_is_refused_with_value_error_or_is_a_non_empty_float32_clip(dat
 def test_a_valid_prompt_round_trips(samples, text, speaker, rate):
     prompt = {"ref_audio": torch.tensor(samples), "ref_text": text, "speaker": speaker, "sample_rate": rate}
     data = srv._prompt_to_safetensors(prompt)
-    assert srv._safetensors_metadata(data)["engine"] == "miso"
+    assert srv.safetensors_metadata(data)["engine"] == "miso"
     loaded = srv._prompt_from_safetensors(data)
     _assert_is_a_miso_prompt(loaded)
     assert torch.equal(loaded.pop("ref_audio"), prompt.pop("ref_audio"))
@@ -464,7 +464,7 @@ def test_a_member_that_is_not_stored_or_deflated_is_refused(env, method):
         zf.writestr("prompt.safetensors", VALID_PROMPT)
     response = _import(env, buf.getvalue())
     assert response.status_code == 422, (response.status_code, response.text)
-    assert "Cannot read prompt.safetensors" in response.json()["error"]
+    assert "prompt.safetensors uses an unsupported zip compression method" in response.json()["error"]
     assert _stored(env) == set()
 
 

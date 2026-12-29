@@ -2687,6 +2687,39 @@ def test_every_engine_installs_cortex_body_cap_and_defines_no_local_copy() -> No
         assert not local_caps, f"{path.relative_to(ROOT)} defines local body-cap class(es): {local_caps}"
 
 
+# What the engines take from argus-cortex, each of which was once a copy in two or more of them (#401).
+_CORTEX_HELPERS = frozenset(
+    {
+        "env_float",
+        "get_float",
+        "is_s3_not_found",
+        "read_member",
+        "safetensors_metadata",
+        "slug_id",
+        "time_stretch",
+        "TimeStretcher",
+        "UnreadyHealth",
+    }
+)
+
+
+def _own_copies(source: str) -> list[str]:
+    """The cortex helpers *source* defines for itself, at any depth, with or without a leading underscore."""
+    defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    names = (node.name for node in ast.walk(ast.parse(source)) if isinstance(node, defs))
+    return sorted(name for name in names if name.lstrip("_") in _CORTEX_HELPERS)
+
+
+def test_no_engine_defines_its_own_copy_of_a_cortex_helper() -> None:
+    for path in _http_engine_servers():
+        assert not (copies := _own_copies(path.read_text())), f"{path.relative_to(ROOT)}: {copies}"
+    assert _own_copies("class _TimeStretcher: ...\ndef f():\n    def read_member(): ...") == [
+        "_TimeStretcher",
+        "read_member",
+    ]
+    assert _own_copies("from argus_cortex.fs import slug_id\nx = slug_id('a')") == []
+
+
 def _dotted(node: ast.AST) -> str | None:
     """``a.b.c`` as written, or None for anything but a name and its attributes."""
     if isinstance(node, ast.Name):

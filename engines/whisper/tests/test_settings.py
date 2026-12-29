@@ -1,4 +1,4 @@
-"""Numeric settings read at import: a blank value means the default, as argus_cortex.settings.get_int reads ints."""
+"""Numeric settings read at import: a blank value, or one that is not a finite number, means the default."""
 
 import os
 import subprocess
@@ -6,32 +6,12 @@ import sys
 
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-import stt_server  # noqa: E402
-
 HERE = os.path.join(os.path.dirname(__file__), "..")
 
 
-@pytest.mark.parametrize("raw", ["", "   "])
-def test_a_blank_float_setting_is_the_default(monkeypatch, raw):
-    monkeypatch.setenv("STT_TEST_FLOAT", raw)
-    assert stt_server._env_float("STT_TEST_FLOAT", 300.0) == 300.0
-
-
-@pytest.mark.parametrize("raw", ["abc", "nan", "inf", "-inf"])
-def test_a_float_setting_that_is_not_a_finite_number_is_the_default(monkeypatch, raw):
-    monkeypatch.setenv("STT_TEST_FLOAT", raw)
-    assert stt_server._env_float("STT_TEST_FLOAT", 30.0) == 30.0
-
-
-def test_a_float_setting_is_read(monkeypatch):
-    monkeypatch.setenv("STT_TEST_FLOAT", " -1.5 ")
-    assert stt_server._env_float("STT_TEST_FLOAT", 30.0) == -1.5
-
-
-def test_the_server_imports_with_its_float_settings_blank():
-    env = dict(os.environ, ARGUS_ENV_FILE="off", STT_KEEP_ALIVE_GPU="", STT_QUEUE_TIMEOUT_S="", STT_MAX_UPLOAD_MB="")
+@pytest.mark.parametrize("raw", ["", "abc", "nan"])
+def test_a_float_setting_that_is_not_a_finite_number_is_the_default_at_import(raw):
+    env = dict(os.environ, ARGUS_ENV_FILE="off", STT_KEEP_ALIVE_GPU=raw, STT_QUEUE_TIMEOUT_S=raw, STT_MAX_UPLOAD_MB=raw)
     out = subprocess.run(
         [
             sys.executable,

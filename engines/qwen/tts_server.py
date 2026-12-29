@@ -76,16 +76,26 @@ import structlog
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
 from argus_cortex.auth import admin_bearer, check_bearer
-from argus_cortex.fs import PathRefused, safe_join
+from argus_cortex.fs import PathRefused, safe_join, slug_id
 from argus_cortex.gpu import aregistered, coordinator_from_env
 
 # sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
 # idle unload) is not hashed again.
 from argus_cortex.hashing import sha256_cached as _sha256
-from argus_cortex.limits import DEFAULT_SAMPLE_RATES, BadInput, TooLarge, open_audio, read_upload
+from argus_cortex.limits import (
+    DEFAULT_SAMPLE_RATES,
+    BadInput,
+    TooLarge,
+    open_audio,
+    read_member,
+    read_upload,
+    safetensors_metadata,
+    time_stretch,
+)
 from argus_cortex.net import is_loopback_host
-from argus_cortex.server import BodyCap
+from argus_cortex.server import BodyCap, UnreadyHealth
 from argus_cortex.service import DependencyCheck, install_health
+from argus_cortex.store import is_s3_not_found, s3_public_url
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -575,127 +585,6 @@ def _effective_speed(speed) -> float:
     return min(SPEED_MAX, max(SPEED_MIN, float(speed)))
 
 
-class _TimeStretcher:
-    """Pitch-preserving time-stretch (WSOLA) that works on a stream.
-
-    Output frames of 40 ms are taken every 20 ms of output from input positions ``speed`` times as far apart, each
-    shifted by up to 10 ms to the offset that best continues the previous frame, and overlap-added under a Hann
-    window. Waveform-similarity overlap-add keeps the pitch and suits speech (no phase-vocoder phasiness), and needs
-    only a little look-ahead, so a stream can be stretched chunk by chunk. A frame is taken only once all the input it
-    may read has arrived, so the output does not depend on how the input was chunked: a stream's concatenated output
-    equals one ``push`` of the whole clip. The output is ``round(len(input) / speed)`` samples long.
-    """
-
-    def __init__(self, speed: float, sample_rate: int) -> None:
-        import numpy as np
-
-        self.speed = float(speed)
-        self._frame = max(4, 2 * (int(sample_rate * 0.02) // 2) * 2)  # 40 ms, even, so the hop is half of it
-        self._hop = self._frame // 2  # synthesis hop
-        self._tol = self._hop // 2  # search ±10 ms
-        n = np.arange(self._frame)
-        self._window = (0.5 - 0.5 * np.cos(2 * np.pi * n / self._frame)).astype(np.float64)  # periodic: sums to 1
-        self._in = np.zeros(0, dtype=np.float64)
-        self._in_base = 0  # absolute input index of self._in[0]
-        self._in_total = 0
-        # Output buffers grow geometrically (capacity past _out_len is zeros), so one push of a whole clip costs
-        # linear time, not a copy of the whole buffer per frame.
-        self._out = np.zeros(0, dtype=np.float64)
-        self._wsum = np.zeros(0, dtype=np.float64)
-        self._out_len = 0  # samples of self._out written to
-        self._out_base = 0  # absolute output index of self._out[0]
-        self._k = 0  # next frame
-        self._prev = None  # input position of the previous frame
-
-    def _available(self, end: int) -> bool:
-        return end <= self._in_base + self._in.size
-
-    def _take(self, start: int, length: int):
-        lo = start - self._in_base
-        return self._in[lo : lo + length]
-
-    def _next_frame(self) -> bool:
-        """Overlap-add frame ``self._k`` if its input has arrived. False when it has to wait."""
-        import numpy as np
-
-        nominal = int(round(self._k * self._hop * self.speed))
-        if self._prev is None:
-            pos = nominal
-            if not self._available(pos + self._frame):
-                return False
-        else:
-            ref_start = self._prev + self._hop
-            lo = max(0, nominal - self._tol)
-            hi = nominal + self._tol
-            if not self._available(max(ref_start, hi) + self._frame):
-                return False
-            ref = self._take(ref_start, self._frame)
-            seg = self._take(lo, hi - lo + self._frame)
-            score = np.correlate(seg, ref, mode="valid")
-            pos = lo + int(np.argmax(score))
-        self._prev = pos
-        start = self._k * self._hop - self._out_base
-        end = start + self._frame
-        if end > self._out.size:
-            grown = max(end, 2 * self._out.size)
-            self._out = np.concatenate([self._out, np.zeros(grown - self._out.size)])
-            self._wsum = np.concatenate([self._wsum, np.zeros(grown - self._wsum.size)])
-        self._out_len = max(self._out_len, end)
-        self._out[start : start + self._frame] += self._window * self._take(pos, self._frame)
-        self._wsum[start : start + self._frame] += self._window
-        self._k += 1
-        return True
-
-    def _emit(self, upto: int):
-        """Finished output up to absolute output index ``upto``, normalised by the window sum."""
-        import numpy as np
-
-        n = max(0, min(upto - self._out_base, self._out_len))
-        out, wsum = self._out[:n], self._wsum[:n]
-        done = np.divide(out, wsum, out=np.zeros_like(out), where=wsum > 1e-6).astype(np.float32)
-        self._out, self._wsum = self._out[n:], self._wsum[n:]
-        self._out_len -= n
-        self._out_base += n
-        # Input before the next frame's earliest read is never needed again.
-        keep_from = min(int(round(self._k * self._hop * self.speed)) - self._tol, (self._prev or 0) + self._hop)
-        drop = max(0, min(keep_from - self._in_base, self._in.size))
-        self._in = self._in[drop:]
-        self._in_base += drop
-        return done
-
-    def push(self, chunk):
-        """Stretch the next chunk of input; returns the output now final (possibly empty)."""
-        import numpy as np
-
-        chunk = np.asarray(chunk, dtype=np.float64).reshape(-1)
-        self._in = np.concatenate([self._in, chunk])
-        self._in_total += chunk.size
-        while self._next_frame():
-            pass
-        # Samples before frame k's start have every contribution they will get.
-        return self._emit(self._k * self._hop)
-
-    def finish(self):
-        """The rest of the output, once the input has ended."""
-        import numpy as np
-
-        total = int(round(self._in_total / self.speed))
-        self._in = np.concatenate([self._in, np.zeros(2 * self._frame + int(self._hop * self.speed) + 2)])
-        while self._k * self._hop < total and self._next_frame():
-            pass
-        return self._emit(total)
-
-
-def _time_stretch(audio, speed: float, sample_rate: int):
-    """``audio`` played ``speed`` times as fast, pitch kept. Returns ``audio`` itself at 1.0."""
-    if speed == 1.0:
-        return audio
-    import numpy as np
-
-    stretcher = _TimeStretcher(speed, sample_rate)
-    return np.concatenate([stretcher.push(audio), stretcher.finish()])
-
-
 def _stretched(render, speed):
     """``render(text)`` with its output time-stretched to ``speed`` (``_effective_speed``). ``render`` itself at
     1.0. The stretch runs in the caller's thread, the generation thread."""
@@ -710,7 +599,7 @@ def _stretched(render, speed):
         import numpy as np
 
         audio = np.concatenate([np.asarray(a, dtype=np.float32).reshape(-1) for a in audio_arrays])
-        return [_time_stretch(audio, speed, int(sample_rate))], sample_rate
+        return [time_stretch(audio, speed, int(sample_rate))], sample_rate
 
     return run
 
@@ -1255,8 +1144,7 @@ def _s3_public_url() -> str:
     """The public base of returned URLs: S3_PUBLIC_URL, or the endpoint and bucket the objects went to (path-style)
     when it is unset or empty. It used to default to http://localhost:9000/voice whatever those two were, and to
     nothing under compose, so the URLs resolved to no stored object."""
-    explicit = S3_PUBLIC_URL.strip().rstrip("/")
-    return explicit or f"{S3_ENDPOINT_URL.strip().rstrip('/')}/{S3_BUCKET_NAME.strip()}"
+    return s3_public_url(S3_PUBLIC_URL, S3_ENDPOINT_URL, S3_BUCKET_NAME)
 
 
 def _get_s3_client():
@@ -1370,7 +1258,7 @@ def _s3_error_code(exc: Exception) -> str:
 
 def _refuse_unmigrated(clone_id: str, exc: Exception) -> None:
     """Raise ``CloneNotMigratedError`` if a clone whose prompt could not be read is still an older version's pickle."""
-    missing = _s3_error_code(exc) in ("404", "NoSuchKey", "NotFound")
+    missing = is_s3_not_found(exc)
     if missing and _s3_object_exists(clone_id):
         logger.error("clone_not_migrated", clone_id=clone_id)
         raise CloneNotMigratedError(clone_id) from exc
@@ -1393,7 +1281,7 @@ def _get_clone_prompt(clone_id: str):
         error_code = _s3_error_code(exc) or "Unknown"
         _refuse_unmigrated(clone_id, exc)
         logger.error("clone_prompt_s3_error", clone_id=clone_id, error_code=error_code)
-        if error_code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             raise RequestRefused(f"Voice clone prompt not found: {clone_id}") from exc
         raise
     try:
@@ -2109,8 +1997,7 @@ def _s3_object_exists(key: str) -> bool:
     try:
         _get_s3_client().head_object(Bucket=S3_BUCKET_NAME, Key=key)
     except ClientError as exc:
-        code = _s3_error_code(exc)
-        if code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             return False
         raise
     return True
@@ -2153,7 +2040,7 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, f"voice_clones/{companion_id}/meta.json", buf)
     except ClientError as exc:
-        if _s3_error_code(exc) in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             return False
         raise  # S3 failing is not "no owner": the route answers 500
     except ValueError as exc:
@@ -2448,8 +2335,7 @@ def _read_s3_bytes(key: str) -> bytes | None:
     try:
         _get_s3_client().download_fileobj(S3_BUCKET_NAME, key, buf)
     except ClientError as exc:
-        code = _s3_error_code(exc)
-        if code in ("404", "NoSuchKey", "NotFound"):
+        if is_s3_not_found(exc):
             return None
         raise
     return buf.getvalue()
@@ -2716,25 +2602,6 @@ def _prompt_to_safetensors(items: list) -> bytes:
     return save(arrays, metadata=metadata)
 
 
-def _safetensors_metadata(data: bytes) -> dict:
-    """The ``__metadata__`` string map from a safetensors header, read as JSON (no tensors)."""
-    if len(data) < 8:
-        raise ValueError("prompt.safetensors is truncated")
-    header_len = int.from_bytes(data[:8], "little")
-    if header_len > len(data) - 8:
-        raise ValueError("prompt.safetensors has a malformed header")
-    try:
-        header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    except (ValueError, RecursionError) as exc:  # RecursionError: JSON nested past the parser's limit
-        raise ValueError(f"prompt.safetensors has a malformed header: {exc}") from exc
-    if not isinstance(header, dict):
-        raise ValueError("prompt.safetensors has a malformed header")
-    metadata = header.get("__metadata__") or {}
-    if not (isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values())):
-        raise ValueError("prompt.safetensors metadata must map names to strings")
-    return metadata
-
-
 def _prompt_from_safetensors(data: bytes) -> list:
     """Parse a prompt.safetensors, uploaded or stored, into ``[VoiceClonePromptItem]``, validated by
     _validate_prompt. Only safetensors' own parser touches the bytes (into numpy arrays): no pickle, no
@@ -2742,7 +2609,7 @@ def _prompt_from_safetensors(data: bytes) -> list:
     import numpy as np
     from safetensors.numpy import load
 
-    metadata = _safetensors_metadata(data)
+    metadata = safetensors_metadata(data, what="prompt.safetensors")
     engine = metadata.get("engine")
     if engine is not None and engine.strip().lower() not in (_ENGINE, "qwen"):
         raise ValueError(f"prompt.safetensors is a {engine[:32]!r} clone, not a Qwen one")
@@ -2927,15 +2794,6 @@ async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_
 # ── POST /clones/import ───────────────────────────────────────────────────────
 
 
-def _slug_id(value: str) -> str:
-    """A valid companion id (``_COMPANION_ID_RE``) from free text."""
-    s = (value or "").strip().lower()
-    out = "".join(ch if ch.isascii() and ch.isalnum() else "-" for ch in s).strip("-")
-    while "--" in out:
-        out = out.replace("--", "-")
-    return out[:64].strip("-") or f"imported-{int(time.time())}"
-
-
 _MAX_ARCHIVE_ENTRIES = 16
 # The upload itself: a prompt.safetensors at its cap plus a little for meta.json and zip overhead.
 _MAX_ARCHIVE_BYTES = _MAX_PROMPT_BYTES + 1024 * 1024
@@ -2943,33 +2801,6 @@ _MAX_ARCHIVE_BYTES = _MAX_PROMPT_BYTES + 1024 * 1024
 
 class CloneExistsError(Exception):
     """The import's target companion_id already has a clone (and replace was not set)."""
-
-
-def _read_member(z, name: str, limit: int) -> bytes:
-    """Read one archive member, refusing it past ``limit`` bytes by its declared
-    size and by what decompression actually yields (a header can lie)."""
-    import zipfile
-
-    info = z.getinfo(name)
-    if info.file_size > limit:
-        raise ValueError(f"{name} is unexpectedly large")
-    # zipfile reads a deflated member only as far as it is asked to (limit + 1 below), but it can't bound reading a
-    # bzip2, LZMA or zstd one, so the cap would not hold for those. This engine's own archives are deflated.
-    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-        raise ValueError(
-            f"Cannot read {name} from the archive: it is compressed with a method this engine doesn't import "
-            "(only stored and deflated members are read)"
-        )
-    try:
-        with z.open(name) as f:
-            data = f.read(limit + 1)
-    except Exception as exc:
-        # The archive is in memory, so whatever else zipfile or the decompressor raises is the archive's fault: a bad
-        # CRC, an encrypted member, a corrupt or truncated stream.
-        raise ValueError(f"Cannot read {name} from the archive: {exc}") from exc
-    if len(data) > limit:
-        raise ValueError(f"{name} is unexpectedly large")
-    return data
 
 
 def _parse_clone_archive(zip_bytes: bytes, companion_override: str, name_override: str) -> tuple[str, list, dict]:
@@ -2994,7 +2825,7 @@ def _parse_clone_archive(zip_bytes: bytes, companion_override: str, name_overrid
     src_meta: dict = {}
     meta_name = next((n for n in names if n.rsplit("/", 1)[-1] == "meta.json"), None)
     if meta_name:
-        meta_raw = _read_member(z, meta_name, _MAX_META_BYTES)  # oversized: ValueError → 422
+        meta_raw = read_member(z, meta_name, _MAX_META_BYTES)  # oversized: ValueError → 422
         try:
             src_meta = json.loads(meta_raw.decode("utf-8"))
         except (ValueError, RecursionError):  # RecursionError: JSON nested past the parser's limit
@@ -3017,14 +2848,14 @@ def _parse_clone_archive(zip_bytes: bytes, companion_override: str, name_overrid
                 "this version: its download now produces prompt.safetensors."
             )
         raise ValueError(f"Archive does not contain {_ARCHIVE_PROMPT}")
-    items = _prompt_from_safetensors(_read_member(z, prompt_name, _MAX_PROMPT_BYTES))
+    items = _prompt_from_safetensors(read_member(z, prompt_name, _MAX_PROMPT_BYTES))
 
     def _text(value) -> str:
         return value.strip() if isinstance(value, str) else ""
 
     companion_id = _text(companion_override) or _text(src_meta.get("companion_id"))
-    companion_id = _slug_id(companion_id or _text(name_override) or _text(src_meta.get("name")) or "imported-voice")
-    if not _COMPANION_ID_RE.fullmatch(companion_id):  # _slug_id guarantees it; belt and braces
+    companion_id = slug_id(companion_id or _text(name_override) or _text(src_meta.get("name")) or "imported-voice")
+    if not _COMPANION_ID_RE.fullmatch(companion_id):  # slug_id guarantees it; belt and braces
         raise ValueError(_COMPANION_ID_ERROR)
     return companion_id, items, src_meta
 
@@ -3427,27 +3258,10 @@ async def _model_check() -> DependencyCheck:
     return DependencyCheck(ok=not failed, detail="error" if failed else None)
 
 
-class _UnreadyHealth:
-    """Answers ``GET /health`` with the engine's own ``503`` while it cannot serve (``_health_unready``); every
-    other request, and ``/health`` while it serves, goes on to the app. Pure ASGI, so streams are not buffered."""
-
-    def __init__(self, app) -> None:
-        self.app = app
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/health":
-            body = await _health_unready()
-            if body is not None:
-                response = JSONResponse(body, status_code=503, headers={"Cache-Control": "no-store"})
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
-
-
 # GET /health is argus-cortex's ServiceHealth (service, version, status, started_at, capabilities, checks, build,
 # peer) with ResidentHealth's fields and the engine's own beside it. No readiness=: the 503s stay the ones above,
 # which the container healthcheck reads. The check only reads state, so it is not cached.
-app.add_middleware(_UnreadyHealth)
+app.add_middleware(UnreadyHealth, check=_health_unready)
 install_health(
     app,
     service="argus-echo",

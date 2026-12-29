@@ -214,7 +214,7 @@ class UploadCapTest(unittest.TestCase):
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("prompt.safetensors", b"")
             zf.writestr("meta.json", b" " * (srv._MAX_META_BYTES + 1))
-        with self.assertRaisesRegex(ValueError, "meta.json is unexpectedly large"):
+        with self.assertRaisesRegex(ValueError, "meta.json is larger than"):
             srv._import_clone(buf.getvalue(), "", "")
 
 
