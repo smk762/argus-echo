@@ -43,12 +43,6 @@
  ],
  "entries": [
   {
-   "rule": "credential-plain-http",
-   "path": "engines/grok/grok_server.py",
-   "text": "return {\"Authorization\": f\"Bearer {_api_key()}\"}",
-   "count": 1
-  },
-  {
    "rule": "dockerfile-user-copy",
    "path": "tests/test_repo_rules.py",
    "text": "elif keyword == \"USER\":",
