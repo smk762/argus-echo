@@ -23,6 +23,7 @@ except ImportError:
 
 import numpy as np  # noqa: E402
 import tts_server  # noqa: E402
+from argus_cortex.limits import TimeStretcher, time_stretch
 from test_stream import S1, S2, S3, TEXT, Collector, _manager, _post  # noqa: E402
 
 SR = 24000
@@ -143,7 +144,7 @@ class StretchCostTest(unittest.TestCase):
         for speed in (0.7, 1.5):
             copied.clear()
             with mock.patch.object(np, "concatenate", counting):
-                stretcher = tts_server.TimeStretcher(speed, sr)
+                stretcher = TimeStretcher(speed, sr)
                 out = real([stretcher.push(audio), stretcher.finish()])
             self.assertEqual(out.size, round(audio.size / speed))
             # Input concatenation per push/finish plus geometric output growth: a few clip lengths, where growing by
@@ -154,8 +155,8 @@ class StretchCostTest(unittest.TestCase):
         sr = 24000
         rng = np.random.default_rng(0)
         audio = rng.standard_normal(3 * sr).astype(np.float32)
-        whole = tts_server.time_stretch(audio, 1.3, sr)
-        stretcher = tts_server.TimeStretcher(1.3, sr)
+        whole = time_stretch(audio, 1.3, sr)
+        stretcher = TimeStretcher(1.3, sr)
         parts = [stretcher.push(audio[i : i + 1999]) for i in range(0, audio.size, 1999)] + [stretcher.finish()]
         np.testing.assert_array_equal(np.concatenate(parts), whole)
 

@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from argus_cortex.limits import TimeStretcher, time_stretch
 import torch
 
 import miso_server as srv
@@ -107,9 +108,9 @@ class SpeedTest(unittest.TestCase):
 
     def test_stretcher_output_does_not_depend_on_chunking(self):
         audio = _tone(SR)
-        whole = srv.time_stretch(audio, 1.3, SR)
+        whole = time_stretch(audio, 1.3, SR)
         rng = np.random.default_rng(0)
-        stretcher, parts, i = srv.TimeStretcher(1.3, SR), [], 0
+        stretcher, parts, i = TimeStretcher(1.3, SR), [], 0
         while i < audio.size:
             n = int(rng.integers(1, 3000))
             parts.append(stretcher.push(audio[i : i + n]))
@@ -118,8 +119,8 @@ class SpeedTest(unittest.TestCase):
         np.testing.assert_array_equal(np.concatenate(parts), whole)
 
     def test_tiny_and_empty_clips(self):
-        self.assertEqual(srv.time_stretch(_tone(100), 1.5, SR).size, 67)
-        self.assertEqual(srv.time_stretch(_tone(0), 0.7, SR).size, 0)
+        self.assertEqual(time_stretch(_tone(100), 1.5, SR).size, 67)
+        self.assertEqual(time_stretch(_tone(0), 0.7, SR).size, 0)
 
 
 class StretchCostTest(unittest.TestCase):
@@ -130,7 +131,7 @@ class StretchCostTest(unittest.TestCase):
         audio = np.sin(2 * np.pi * 220 * np.arange(60 * sr) / sr).astype(np.float32)  # 60 s
 
         for speed in (0.7, 1.5):
-            stretcher = srv.TimeStretcher(speed, sr)
+            stretcher = TimeStretcher(speed, sr)
             real_next = stretcher._next_frame
             reallocs = 0
             copied_samples = 0
@@ -159,8 +160,8 @@ class StretchCostTest(unittest.TestCase):
         sr = 24000
         rng = np.random.default_rng(0)
         audio = rng.standard_normal(3 * sr).astype(np.float32)
-        whole = srv.time_stretch(audio, 1.3, sr)
-        stretcher = srv.TimeStretcher(1.3, sr)
+        whole = time_stretch(audio, 1.3, sr)
+        stretcher = TimeStretcher(1.3, sr)
         parts = [stretcher.push(audio[i : i + 1999]) for i in range(0, audio.size, 1999)] + [stretcher.finish()]
         np.testing.assert_array_equal(np.concatenate(parts), whole)
 
