@@ -921,11 +921,23 @@ HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "snapshot_downloa
 WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 
+#: A continuation: a backslash that ends its line (Docker allows blanks after it), with the whitespace around it.
+_CONTINUATION = re.compile(r"(?P<before>[ \t]*)(?<!\\)\\[ \t]*\n(?P<after>[ \t]*)")
+
+
 def _instructions(dockerfile: str) -> list[str]:
-    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    # Docker drops a `#` line even inside a continued instruction. Joining first would paste that text into the RUN.
-    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
-    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
+    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped.
+
+    A word split by a continuation is joined with nothing between, as Docker does; whitespace on either side of the
+    break becomes one space."""
+    # Docker drops a `#` line, and a blank one, even inside a continued instruction. Joining first would paste a
+    # comment's text into the RUN, or end the instruction at the blank line.
+    lines = [
+        line
+        for line in dockerfile.replace("\r\n", "\n").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    joined = _CONTINUATION.sub(lambda m: " " if m["before"] or m["after"] else "", "\n".join(lines))
     return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
@@ -936,6 +948,19 @@ def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
 def test_instructions_drop_a_comment_inside_a_continued_instruction() -> None:
     dockerfile = "RUN apt-get install a \\\n  # note\n  b\nUSER echo\n"
     assert _instructions(dockerfile) == ["RUN apt-get install a b", "USER echo"]
+
+
+def test_instructions_join_a_word_split_by_a_continuation_without_a_space() -> None:
+    assert _instructions("FROM python:3.13\\\n-slim\nUSER echo\n") == ["FROM python:3.13-slim", "USER echo"]
+    assert _instructions("RUN a\\\n  && b\n") == ["RUN a && b"]
+
+
+def test_instructions_continue_where_docker_does() -> None:
+    # Blanks may follow the backslash, and a blank line inside a continued instruction is skipped (BuildKit warns).
+    assert _instructions("RUN a \\ \n  b\nUSER echo\n") == ["RUN a b", "USER echo"]
+    assert _instructions("RUN a \\\n\n  b\nUSER echo\n") == ["RUN a b", "USER echo"]
+    # An escaped backslash at the end of a line continues nothing.
+    assert _instructions("RUN echo a\\\\\nUSER echo\n") == ["RUN echo a\\\\", "USER echo"]
 
 
 def _is_home_env(instruction: str) -> bool:
@@ -1054,14 +1079,16 @@ _SHELL_COMMENT = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|])#[^\n
 
 
 def _shell_commands(script: str) -> list[list[str]]:
-    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") else m[0], script)
-    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+    # A backslash before a newline joins the two lines. Any other newline ends a command, as `;` does.
+    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") or m[0] == "\\\n" else m[0], script)
+    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|\n")
+    lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""  # shlex would drop the rest of the line at any `#`, even inside a word
     commands: list[list[str]] = []
     current: list[str] = []
     for tok in lex:
-        if set(tok) <= set(";&|"):
+        if tok and set(tok) <= set(";&|\n"):  # an empty word (`""`) is an argument, not a separator
             if current:
                 commands.append(current)
                 current = []
@@ -1128,6 +1155,21 @@ def test_the_shell_scan_ends_a_line_only_at_a_real_comment() -> None:
     # What a comment says is not run.
     assert _shell_commands("true # && useradd echo") == [["true"]]
     assert _shell_commands("true;# it's off\nnext") == [["true"], ["next"]]
+
+
+def test_the_shell_scan_ends_a_command_at_a_newline() -> None:
+    assert _shell_commands("cmd1 a\ncmd2 b") == [["cmd1", "a"], ["cmd2", "b"]]
+    assert _shell_commands("true # off\n\nnext") == [["true"], ["next"]]
+    # Not at one that is escaped or quoted.
+    assert _shell_commands("cmd1 a \\\n  b\ncmd2") == [["cmd1", "a", "b"], ["cmd2"]]
+    assert _shell_commands("echo 'a\nb' c") == [["echo", "a\nb", "c"]]
+    assert _run_creates_user("RUN set -e\nuseradd --uid 1000 echo", IMAGE_USER)
+
+
+def test_the_shell_scan_keeps_an_empty_quoted_argument() -> None:
+    assert _shell_commands("cmd \"\" arg && next ''") == [["cmd", "", "arg"], ["next", ""]]
+    # useradd's comment left empty: the user name after it still belongs to the same command.
+    assert _run_creates_user('RUN useradd --uid 1000 -c "" echo', IMAGE_USER)
 
 
 def test_no_engine_image_runs_as_root() -> None:
@@ -2177,7 +2219,15 @@ def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path,
 
 def _miso_locked_sync_pythons(dockerfile: str) -> list[str]:
     # Comment lines are not a live install: a dead `# uv sync --locked --python 3.12` must not satisfy the pin.
-    return re.findall(r"^(?!\s*#).*\buv sync --locked --python (\d+\.\d+)", dockerfile, flags=re.MULTILINE)
+    live = [line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")]
+    return re.findall(r"\buv sync --locked --python (\d+\.\d+)", "\n".join(live))
+
+
+def test_the_locked_sync_scan_reads_every_sync_on_a_line() -> None:
+    dockerfile = (
+        "# uv sync --locked --python 3.10\nRUN uv sync --locked --python 3.11 && uv sync --locked --python 3.12\n"
+    )
+    assert _miso_locked_sync_pythons(dockerfile) == ["3.11", "3.12"]
 
 
 def test_miso_names_one_python_everywhere() -> None:
@@ -2637,28 +2687,96 @@ def test_every_engine_installs_cortex_body_cap_and_defines_no_local_copy() -> No
         assert not local_caps, f"{path.relative_to(ROOT)} defines local body-cap class(es): {local_caps}"
 
 
+def _dotted(node: ast.AST) -> str | None:
+    """``a.b.c`` as written, or None for anything but a name and its attributes."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (base := _dotted(node.value)):
+        return f"{base}.{node.attr}"
+    return None
+
+
+def _run_at_import(node: ast.AST):
+    """*node* and what is under it, less the function bodies, which don't run when the module is imported."""
+    yield node
+    children = ast.iter_child_nodes(node)
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        children = [*node.decorator_list, node.args]
+    elif isinstance(node, ast.Lambda):
+        children = [node.args]
+    for child in children:
+        yield from _run_at_import(child)
+
+
+def _settings_apply_problem(source: str) -> str | None:
+    """Why an engine breaks CLAUDE.md's rule that it applies cortex's settings at import, before it reads its own
+    configuration (the environment, cortex's settings, or a setting from its ``declared.py``). None when it doesn't."""
+    body = ast.parse(source).body
+    settings: set[str] = set()
+    declared: set[str] = set()
+    for node in body:
+        if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
+            settings |= {a.asname or a.name for a in node.names if a.name == "settings"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "declared":
+            declared |= {a.asname or a.name for a in node.names}
+        elif isinstance(node, ast.Import):
+            settings |= {a.asname or a.name for a in node.names if a.name == "argus_cortex.settings"}
+    if not settings:
+        return "does not import argus_cortex.settings at module top level"
+
+    def reads_configuration(node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute | ast.Name):
+            return (node.attr if isinstance(node, ast.Attribute) else node.id) in ("environ", "getenv")
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            return False
+        return node.func.attr.startswith("get") and _dotted(node.func.value) in settings | declared
+
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            if isinstance(func, ast.Attribute) and func.attr == "apply" and _dotted(func.value) in settings:
+                return None
+        if any(reads_configuration(node) for node in _run_at_import(stmt)):
+            return f"reads its configuration on line {stmt.lineno}, before it calls argus_cortex.settings.apply()"
+    return "does not call argus_cortex.settings.apply() at import"
+
+
 def test_every_engine_applies_cortex_settings_at_import() -> None:
     # CLAUDE.md: each engine calls argus_cortex.settings.apply() at import before reading its configuration.
     for path in _http_engine_servers():
-        tree = ast.parse(path.read_text(), filename=str(path))
-        aliases: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
-                for alias in node.names:
-                    if alias.name == "settings":
-                        aliases.add(alias.asname or alias.name)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "argus_cortex.settings":
-                        aliases.add(alias.asname or alias.name)
-        assert aliases, f"{path.relative_to(ROOT)} does not import argus_cortex.settings at module top level"
-        applied = any(
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Attribute)
-            and stmt.value.func.attr == "apply"
-            and isinstance(stmt.value.func.value, ast.Name)
-            and stmt.value.func.value.id in aliases
-            for stmt in tree.body
-        )
-        assert applied, f"{path.relative_to(ROOT)} does not call argus_cortex.settings.apply() at import"
+        problem = _settings_apply_problem(path.read_text())
+        assert problem is None, f"{path.relative_to(ROOT)} {problem}"
+
+
+def test_the_settings_scan_accepts_every_way_to_name_the_module() -> None:
+    for source in (
+        "from argus_cortex import settings\nsettings.apply()",
+        "from argus_cortex import settings as suite\nsuite.apply()",
+        "import argus_cortex.settings\nargus_cortex.settings.apply()",
+        "import argus_cortex.settings as suite\nsuite.apply()",
+    ):
+        assert _settings_apply_problem(source) is None, source
+    assert _settings_apply_problem("import os") == "does not import argus_cortex.settings at module top level"
+    for source in (
+        "from argus_cortex import settings\nother.apply()",
+        "import argus_cortex.settings\nargus_cortex.apply()",
+        "from argus_cortex import settings\ndef main():\n    settings.apply()",
+    ):
+        assert _settings_apply_problem(source) == "does not call argus_cortex.settings.apply() at import", source
+
+
+def test_the_settings_scan_refuses_configuration_read_before_apply() -> None:
+    head = "import os\nfrom argus_cortex import settings\nfrom declared import API_TOKEN\n"
+    for read in (
+        'PORT = os.getenv("PORT")',
+        'PORT = os.environ["PORT"]',
+        'PORT = settings.get_int("PORT", 1)',
+        "TOKEN = API_TOKEN.get()",
+        'def f(port=os.getenv("PORT")): ...',
+        'class C:\n    port = os.getenv("PORT")',
+    ):
+        problem = _settings_apply_problem(f"{head}{read}\nsettings.apply()")
+        assert problem and "on line" in problem, read
+        assert _settings_apply_problem(f"{head}settings.apply()\n{read}") is None, read
+    # A function's body runs when it is called, not at import.
+    assert _settings_apply_problem(f'{head}def port():\n    return os.getenv("PORT")\nsettings.apply()') is None
