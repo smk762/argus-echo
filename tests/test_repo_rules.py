@@ -1079,14 +1079,16 @@ _SHELL_COMMENT = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|])#[^\n
 
 
 def _shell_commands(script: str) -> list[list[str]]:
-    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") else m[0], script)
-    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+    # A backslash before a newline joins the two lines. Any other newline ends a command, as `;` does.
+    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") or m[0] == "\\\n" else m[0], script)
+    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|\n")
+    lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""  # shlex would drop the rest of the line at any `#`, even inside a word
     commands: list[list[str]] = []
     current: list[str] = []
     for tok in lex:
-        if tok and set(tok) <= set(";&|"):  # an empty word (`""`) is an argument, not a separator
+        if tok and set(tok) <= set(";&|\n"):  # an empty word (`""`) is an argument, not a separator
             if current:
                 commands.append(current)
                 current = []
@@ -1153,6 +1155,15 @@ def test_the_shell_scan_ends_a_line_only_at_a_real_comment() -> None:
     # What a comment says is not run.
     assert _shell_commands("true # && useradd echo") == [["true"]]
     assert _shell_commands("true;# it's off\nnext") == [["true"], ["next"]]
+
+
+def test_the_shell_scan_ends_a_command_at_a_newline() -> None:
+    assert _shell_commands("cmd1 a\ncmd2 b") == [["cmd1", "a"], ["cmd2", "b"]]
+    assert _shell_commands("true # off\n\nnext") == [["true"], ["next"]]
+    # Not at one that is escaped or quoted.
+    assert _shell_commands("cmd1 a \\\n  b\ncmd2") == [["cmd1", "a", "b"], ["cmd2"]]
+    assert _shell_commands("echo 'a\nb' c") == [["echo", "a\nb", "c"]]
+    assert _run_creates_user("RUN set -e\nuseradd --uid 1000 echo", IMAGE_USER)
 
 
 def test_the_shell_scan_keeps_an_empty_quoted_argument() -> None:
