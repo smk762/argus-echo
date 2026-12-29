@@ -2712,30 +2712,40 @@ def _settings_apply_problem(source: str) -> str | None:
     """Why an engine breaks CLAUDE.md's rule that it applies cortex's settings at import, before it reads its own
     configuration (the environment, cortex's settings, or a setting from its ``declared.py``). None when it doesn't."""
     body = ast.parse(source).body
-    settings: set[str] = set()
-    declared: set[str] = set()
+    settings: set[str] = set()  # names for the module argus_cortex.settings
+    functions: dict[str, str] = {}  # names imported from it, each with the name it has there
+    declared: set[str] = set()  # names for declared.py, and for what is imported from it
     for node in body:
         if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
             settings |= {a.asname or a.name for a in node.names if a.name == "settings"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "argus_cortex.settings":
+            functions |= {a.asname or a.name: a.name for a in node.names}
         elif isinstance(node, ast.ImportFrom) and node.module == "declared":
             declared |= {a.asname or a.name for a in node.names}
         elif isinstance(node, ast.Import):
             settings |= {a.asname or a.name for a in node.names if a.name == "argus_cortex.settings"}
-    if not settings:
+            declared |= {a.asname or a.name for a in node.names if a.name == "declared"}
+    if not (settings or functions):
         return "does not import argus_cortex.settings at module top level"
 
     def reads_configuration(node: ast.AST) -> bool:
         if isinstance(node, ast.Attribute | ast.Name):
             return (node.attr if isinstance(node, ast.Attribute) else node.id) in ("environ", "getenv")
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if not (isinstance(node, ast.Call) and (called := _dotted(node.func))):
             return False
-        return node.func.attr.startswith("get") and _dotted(node.func.value) in settings | declared
+        owner, _, name = called.rpartition(".")
+        if not owner:
+            return functions.get(name, "").startswith("get")
+        # declared.API_TOKEN.get() reads through the module, so any name under a declared one counts.
+        of_declared = any(owner == known or owner.startswith(f"{known}.") for known in declared)
+        return name.startswith("get") and (owner in settings or of_declared)
 
+    applies = {f"{module}.apply" for module in settings} | {n for n, name in functions.items() if name == "apply"}
     for stmt in body:
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            func = stmt.value.func
-            if isinstance(func, ast.Attribute) and func.attr == "apply" and _dotted(func.value) in settings:
-                return None
+        # A call inside an ``if`` or a ``try`` doesn't count: it may not run.
+        value = stmt.value if isinstance(stmt, ast.Expr | ast.Assign | ast.AnnAssign) else None
+        if isinstance(value, ast.Call) and _dotted(value.func) in applies:
+            return None
         if any(reads_configuration(node) for node in _run_at_import(stmt)):
             return f"reads its configuration on line {stmt.lineno}, before it calls argus_cortex.settings.apply()"
     return "does not call argus_cortex.settings.apply() at import"
@@ -2754,6 +2764,10 @@ def test_the_settings_scan_accepts_every_way_to_name_the_module() -> None:
         "from argus_cortex import settings as suite\nsuite.apply()",
         "import argus_cortex.settings\nargus_cortex.settings.apply()",
         "import argus_cortex.settings as suite\nsuite.apply()",
+        "from argus_cortex.settings import apply\napply()",
+        "from argus_cortex.settings import apply as load\nload()",
+        "from argus_cortex import settings\nloaded = settings.apply()",
+        "from argus_cortex import settings\nloaded: object = settings.apply()",
     ):
         assert _settings_apply_problem(source) is None, source
     assert _settings_apply_problem("import os") == "does not import argus_cortex.settings at module top level"
@@ -2761,6 +2775,8 @@ def test_the_settings_scan_accepts_every_way_to_name_the_module() -> None:
         "from argus_cortex import settings\nother.apply()",
         "import argus_cortex.settings\nargus_cortex.apply()",
         "from argus_cortex import settings\ndef main():\n    settings.apply()",
+        "from argus_cortex.settings import get_int\napply()",
+        "from argus_cortex.settings import apply\nstarted = apply",
     ):
         assert _settings_apply_problem(source) == "does not call argus_cortex.settings.apply() at import", source
 
@@ -2778,5 +2794,15 @@ def test_the_settings_scan_refuses_configuration_read_before_apply() -> None:
         problem = _settings_apply_problem(f"{head}{read}\nsettings.apply()")
         assert problem and "on line" in problem, read
         assert _settings_apply_problem(f"{head}settings.apply()\n{read}") is None, read
+    for imported, read in (
+        ("import declared", "TOKEN = declared.API_TOKEN.get()"),
+        ("import declared", "TOKEN = declared.SETTINGS.get('API_TOKEN')"),
+        ("import declared as own", "TOKEN = own.API_TOKEN.get()"),
+        ("from argus_cortex.settings import get_int", 'PORT = get_int("PORT", 1)'),
+        ("from argus_cortex.settings import get_int as number", 'PORT = number("PORT", 1)'),
+    ):
+        problem = _settings_apply_problem(f"{head}{imported}\n{read}\nsettings.apply()")
+        assert problem and "on line 5" in problem, read
+        assert _settings_apply_problem(f"{head}{imported}\nsettings.apply()\n{read}") is None, read
     # A function's body runs when it is called, not at import.
     assert _settings_apply_problem(f'{head}def port():\n    return os.getenv("PORT")\nsettings.apply()') is None
