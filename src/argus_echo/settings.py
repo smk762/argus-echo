@@ -470,7 +470,13 @@ _GROK_SETTINGS = (
         secret=True,
         section=_GROK,
     ),
-    Setting("GROK_API_BASE", "xAI's API; the key is sent here.", default="https://api.x.ai/v1", section=_GROK),
+    Setting(
+        "GROK_API_BASE",
+        "xAI's API; the key is sent here. Plain http is refused unless the host is loopback or in\n"
+        "ARGUS_PLAIN_HTTP_KEY_HOSTS (set that in the suite file: compose passes it to Miso only).",
+        default="https://api.x.ai/v1",
+        section=_GROK,
+    ),
     Setting("GROK_DEFAULT_VOICE", "Voice for a request that names none.", default="eve", section=_GROK),
     Setting(
         "GROK_MAX_CHARS",
