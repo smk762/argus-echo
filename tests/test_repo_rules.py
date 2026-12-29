@@ -2687,28 +2687,96 @@ def test_every_engine_installs_cortex_body_cap_and_defines_no_local_copy() -> No
         assert not local_caps, f"{path.relative_to(ROOT)} defines local body-cap class(es): {local_caps}"
 
 
+def _dotted(node: ast.AST) -> str | None:
+    """``a.b.c`` as written, or None for anything but a name and its attributes."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (base := _dotted(node.value)):
+        return f"{base}.{node.attr}"
+    return None
+
+
+def _run_at_import(node: ast.AST):
+    """*node* and what is under it, less the function bodies, which don't run when the module is imported."""
+    yield node
+    children = ast.iter_child_nodes(node)
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        children = [*node.decorator_list, node.args]
+    elif isinstance(node, ast.Lambda):
+        children = [node.args]
+    for child in children:
+        yield from _run_at_import(child)
+
+
+def _settings_apply_problem(source: str) -> str | None:
+    """Why an engine breaks CLAUDE.md's rule that it applies cortex's settings at import, before it reads its own
+    configuration (the environment, cortex's settings, or a setting from its ``declared.py``). None when it doesn't."""
+    body = ast.parse(source).body
+    settings: set[str] = set()
+    declared: set[str] = set()
+    for node in body:
+        if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
+            settings |= {a.asname or a.name for a in node.names if a.name == "settings"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "declared":
+            declared |= {a.asname or a.name for a in node.names}
+        elif isinstance(node, ast.Import):
+            settings |= {a.asname or a.name for a in node.names if a.name == "argus_cortex.settings"}
+    if not settings:
+        return "does not import argus_cortex.settings at module top level"
+
+    def reads_configuration(node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute | ast.Name):
+            return (node.attr if isinstance(node, ast.Attribute) else node.id) in ("environ", "getenv")
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            return False
+        return node.func.attr.startswith("get") and _dotted(node.func.value) in settings | declared
+
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            if isinstance(func, ast.Attribute) and func.attr == "apply" and _dotted(func.value) in settings:
+                return None
+        if any(reads_configuration(node) for node in _run_at_import(stmt)):
+            return f"reads its configuration on line {stmt.lineno}, before it calls argus_cortex.settings.apply()"
+    return "does not call argus_cortex.settings.apply() at import"
+
+
 def test_every_engine_applies_cortex_settings_at_import() -> None:
     # CLAUDE.md: each engine calls argus_cortex.settings.apply() at import before reading its configuration.
     for path in _http_engine_servers():
-        tree = ast.parse(path.read_text(), filename=str(path))
-        aliases: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
-                for alias in node.names:
-                    if alias.name == "settings":
-                        aliases.add(alias.asname or alias.name)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "argus_cortex.settings":
-                        aliases.add(alias.asname or alias.name)
-        assert aliases, f"{path.relative_to(ROOT)} does not import argus_cortex.settings at module top level"
-        applied = any(
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Attribute)
-            and stmt.value.func.attr == "apply"
-            and isinstance(stmt.value.func.value, ast.Name)
-            and stmt.value.func.value.id in aliases
-            for stmt in tree.body
-        )
-        assert applied, f"{path.relative_to(ROOT)} does not call argus_cortex.settings.apply() at import"
+        problem = _settings_apply_problem(path.read_text())
+        assert problem is None, f"{path.relative_to(ROOT)} {problem}"
+
+
+def test_the_settings_scan_accepts_every_way_to_name_the_module() -> None:
+    for source in (
+        "from argus_cortex import settings\nsettings.apply()",
+        "from argus_cortex import settings as suite\nsuite.apply()",
+        "import argus_cortex.settings\nargus_cortex.settings.apply()",
+        "import argus_cortex.settings as suite\nsuite.apply()",
+    ):
+        assert _settings_apply_problem(source) is None, source
+    assert _settings_apply_problem("import os") == "does not import argus_cortex.settings at module top level"
+    for source in (
+        "from argus_cortex import settings\nother.apply()",
+        "import argus_cortex.settings\nargus_cortex.apply()",
+        "from argus_cortex import settings\ndef main():\n    settings.apply()",
+    ):
+        assert _settings_apply_problem(source) == "does not call argus_cortex.settings.apply() at import", source
+
+
+def test_the_settings_scan_refuses_configuration_read_before_apply() -> None:
+    head = "import os\nfrom argus_cortex import settings\nfrom declared import API_TOKEN\n"
+    for read in (
+        'PORT = os.getenv("PORT")',
+        'PORT = os.environ["PORT"]',
+        'PORT = settings.get_int("PORT", 1)',
+        "TOKEN = API_TOKEN.get()",
+        'def f(port=os.getenv("PORT")): ...',
+        'class C:\n    port = os.getenv("PORT")',
+    ):
+        problem = _settings_apply_problem(f"{head}{read}\nsettings.apply()")
+        assert problem and "on line" in problem, read
+        assert _settings_apply_problem(f"{head}settings.apply()\n{read}") is None, read
+    # A function's body runs when it is called, not at import.
+    assert _settings_apply_problem(f'{head}def port():\n    return os.getenv("PORT")\nsettings.apply()') is None
