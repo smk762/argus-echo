@@ -11,6 +11,10 @@
 - **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
   `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
   isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
+- Grok's settings are named `ARGUS_ECHO_GROK_<NAME>` (smk762/argus-cortex#409). The old `GROK_<NAME>` still works and logs
+  a warning; the new name wins when both are set. Compose passes both, so an older image still gets its settings; a new
+  one logs that it ignores each `GROK_*`. `GROK_PORT` and `GROK_DATA_DIR` keep their names. A blank `GROK_API_BASE` or
+  `GROK_PUBLIC_URL` now means the default.
 - Whisper's settings are named `ARGUS_ECHO_WHISPER_<NAME>` (smk762/argus-cortex#409). The old names still work and log a
   warning: `WHISPER_<NAME>` in `.env`, `STT_<NAME>` in the engine's environment or the suite file. The new name wins when
   both are set. Compose passes both, so an older image still gets its settings; a new one logs that it ignores each

@@ -22,9 +22,9 @@ RENAMED = {
     "ARGUS_ECHO_GROK_SYNTHESIS_INSECURE": "GROK_SYNTHESIS_INSECURE",
 }
 # Whisper's settings had two old names: WHISPER_* in .env, and STT_* in the container, where compose put them.
-WHISPER = {
-    name: old for name, old in ((s.name, s.aliases[0]) for s in SETTINGS if s.aliases) if old not in RENAMED.values()
-}
+WHISPER = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_WHISPER_")}
+# Grok's had one: GROK_* in both.
+GROK = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_GROK_") and s.name not in RENAMED}
 # Read by whisper's server only: compose has never passed them, so .env.example doesn't list them.
 WHISPER_ENGINE_ONLY = {
     f"ARGUS_ECHO_WHISPER_{name}"
@@ -37,6 +37,11 @@ WHISPER_ENGINE_ONLY = {
         "STREAM_PARTIAL_S",
         "VAD_THRESHOLD",
     )
+}
+# The same, for Grok's server.
+GROK_ENGINE_ONLY = {
+    f"ARGUS_ECHO_GROK_{name}"
+    for name in ("MAX_AUDIO_S", "TIMEOUT_S", "KEEPALIVE_S", "QUEUE_TIMEOUT_S", "VOICES_TTL_S", "MAX_CLIP_MB")
 }
 # Read by the docker compose command or compose.suite.yaml, or only by a server started by hand.
 NOT_IN_COMPOSE = {
@@ -100,7 +105,7 @@ def test_env_example_is_the_one_the_settings_render() -> None:
 
 
 def test_every_host_variable_of_compose_is_declared() -> None:
-    assert set(COMPOSE) - set(BY_NAME) - set(RENAMED.values()) - set(WHISPER.values()) == PEER_URLS
+    assert set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK).values()) == PEER_URLS
     assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
 
 
@@ -157,16 +162,17 @@ def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
 
 def test_the_renamed_settings_keep_their_old_names() -> None:
     assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {
-        new: (old,) for new, old in (RENAMED | WHISPER).items()
+        new: (old,) for new, old in (RENAMED | WHISPER | GROK).items()
     }
-    assert WHISPER and all(new == f"ARGUS_ECHO_{old}" for new, old in WHISPER.items())
+    for engine in (WHISPER, GROK):
+        assert engine and all(new == f"ARGUS_ECHO_{old}" for new, old in engine.items())
 
 
 @pytest.mark.parametrize("path", DECLARED, ids=lambda path: path.parent.name)
 def test_an_engines_own_copy_matches(path: Path) -> None:
     # Engines don't share code, so each declares what it reads: a name, alias or default changed in one must reach all.
     for setting in _load(path):
-        if setting.name in WHISPER_ENGINE_ONLY:
+        if setting.name in WHISPER_ENGINE_ONLY | GROK_ENGINE_ONLY:
             assert setting.name not in BY_NAME
             continue
         ours = BY_NAME[setting.name]
@@ -174,7 +180,9 @@ def test_an_engines_own_copy_matches(path: Path) -> None:
             stt = WHISPER[setting.name].replace("WHISPER_", "STT_", 1)
             assert (setting.aliases, setting.default) == ((stt,), ours.default), setting
             continue
-        assert (setting.aliases, setting.default, setting.secret) == (ours.aliases, ours.default, ours.secret), setting
+        # Compose works Grok's public URL out from GROK_PORT, so .env.example shows it as an example, not a default.
+        default = ours.example if setting.name == "ARGUS_ECHO_GROK_PUBLIC_URL" else ours.default
+        assert (setting.aliases, setting.default, setting.secret) == (ours.aliases, default, ours.secret), setting
 
 
 def test_every_engine_declares_its_access_settings() -> None:
@@ -184,7 +192,7 @@ def test_every_engine_declares_its_access_settings() -> None:
         "miso": caller | clone,
         "xtts": caller | clone,
         "qwen": caller | clone,
-        "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"},
+        "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"} | set(GROK) | GROK_ENGINE_ONLY,
         "whisper": caller | set(WHISPER) | WHISPER_ENGINE_ONLY,
         "wyoming": caller,
     }
@@ -211,11 +219,23 @@ def test_compose_hands_whisper_each_setting_under_both_names() -> None:
             assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
 
 
-def test_whispers_server_reads_no_renamed_setting_by_its_name() -> None:
-    server = (ROOT / "engines" / "whisper" / "stt_server.py").read_text()
-    names = {n for s in _load(ROOT / "engines" / "whisper" / "declared.py") for n in (s.name, *s.aliases)}
+def test_compose_hands_grok_each_setting_under_both_names() -> None:
+    # An older image that missed DAILY_CHARS would spend up to its default, and one that missed API_BASE would send the
+    # key to xAI, not to the proxy it was meant for.
+    compose = (ROOT / "compose.yaml").read_text()
+    for new, old in GROK.items():
+        default = BY_NAME[new].default or "http://localhost:${GROK_PORT:-8145}"
+        value = re.escape(f"${{{new}:-${{{old}:-{default}}}}}")
+        for name in (new, old):
+            assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
+
+
+@pytest.mark.parametrize(("engine", "module"), [("whisper", "stt_server.py"), ("grok", "grok_server.py")])
+def test_a_server_reads_no_renamed_setting_by_its_name(engine: str, module: str) -> None:
+    server = (ROOT / "engines" / engine / module).read_text()
+    names = {n for s in _load(ROOT / "engines" / engine / "declared.py") for n in (s.name, *s.aliases)}
     assert not {name for name in names if f'"{name}"' in server}
-    dockerfile = (ROOT / "engines" / "whisper" / "Dockerfile").read_text()
+    dockerfile = (ROOT / "engines" / engine / "Dockerfile").read_text()
     assert not {name for name in names if re.search(rf"^(?:ENV|ARG) {name}=", dockerfile, re.M)}
 
 

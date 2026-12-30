@@ -334,17 +334,27 @@ services:
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
-      GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
-      GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
-      GROK_MAX_CHARS: ${GROK_MAX_CHARS:-5000}
-      GROK_DAILY_CHARS: ${GROK_DAILY_CHARS:-250000}
-      GROK_CONCURRENCY: ${GROK_CONCURRENCY:-8}
-      GROK_TEXT_NORMALIZATION: ${GROK_TEXT_NORMALIZATION:-0}
-      GROK_STREAM_LATENCY: ${GROK_STREAM_LATENCY:-1}
+      ARGUS_ECHO_GROK_API_BASE: ${ARGUS_ECHO_GROK_API_BASE:-${GROK_API_BASE:-https://api.x.ai/v1}}
+      GROK_API_BASE: ${ARGUS_ECHO_GROK_API_BASE:-${GROK_API_BASE:-https://api.x.ai/v1}}  # old name
+      ARGUS_ECHO_GROK_DEFAULT_VOICE: ${ARGUS_ECHO_GROK_DEFAULT_VOICE:-${GROK_DEFAULT_VOICE:-eve}}
+      GROK_DEFAULT_VOICE: ${ARGUS_ECHO_GROK_DEFAULT_VOICE:-${GROK_DEFAULT_VOICE:-eve}}  # old name
+      ARGUS_ECHO_GROK_MAX_CHARS: ${ARGUS_ECHO_GROK_MAX_CHARS:-${GROK_MAX_CHARS:-5000}}
+      GROK_MAX_CHARS: ${ARGUS_ECHO_GROK_MAX_CHARS:-${GROK_MAX_CHARS:-5000}}  # old name
+      ARGUS_ECHO_GROK_DAILY_CHARS: ${ARGUS_ECHO_GROK_DAILY_CHARS:-${GROK_DAILY_CHARS:-250000}}
+      GROK_DAILY_CHARS: ${ARGUS_ECHO_GROK_DAILY_CHARS:-${GROK_DAILY_CHARS:-250000}}  # old name
+      ARGUS_ECHO_GROK_CONCURRENCY: ${ARGUS_ECHO_GROK_CONCURRENCY:-${GROK_CONCURRENCY:-8}}
+      GROK_CONCURRENCY: ${ARGUS_ECHO_GROK_CONCURRENCY:-${GROK_CONCURRENCY:-8}}  # old name
+      ARGUS_ECHO_GROK_TEXT_NORMALIZATION: ${ARGUS_ECHO_GROK_TEXT_NORMALIZATION:-${GROK_TEXT_NORMALIZATION:-0}}
+      GROK_TEXT_NORMALIZATION: ${ARGUS_ECHO_GROK_TEXT_NORMALIZATION:-${GROK_TEXT_NORMALIZATION:-0}}  # old name
+      ARGUS_ECHO_GROK_STREAM_LATENCY: ${ARGUS_ECHO_GROK_STREAM_LATENCY:-${GROK_STREAM_LATENCY:-1}}
+      GROK_STREAM_LATENCY: ${ARGUS_ECHO_GROK_STREAM_LATENCY:-${GROK_STREAM_LATENCY:-1}}  # old name
       # The container cannot see its published address: set the URL clients fetch /synthesise's audio from.
-      GROK_PUBLIC_URL: ${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}
-      GROK_MEDIA_TTL_S: ${GROK_MEDIA_TTL_S:-86400}
-      GROK_MEDIA_MAX_FILES: ${GROK_MEDIA_MAX_FILES:-500}
+      ARGUS_ECHO_GROK_PUBLIC_URL: ${ARGUS_ECHO_GROK_PUBLIC_URL:-${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}}
+      GROK_PUBLIC_URL: ${ARGUS_ECHO_GROK_PUBLIC_URL:-${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}}  # old name
+      ARGUS_ECHO_GROK_MEDIA_TTL_S: ${ARGUS_ECHO_GROK_MEDIA_TTL_S:-${GROK_MEDIA_TTL_S:-86400}}
+      GROK_MEDIA_TTL_S: ${ARGUS_ECHO_GROK_MEDIA_TTL_S:-${GROK_MEDIA_TTL_S:-86400}}  # old name
+      ARGUS_ECHO_GROK_MEDIA_MAX_FILES: ${ARGUS_ECHO_GROK_MEDIA_MAX_FILES:-${GROK_MEDIA_MAX_FILES:-500}}
+      GROK_MEDIA_MAX_FILES: ${ARGUS_ECHO_GROK_MEDIA_MAX_FILES:-${GROK_MEDIA_MAX_FILES:-500}}  # old name
       ARGUS_PEER: grok  # the argus.peer label above, which a process cannot read; /health repeats it
     group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
@@ -417,7 +427,7 @@ services:
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
   # Wyoming has no authentication, and this bridge holds a consumer's token: whoever reaches its port can spend xAI
-  # credit through it, up to GROK_DAILY_CHARS a day. Firewall the port before widening ECHO_BIND (docs/grok.md).
+  # credit through it, up to ARGUS_ECHO_GROK_DAILY_CHARS a day. Firewall the port before widening ECHO_BIND (docs/grok.md).
   wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-grok]
     build:

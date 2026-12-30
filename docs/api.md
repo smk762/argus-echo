@@ -424,8 +424,8 @@ deprecation warning, and the new one wins when both are set. A caller that reads
   operator's xAI team. On that engine `POST /synthesise` and `POST /synthesise/stream` take the clone routes'
   named consumer tokens (next item): an `ARGUS_ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
   configured. Their development opt-out is their own, `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE=1` (the same values and loopback
-  rule as `ARGUS_ECHO_CLONE_INSECURE`); `ARGUS_ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
-  `GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
+  rule as `ARGUS_ECHO_CLONE_INSECURE`); `ARGUS_ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `ARGUS_ECHO_GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
+  `ARGUS_ECHO_GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
 - **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
   `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and
   `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ARGUS_ECHO_CLONE_TOKENS`

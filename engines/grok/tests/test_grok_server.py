@@ -298,7 +298,7 @@ def test_the_engine_refuses_to_start_with_no_bound_on_stored_media(tmp_path, ttl
     )
     assert (run.returncode == 0) is starts, run.stderr
     if not starts:
-        assert "GROK_MEDIA_TTL_S and GROK_MEDIA_MAX_FILES are both 0 or less" in run.stderr
+        assert "ARGUS_ECHO_GROK_MEDIA_TTL_S and ARGUS_ECHO_GROK_MEDIA_MAX_FILES are both 0 or less" in run.stderr
 
 
 def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
