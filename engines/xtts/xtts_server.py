@@ -22,8 +22,8 @@ engines, so a client can switch engines by changing its URL:
 GPU memory lifecycle (three-state, like the Qwen sidecar / ModernBERT):
   unloaded → cpu → gpu
 
-  On request the model is promoted to GPU; after XTTS_KEEP_ALIVE_GPU idle
-  seconds it demotes to CPU, after a further XTTS_KEEP_ALIVE_CPU it fully
+  On request the model is promoted to GPU; after ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU idle
+  seconds it demotes to CPU, after a further ARGUS_ECHO_XTTS_KEEP_ALIVE_CPU it fully
   unloads. XTTS is a single nn.Module so device moves are a plain .to().
   Work that touches the model holds a lease (XTTSModelManager.lease) for its
   whole duration, including a stream's full lifetime; demotion/unload are
@@ -38,22 +38,22 @@ Env vars:
   XTTS_MODEL           — Coqui model id (default tts_models/multilingual/multi-dataset/xtts_v2)
   XTTS_WEIGHTS_DIR     — pinned stock weights (config.json, model.pth, …). The image sets this to the
                          files checked at build against xtts_v2.sha256. Empty, download XTTS_MODEL
-  XTTS_DEVICE          — "cuda:0" (default) or "cpu"
-  XTTS_PRELOAD         — "1" to load to GPU at startup, "0" (default) lazy
-  XTTS_USE_DEEPSPEED   — "1" to enable DeepSpeed inference (default "0")
-  XTTS_KEEP_ALIVE_GPU  — idle seconds on GPU before demoting to CPU (default 120)
-  XTTS_KEEP_ALIVE_CPU  — idle seconds on CPU before full unload (default 600)
-  XTTS_TEMPERATURE     — sampling temperature (default 0.7)
-  XTTS_STREAM_CHUNK_SIZE — GPT tokens per streamed audio chunk (default 20)
-  XTTS_CPU_FALLBACK    — "1" (default): when the model can't be moved onto the GPU
+  ARGUS_ECHO_XTTS_DEVICE          — "cuda:0" (default) or "cpu"
+  ARGUS_ECHO_XTTS_PRELOAD         — "1" to load to GPU at startup, "0" (default) lazy
+  ARGUS_ECHO_XTTS_USE_DEEPSPEED   — "1" to enable DeepSpeed inference (default "0")
+  ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU  — idle seconds on GPU before demoting to CPU (default 120)
+  ARGUS_ECHO_XTTS_KEEP_ALIVE_CPU  — idle seconds on CPU before full unload (default 600)
+  ARGUS_ECHO_XTTS_TEMPERATURE     — sampling temperature (default 0.7)
+  ARGUS_ECHO_XTTS_STREAM_CHUNK_SIZE — GPT tokens per streamed audio chunk (default 20)
+  ARGUS_ECHO_XTTS_CPU_FALLBACK    — "1" (default): when the model can't be moved onto the GPU
                          (CUDA OOM), synthesise on the CPU copy instead; "0": 503
-  XTTS_OOM_RETRY_AFTER_S — Retry-After on that 503 (default 30). A promotion that ran out of memory is not
+  ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S — Retry-After on that 503 (default 30). A promotion that ran out of memory is not
                          tried again for this long: requests run on the CPU (or get the 503) without
                          moving the weights, and only /admin/wake retries sooner
-  XTTS_RNG_WAIT_S      — seconds a generation waits for the sampler while a seeded one holds it before it is
+  ARGUS_ECHO_XTTS_RNG_WAIT_S      — seconds a generation waits for the sampler while a seeded one holds it before it is
                          answered 503 (default 60; 0 waits for ever). A seeded stream whose client takes
                          nothing for this long is ended, so it can't hold the sampler longer
-  XTTS_GENERATION_THREADS — threads that run generations (default 8). Generations wait for the sampler
+  ARGUS_ECHO_XTTS_GENERATION_THREADS — threads that run generations (default 8). Generations wait for the sampler
                          there, never in the pool every other to_thread call shares
   XTTS_CHECKPOINT_ROOT — directory of fine-tuned checkpoints POST /admin/load may load
                          (unset: the route answers 503). See docs/xtts.md.
@@ -93,6 +93,7 @@ from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import quote, urlsplit
 
+import declared
 import structlog
 from argus_cortex.auth import (
     ConsumerCall,
@@ -130,17 +131,17 @@ suite_settings.apply()
 # ── Configuration ────────────────────────────────────────────────────────────
 
 XTTS_MODEL = os.getenv("XTTS_MODEL", "tts_models/multilingual/multi-dataset/xtts_v2")
-DEVICE = os.getenv("XTTS_DEVICE", "cuda:0")
-PRELOAD = os.getenv("XTTS_PRELOAD", "0") == "1"
-USE_DEEPSPEED = os.getenv("XTTS_USE_DEEPSPEED", "0") == "1"
-KEEP_ALIVE_GPU: float = float(os.getenv("XTTS_KEEP_ALIVE_GPU", "120"))
-KEEP_ALIVE_CPU: float = float(os.getenv("XTTS_KEEP_ALIVE_CPU", "600"))
-TEMPERATURE: float = float(os.getenv("XTTS_TEMPERATURE", "0.7"))
-STREAM_CHUNK_SIZE: int = int(os.getenv("XTTS_STREAM_CHUNK_SIZE", "20"))
-CPU_FALLBACK: bool = os.getenv("XTTS_CPU_FALLBACK", "1").strip().lower() not in ("0", "false", "no", "off")
-OOM_RETRY_AFTER_S: int = int(os.getenv("XTTS_OOM_RETRY_AFTER_S", "30"))
-RNG_WAIT_S: float = float(os.getenv("XTTS_RNG_WAIT_S", "60"))
-GENERATION_THREADS: int = max(1, int(os.getenv("XTTS_GENERATION_THREADS", "8")))
+DEVICE = declared.DEVICE.get() or "cuda:0"
+PRELOAD = declared.PRELOAD.get() == "1"
+USE_DEEPSPEED = declared.USE_DEEPSPEED.get() == "1"
+KEEP_ALIVE_GPU: float = suite_settings.get_float(declared.KEEP_ALIVE_GPU, 120)
+KEEP_ALIVE_CPU: float = suite_settings.get_float(declared.KEEP_ALIVE_CPU, 600)
+TEMPERATURE: float = suite_settings.get_float(declared.TEMPERATURE, 0.7)
+STREAM_CHUNK_SIZE: int = suite_settings.get_int(declared.STREAM_CHUNK_SIZE, 20)
+CPU_FALLBACK: bool = (declared.CPU_FALLBACK.get() or "1").lower() not in ("0", "false", "no", "off")
+OOM_RETRY_AFTER_S: int = suite_settings.get_int(declared.OOM_RETRY_AFTER_S, 30)
+RNG_WAIT_S: float = suite_settings.get_float(declared.RNG_WAIT_S, 60)
+GENERATION_THREADS: int = max(1, suite_settings.get_int(declared.GENERATION_THREADS, 8))
 # Fine-tuned checkpoints POST /admin/load may load, one directory each (see _resolve_checkpoint).
 CHECKPOINT_ROOT: str = os.getenv("XTTS_CHECKPOINT_ROOT", "").strip()
 # The image's identity, baked in at build time (release.yml); None for a local build.
@@ -148,33 +149,33 @@ ECHO_VERSION: Optional[str] = os.getenv("ECHO_VERSION", "").strip() or None
 ECHO_REVISION: Optional[str] = os.getenv("ECHO_REVISION", "").strip() or None
 
 # Reference-clip preprocessing (applied at clone time, before latents).
-PREPROCESS: bool = os.getenv("XTTS_PREPROCESS", "1") == "1"
-PREPROCESS_VAD: bool = os.getenv("XTTS_PREPROCESS_VAD", "1") == "1"
-PREPROCESS_SR: int = int(os.getenv("XTTS_PREPROCESS_SR", "24000"))
-PREPROCESS_TARGET_LUFS: float = float(os.getenv("XTTS_PREPROCESS_LUFS", "-23.0"))
-PREPROCESS_HIGHPASS_HZ: float = float(os.getenv("XTTS_PREPROCESS_HIGHPASS_HZ", "85"))
+PREPROCESS: bool = declared.PREPROCESS.get() == "1"
+PREPROCESS_VAD: bool = declared.PREPROCESS_VAD.get() == "1"
+PREPROCESS_SR: int = suite_settings.get_int(declared.PREPROCESS_SR, 24000)
+PREPROCESS_TARGET_LUFS: float = suite_settings.get_float(declared.PREPROCESS_LUFS, -23.0)
+PREPROCESS_HIGHPASS_HZ: float = suite_settings.get_float(declared.PREPROCESS_HIGHPASS_HZ, 85)
 # Cascade N/2 biquads → ~12 dB/oct per pass; 4 ⇒ 24 dB/oct to knock down HVAC rumble.
-PREPROCESS_HIGHPASS_ORDER: int = int(os.getenv("XTTS_PREPROCESS_HIGHPASS_ORDER", "4"))
-PREPROCESS_MAX_SECONDS: float = float(os.getenv("XTTS_PREPROCESS_MAX_SECONDS", "30"))
-PREPROCESS_VAD_PAD: float = float(os.getenv("XTTS_PREPROCESS_VAD_PAD", "0.1"))
+PREPROCESS_HIGHPASS_ORDER: int = suite_settings.get_int(declared.PREPROCESS_HIGHPASS_ORDER, 4)
+PREPROCESS_MAX_SECONDS: float = suite_settings.get_float(declared.PREPROCESS_MAX_SECONDS, 30)
+PREPROCESS_VAD_PAD: float = suite_settings.get_float(declared.PREPROCESS_VAD_PAD, 0.1)
 # Stationary denoise (e.g. HVAC hum) seeded from VAD gaps; gated on estimated SNR.
-PREPROCESS_DENOISE: bool = os.getenv("XTTS_PREPROCESS_DENOISE", "1") == "1"
-PREPROCESS_DENOISE_PROP: float = float(os.getenv("XTTS_PREPROCESS_DENOISE_PROP", "0.75"))
-PREPROCESS_DENOISE_SNR_DB: float = float(os.getenv("XTTS_PREPROCESS_DENOISE_SNR_DB", "30"))
+PREPROCESS_DENOISE: bool = declared.PREPROCESS_DENOISE.get() == "1"
+PREPROCESS_DENOISE_PROP: float = suite_settings.get_float(declared.PREPROCESS_DENOISE_PROP, 0.75)
+PREPROCESS_DENOISE_SNR_DB: float = suite_settings.get_float(declared.PREPROCESS_DENOISE_SNR_DB, 30)
 
 # Conditioning-latent extraction. The speaker embedding is averaged over ALL
 # clips, but the GPT conditioning latent only draws on the first `gpt_cond_len`
 # seconds of the concatenation — XTTS's own default is 6, which under-uses a
 # multi-clip reference set, so we default to 30 (matching XTTS high-level
 # inference) and order clips best-first so that window is the strongest audio.
-GPT_COND_LEN: int = int(os.getenv("XTTS_GPT_COND_LEN", "30"))
-GPT_COND_CHUNK_LEN: int = int(os.getenv("XTTS_GPT_COND_CHUNK_LEN", "4"))
-MAX_REF_LEN: int = int(os.getenv("XTTS_MAX_REF_LEN", "30"))
+GPT_COND_LEN: int = suite_settings.get_int(declared.GPT_COND_LEN, 30)
+GPT_COND_CHUNK_LEN: int = suite_settings.get_int(declared.GPT_COND_CHUNK_LEN, 4)
+MAX_REF_LEN: int = suite_settings.get_int(declared.MAX_REF_LEN, 30)
 # Score (0–100) below which a clip is excluded from the default selection.
-ANALYZE_SCORE_THRESHOLD: float = float(os.getenv("XTTS_ANALYZE_THRESHOLD", "60"))
+ANALYZE_SCORE_THRESHOLD: float = suite_settings.get_float(declared.ANALYZE_THRESHOLD, 60)
 # Upload bounds for /clone-voice and /analyze-clips (413 past either).
-MAX_CLIPS: int = int(os.getenv("XTTS_MAX_CLIPS", "16"))
-CLIP_MAX_BYTES: int = int(os.getenv("XTTS_CLIP_MAX_BYTES", str(16 * 1024 * 1024)))
+MAX_CLIPS: int = suite_settings.get_int(declared.MAX_CLIPS, 16)
+CLIP_MAX_BYTES: int = suite_settings.get_int(declared.CLIP_MAX_BYTES, 16 * 1024 * 1024)
 
 S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
 # No default credentials: a deployment that forgot them must not run on MinIO's
@@ -214,7 +215,7 @@ _STREAM_STALL_TIMEOUT_S = 300.0  # give up on a consumer that takes nothing this
 
 class GpuUnavailable(RuntimeError):
     """The model could not be moved onto the GPU (CUDA out of memory). It is back on
-    the CPU, intact; the request runs there (``XTTS_CPU_FALLBACK``) or is answered 503
+    the CPU, intact; the request runs there (``ARGUS_ECHO_XTTS_CPU_FALLBACK``) or is answered 503
     with this reason."""
 
 
@@ -357,7 +358,7 @@ def _effective_speed(speed) -> float:
 
 
 class RngBusy(Exception):
-    """A generation waited ``XTTS_RNG_WAIT_S`` for the sampler while a seeded one held it: answered 503."""
+    """A generation waited ``ARGUS_ECHO_XTTS_RNG_WAIT_S`` for the sampler while a seeded one held it: answered 503."""
 
 
 class _RngGate:
@@ -460,7 +461,7 @@ def _seed_rngs(seed: int) -> None:
 
 def _enter_sampling(seed: Optional[int]):
     """Enter the gate for one generation (in a generation thread): seeded and alone, or unseeded and shared.
-    Returns the call that leaves it. RngBusy after ``XTTS_RNG_WAIT_S``. See _RngGate."""
+    Returns the call that leaves it. RngBusy after ``ARGUS_ECHO_XTTS_RNG_WAIT_S``. See _RngGate."""
     if seed is None:
         _rng_gate.enter_shared(_rng_timeout())
         return _rng_gate.leave_shared
@@ -788,8 +789,9 @@ class XTTSModelManager:
 
     async def _ensure_gpu_locked(self, retry_now: bool = False) -> None:
         """Promote to GPU (loading first if needed). Caller holds ``_lock``.
-        Raises unless the model is then resident, so a lease never gets None. Within ``XTTS_OOM_RETRY_AFTER_S`` of
-        a promotion that ran out of memory it raises GpuUnavailable without trying, unless *retry_now*."""
+        Raises unless the model is then resident, so a lease never gets None. Within
+        ``ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S`` of a promotion that ran out of memory it raises GpuUnavailable
+        without trying, unless *retry_now*."""
         await self._await_transition()
         if self._state == ModelState.GPU and self._model is not None:
             return
@@ -866,12 +868,12 @@ class XTTSModelManager:
 
     async def acquire(self, device: Optional[str] = None) -> str:
         """Take a lease: until the matching ``release()`` the model is neither
-        moved nor unloaded. Returns where it runs (``cpu`` or ``XTTS_DEVICE``).
+        moved nor unloaded. Returns where it runs (``cpu`` or ``ARGUS_ECHO_XTTS_DEVICE``).
 
         By default the model is promoted to the GPU. ``device="cpu"`` uses it where
         it is, loading to CPU if needed (a model already on the GPU runs there: it
         holds that VRAM either way). A promotion that runs out of memory runs on the
-        CPU (``XTTS_CPU_FALLBACK``) or raises :class:`GpuUnavailable`. While CPU work
+        CPU (``ARGUS_ECHO_XTTS_CPU_FALLBACK``) or raises :class:`GpuUnavailable`. While CPU work
         holds a lease the model can't move, so other requests join it there."""
         async with self._lock:
             try:
@@ -1392,7 +1394,7 @@ async def lifespan(app: FastAPI):
                 await _mgr.ensure_gpu()
             except GpuUnavailable as exc:
                 # No room on the GPU now is no reason to crash-loop: the model is on the CPU and the
-                # first request promotes it (or runs there, per XTTS_CPU_FALLBACK).
+                # first request promotes it (or runs there, per ARGUS_ECHO_XTTS_CPU_FALLBACK).
                 logger.warning("xtts_preload_gpu_unavailable", reason=str(exc))
         yield
         await _mgr.unload(force=True)
@@ -1527,7 +1529,7 @@ async def synthesise(req: SynthesiseRequest, request: Request = None):
     # The lease keeps the model where it is (GPU, or CPU for device "cpu" or a
     # fallback) from latent resolution to the end of inference; the idle eviction
     # can't move it mid-synthesis. A promotion with no room raises GpuUnavailable
-    # (the app's 503 handler) unless XTTS_CPU_FALLBACK runs this on the CPU.
+    # (the app's 503 handler) unless ARGUS_ECHO_XTTS_CPU_FALLBACK runs this on the CPU.
     async with _mgr.lease(req.device) as ran_on:
         t_ready = time.monotonic()
         identity = _mgr.identity()  # the weights this lease holds; /admin/load is 409 until it ends
@@ -1675,7 +1677,8 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         gpt, spk = _device_tensor(gpt, device), _device_tensor(spk, device)
 
         # inference_stream samples lazily, chunk by chunk: a seeded stream keeps the sampler to itself until its last
-        # chunk (see _RngGate). Entered here, on a generation thread, before the 200: a wait past XTTS_RNG_WAIT_S is
+        # chunk (see _RngGate). Entered here, on a generation thread, before the 200: a wait past
+        # ARGUS_ECHO_XTTS_RNG_WAIT_S is
         # a 503, not an empty stream. The producer thread leaves it.
         try:
             leave_gate = await _enter_sampling_async(req.seed)
@@ -2387,7 +2390,7 @@ async def clone_voice(
     prosody, clean takes) yield a more robust, less noise-sensitive clone — so
     this endpoint accepts the `audio` form field repeated N times.
 
-    When `XTTS_PREPROCESS` is on (default), each clip is standardised first
+    When `ARGUS_ECHO_XTTS_PREPROCESS` is on (default), each clip is standardised first
     (mono → resample → high-pass → Silero VAD trim → LUFS normalise); the
     response includes a per-clip `clips` report of what changed.
 
@@ -2395,7 +2398,7 @@ async def clone_voice(
     does not require a transcript to clone.
 
     ``companion_id`` must match ``^[A-Za-z0-9_-]{1,64}$`` (422 otherwise): it is
-    the clone's S3 prefix. At most XTTS_MAX_CLIPS clips of XTTS_CLIP_MAX_BYTES each (413).
+    the clone's S3 prefix. At most ARGUS_ECHO_XTTS_MAX_CLIPS clips of ARGUS_ECHO_XTTS_CLIP_MAX_BYTES each (413).
     """
     consent_id, consent_error = _consent_from_form(consent_id)
     if consent_error:
@@ -2449,7 +2452,7 @@ async def clone_voice(
                     continue
                 except Exception as exc:
                     logger.warning("clip_preprocess_failed", name=clip.filename, error=str(exc))
-                    # Fall through to use the raw clip, as with XTTS_PREPROCESS=0, and say so: it was neither
+                    # Fall through to use the raw clip, as with ARGUS_ECHO_XTTS_PREPROCESS=0, and say so: it was neither
                     # standardised nor checked for speech.
                     warnings = [f"preprocess_failed:{exc}", "used_unprocessed"]
                     reports.append({"name": clip.filename, "warnings": warnings, "applied": []})
@@ -3099,7 +3102,7 @@ def _idle_s() -> Optional[float]:
 @app.post("/admin/evict", dependencies=[Depends(_require_admin)])
 async def admin_evict():
     """Force-demote the model from GPU to CPU, freeing VRAM immediately. The
-    CPU-stage timer (XTTS_KEEP_ALIVE_CPU) then decides when it leaves RAM."""
+    CPU-stage timer (ARGUS_ECHO_XTTS_KEEP_ALIVE_CPU) then decides when it leaves RAM."""
     if not await _mgr.evict() and _mgr.active:
         # In-flight work holds the model; its release re-arms idle eviction.
         return JSONResponse(

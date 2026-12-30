@@ -25,6 +25,11 @@ RENAMED = {
 WHISPER = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_WHISPER_")}
 # Grok's had one: GROK_* in both.
 GROK = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_GROK_") and s.name not in RENAMED}
+# XTTS's had one, XTTS_*; Qwen's had two, as Whisper's did: QWEN_* in .env and TTS_* in the container.
+XTTS = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_XTTS_")}
+QWEN = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_QWEN_")}
+# What compose calls a setting in the container, where that isn't its old name in .env.
+IN_CONTAINER = {"WHISPER_": "STT_", "QWEN_": "TTS_"}
 # Read by whisper's server only: compose has never passed them, so .env.example doesn't list them.
 WHISPER_ENGINE_ONLY = {
     f"ARGUS_ECHO_WHISPER_{name}"
@@ -43,6 +48,48 @@ GROK_ENGINE_ONLY = {
     f"ARGUS_ECHO_GROK_{name}"
     for name in ("MAX_AUDIO_S", "TIMEOUT_S", "KEEPALIVE_S", "QUEUE_TIMEOUT_S", "VOICES_TTL_S", "MAX_CLIP_MB")
 }
+# The same, for XTTS's and Qwen's servers.
+XTTS_ENGINE_ONLY = {
+    f"ARGUS_ECHO_XTTS_{name}"
+    for name in (
+        "USE_DEEPSPEED",
+        "TEMPERATURE",
+        "STREAM_CHUNK_SIZE",
+        "RNG_WAIT_S",
+        "GENERATION_THREADS",
+        "PREPROCESS",
+        "PREPROCESS_VAD",
+        "PREPROCESS_SR",
+        "PREPROCESS_LUFS",
+        "PREPROCESS_HIGHPASS_HZ",
+        "PREPROCESS_HIGHPASS_ORDER",
+        "PREPROCESS_MAX_SECONDS",
+        "PREPROCESS_VAD_PAD",
+        "PREPROCESS_DENOISE",
+        "PREPROCESS_DENOISE_PROP",
+        "PREPROCESS_DENOISE_SNR_DB",
+        "GPT_COND_LEN",
+        "GPT_COND_CHUNK_LEN",
+        "MAX_REF_LEN",
+        "ANALYZE_THRESHOLD",
+        "MAX_CLIPS",
+        "CLIP_MAX_BYTES",
+    )
+}
+QWEN_ENGINE_ONLY = {
+    f"ARGUS_ECHO_QWEN_{name}"
+    for name in (
+        "RNG_WAIT_S",
+        "GENERATION_THREADS",
+        "MAX_NEW_TOKENS",
+        "MAX_NEW_TOKENS_CEILING",
+        "MAX_CLIPS",
+        "CLIP_MAX_BYTES",
+        "CLIP_MAX_SECONDS",
+        "ANALYZE_THRESHOLD",
+    )
+}
+ENGINE_ONLY = WHISPER_ENGINE_ONLY | GROK_ENGINE_ONLY | XTTS_ENGINE_ONLY | QWEN_ENGINE_ONLY
 # Read by the docker compose command or compose.suite.yaml, or only by a server started by hand.
 NOT_IN_COMPOSE = {
     "COMPOSE_FILE",
@@ -53,6 +100,13 @@ NOT_IN_COMPOSE = {
 }
 # Suite-wide peer URLs, documented by the WYOMING_*_ENGINE_URL settings that fall back to them.
 PEER_URLS = {"ARGUS_XTTS_URL", "ARGUS_MISO_URL", "ARGUS_TTS_URL", "ARGUS_GROK_URL", "ARGUS_WHISPER_URL"}
+
+
+def _in_container(old: str) -> str:
+    for host, container in IN_CONTAINER.items():
+        if old.startswith(host):
+            return old.replace(host, container, 1)
+    return old
 
 
 def _load(path: Path) -> tuple[Setting, ...]:
@@ -105,7 +159,7 @@ def test_env_example_is_the_one_the_settings_render() -> None:
 
 
 def test_every_host_variable_of_compose_is_declared() -> None:
-    assert set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK).values()) == PEER_URLS
+    assert set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK | XTTS | QWEN).values()) == PEER_URLS
     assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
 
 
@@ -162,9 +216,9 @@ def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
 
 def test_the_renamed_settings_keep_their_old_names() -> None:
     assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {
-        new: (old,) for new, old in (RENAMED | WHISPER | GROK).items()
+        new: (old,) for new, old in (RENAMED | WHISPER | GROK | XTTS | QWEN).items()
     }
-    for engine in (WHISPER, GROK):
+    for engine in (WHISPER, GROK, XTTS, QWEN):
         assert engine and all(new == f"ARGUS_ECHO_{old}" for new, old in engine.items())
 
 
@@ -172,13 +226,13 @@ def test_the_renamed_settings_keep_their_old_names() -> None:
 def test_an_engines_own_copy_matches(path: Path) -> None:
     # Engines don't share code, so each declares what it reads: a name, alias or default changed in one must reach all.
     for setting in _load(path):
-        if setting.name in WHISPER_ENGINE_ONLY | GROK_ENGINE_ONLY:
+        if setting.name in ENGINE_ONLY:
             assert setting.name not in BY_NAME
             continue
         ours = BY_NAME[setting.name]
-        if setting.name in WHISPER:
-            stt = WHISPER[setting.name].replace("WHISPER_", "STT_", 1)
-            assert (setting.aliases, setting.default) == ((stt,), ours.default), setting
+        if setting.name in WHISPER | QWEN:
+            old = _in_container(ours.aliases[0])
+            assert (setting.aliases, setting.default) == ((old,), ours.default), setting
             continue
         # Compose works Grok's public URL out from GROK_PORT, so .env.example shows it as an example, not a default.
         default = ours.example if setting.name == "ARGUS_ECHO_GROK_PUBLIC_URL" else ours.default
@@ -190,8 +244,8 @@ def test_every_engine_declares_its_access_settings() -> None:
     caller = {"ARGUS_ECHO_API_TOKEN"}
     assert {path.parent.name: {s.name for s in _load(path)} for path in DECLARED} == {
         "miso": caller | clone,
-        "xtts": caller | clone,
-        "qwen": caller | clone,
+        "xtts": caller | clone | set(XTTS) | XTTS_ENGINE_ONLY,
+        "qwen": caller | clone | set(QWEN) | QWEN_ENGINE_ONLY,
         "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"} | set(GROK) | GROK_ENGINE_ONLY,
         "whisper": caller | set(WHISPER) | WHISPER_ENGINE_ONLY,
         "wyoming": caller,
@@ -209,13 +263,13 @@ def test_compose_hands_every_engine_an_access_setting_under_both_names() -> None
         assert passed == mirrored > 0, new
 
 
-def test_compose_hands_whisper_each_setting_under_both_names() -> None:
-    # As above: an older image would drop a tighter cap, format list or redirect limit without a word.
+@pytest.mark.parametrize("engine", [WHISPER, XTTS, QWEN], ids=["whisper", "xtts", "qwen"])
+def test_compose_hands_an_engine_each_setting_under_both_names(engine: dict[str, str]) -> None:
+    # As above: an older image would drop a tighter cap, redirect limit or keep-alive without a word.
     compose = (ROOT / "compose.yaml").read_text()
-    for new, old in WHISPER.items():
+    for new, old in engine.items():
         value = re.escape(f"${{{new}:-${{{old}:-{BY_NAME[new].default}}}}}")
-        stt = old.replace("WHISPER_", "STT_", 1)
-        for name in (new, stt):
+        for name in (new, _in_container(old)):
             assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
 
 
@@ -230,7 +284,15 @@ def test_compose_hands_grok_each_setting_under_both_names() -> None:
             assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
 
 
-@pytest.mark.parametrize(("engine", "module"), [("whisper", "stt_server.py"), ("grok", "grok_server.py")])
+@pytest.mark.parametrize(
+    ("engine", "module"),
+    [
+        ("whisper", "stt_server.py"),
+        ("grok", "grok_server.py"),
+        ("xtts", "xtts_server.py"),
+        ("qwen", "tts_server.py"),
+    ],
+)
 def test_a_server_reads_no_renamed_setting_by_its_name(engine: str, module: str) -> None:
     server = (ROOT / "engines" / engine / module).read_text()
     names = {n for s in _load(ROOT / "engines" / engine / "declared.py") for n in (s.name, *s.aliases)}

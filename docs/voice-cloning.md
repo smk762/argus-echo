@@ -34,12 +34,12 @@ and consent in depth; this page is what each engine does with what you send.
   cover more phonemes, and identical conditions average cleanly.
 - Call `POST /analyze-clips` first. It scores each clip (SNR, clipping, seconds of speech, consistency with the
   rest of the set), leaves out low scorers, and orders the rest best first, which is the order that fills the
-  conditioning window (`XTTS_GPT_COND_LEN`, 30 s).
+  conditioning window (`ARGUS_ECHO_XTTS_GPT_COND_LEN`, 30 s).
 - Each clip is standardised before the latents are computed: mono, resample, high-pass, VAD trim, denoise when
   the SNR is low, loudness normalisation. `/clone-voice` returns a report per clip.
   A clip with no detected speech (or under 0.5 s of it) is left out and reported as `skipped_no_speech`; if none is
   left, the answer is `422`. A clip that preprocessing fails on is used as uploaded, as with
-  `XTTS_PREPROCESS=0`, and reported as `preprocess_failed:<reason>` and `used_unprocessed`.
+  `ARGUS_ECHO_XTTS_PREPROCESS=0`, and reported as `preprocess_failed:<reason>` and `used_unprocessed`.
 
 ## Miso
 
@@ -55,7 +55,7 @@ and consent in depth; this page is what each engine does with what you send.
 ## Qwen3-TTS
 
 - `/clone-voice` takes one clip and stores the Base model's prompt. It takes WAV or FLAC only (up to 96 kHz,
-  `TTS_CLIP_MAX_SECONDS`, 60 s by default): convert MP3 or M4A first.
+  `ARGUS_ECHO_QWEN_CLIP_MAX_SECONDS`, 60 s by default): convert MP3 or M4A first.
 - For a voice that doesn't exist, steer a CustomVoice speaker with a `voice_description` or an `instruction` (1.7B
   model only) instead of cloning.
 
