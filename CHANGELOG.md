@@ -11,6 +11,11 @@
 - **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
   `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
   isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
+- Whisper's settings are named `ARGUS_ECHO_WHISPER_<NAME>` (smk762/argus-cortex#409). The old names still work and log a
+  warning: `WHISPER_<NAME>` in `.env`, `STT_<NAME>` in the engine's environment or the suite file. The new name wins when
+  both are set. Compose passes both, so an older image still gets its settings; a new one logs that it ignores each
+  `STT_*`. `WHISPER_PORT` and `STT_MODEL*` keep their names. A blank `STT_VAD_FILTER` or `STT_INPUT_FORMATS` now means
+  the default; use `0` or `none` to turn them off.
 - argus-cortex 0.27. The engines use its `get_float`, `UnreadyHealth`, `safetensors_metadata`, `read_member`, `slug_id`,
   `time_stretch` and S3 helpers in place of their own copies (#401). What clients see is the same, except the wording of
   three `422` errors from `/clones/import`: an oversized archive member is now "larger than N bytes", one that isn't

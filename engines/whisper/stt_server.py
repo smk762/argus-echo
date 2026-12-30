@@ -10,54 +10,54 @@ Serves the ``stt`` contract (docs/api.md, "Speech to text"):
   GET  /health              — argus-cortex ResidentHealth + engine fields, capabilities ["stt"]
   POST /admin/{evict,unload,wake}
 
-GPU memory lifecycle, as on the TTS engines: unloaded -> gpu on first use; after STT_KEEP_ALIVE_GPU idle
+GPU memory lifecycle, as on the TTS engines: unloaded -> gpu on first use; after ARGUS_ECHO_WHISPER_KEEP_ALIVE_GPU idle
 seconds the weights move to host RAM (CTranslate2's unload_model(to_cpu=True)), after a further
-STT_KEEP_ALIVE_CPU they are freed. Work holds a lease (ModelManager.lease) for its whole run, and demotion
+ARGUS_ECHO_WHISPER_KEEP_ALIVE_CPU they are freed. Work holds a lease (ModelManager.lease) for its whole run, and demotion
 or unload waits for every lease to drop. A negative keep-alive pins that stage. VRAM is bounded by
 CTranslate2's caching allocator (CT2_CUDA_CACHING_ALLOCATOR_CONFIG, set in the Dockerfile) and by
-transcribing one request at a time (STT_CONCURRENCY); gpu-tenant.yaml declares the measured peak to iris.
+transcribing one request at a time (ARGUS_ECHO_WHISPER_CONCURRENCY); gpu-tenant.yaml declares the measured peak to iris.
 
 Uploads are read through argus_cortex.limits (read_upload, then open_audio for WAV or FLAC, sniffed from the magic
 bytes), so the byte cap, the channel count, the sample rate and the duration are checked before any sample is
 decoded. /transcriptions puts its fetched or base64-decoded bytes through the same caps. On both routes, audio that
 is not WAV or FLAC (a browser's webm/opus recording, mp3, ...) is decoded by the ffmpeg CLI, reading only from a
-pipe (MP4/M4A: a private temp file; see ffmpeg_decode) and only through a demuxer in STT_INPUT_FORMATS, and stopped
-at STT_MAX_SECONDS. Nothing is stored: the clip and the transcript stay in memory for the request, and the temp
+pipe (MP4/M4A: a private temp file; see ffmpeg_decode) and only through a demuxer in ARGUS_ECHO_WHISPER_INPUT_FORMATS, and stopped
+at ARGUS_ECHO_WHISPER_MAX_SECONDS. Nothing is stored: the clip and the transcript stay in memory for the request, and the temp
 file is deleted afterwards.
 
 audio_url (/transcriptions) is fetched with argus_cortex.net.afetch: http(s) only, no credentials in the URL, every
 address the host resolves to must be global (no loopback, private, link-local/metadata, CGNAT, reserved, multicast
-or unspecified, IPv4 embedded in IPv6 included) unless the host is in STT_AUDIO_URL_ALLOWED_HOSTS, the connection is
-pinned to the checked address, a redirect is followed only up to STT_AUDIO_URL_MAX_REDIRECTS (default 0) and each
-hop is checked again, the body is capped at STT_MAX_UPLOAD_MB as it streams, and the whole fetch at
-STT_DOWNLOAD_TIMEOUT. Failures answer one generic 400 or 502.
+or unspecified, IPv4 embedded in IPv6 included) unless the host is in ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS, the connection is
+pinned to the checked address, a redirect is followed only up to ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS (default 0) and each
+hop is checked again, the body is capped at ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB as it streams, and the whole fetch at
+ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT. Failures answer one generic 400 or 502.
 
 Env vars:
   STT_MODEL             — Hugging Face repo of the CTranslate2 weights (default mobiuslabsgmbh/faster-whisper-large-v3-turbo)
   STT_MODEL_REVISION    — the repo commit the weights are pinned to (default: the one baked into the image)
   STT_MODEL_PATH        — a local directory of weights; wins over STT_MODEL (the image sets it)
-  STT_DEVICE            — "cuda" (default) or "cpu"
-  STT_COMPUTE_TYPE      — CTranslate2 compute type (default float16 on cuda, int8 on cpu)
-  STT_BEAM_SIZE         — beam width (default 5)
-  STT_PRELOAD           — "1" to load at startup
-  STT_KEEP_ALIVE_GPU    — idle seconds on the GPU before moving to RAM (default 300)
-  STT_KEEP_ALIVE_CPU    — idle seconds in RAM before freeing (default 600)
-  STT_CONCURRENCY       — transcriptions run at once (default 1)
-  STT_QUEUE_TIMEOUT_S   — how long a request waits for a slot before 503 (default 30)
-  STT_MAX_UPLOAD_MB     — upload cap (default 50)
-  STT_MAX_SECONDS       — longest audio accepted (default 600)
-  STT_STREAM_MAX_SESSIONS, STT_STREAM_MIN_SILENCE_MS, STT_STREAM_MAX_UTTERANCE_S, STT_STREAM_PARTIAL_S,
-  STT_VAD_THRESHOLD     — streaming; see docs/api.md
-  STT_VAD_FILTER        — "1" (default) runs faster-whisper's Silero VAD pre-filter on /transcriptions (as composer's
+  ARGUS_ECHO_WHISPER_DEVICE            — "cuda" (default) or "cpu"
+  ARGUS_ECHO_WHISPER_COMPUTE_TYPE      — CTranslate2 compute type (default float16 on cuda, int8 on cpu)
+  ARGUS_ECHO_WHISPER_BEAM_SIZE         — beam width (default 5)
+  ARGUS_ECHO_WHISPER_PRELOAD           — "1" to load at startup
+  ARGUS_ECHO_WHISPER_KEEP_ALIVE_GPU    — idle seconds on the GPU before moving to RAM (default 300)
+  ARGUS_ECHO_WHISPER_KEEP_ALIVE_CPU    — idle seconds in RAM before freeing (default 600)
+  ARGUS_ECHO_WHISPER_CONCURRENCY       — transcriptions run at once (default 1)
+  ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S   — how long a request waits for a slot before 503 (default 30)
+  ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB     — upload cap (default 50)
+  ARGUS_ECHO_WHISPER_MAX_SECONDS       — longest audio accepted (default 600)
+  ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS, ARGUS_ECHO_WHISPER_STREAM_MIN_SILENCE_MS, ARGUS_ECHO_WHISPER_STREAM_MAX_UTTERANCE_S, ARGUS_ECHO_WHISPER_STREAM_PARTIAL_S,
+  ARGUS_ECHO_WHISPER_VAD_THRESHOLD     — streaming; see docs/api.md
+  ARGUS_ECHO_WHISPER_VAD_FILTER        — "1" (default) runs faster-whisper's Silero VAD pre-filter on /transcriptions (as composer's
                           sidecar did); /transcribe never uses it
-  STT_AUDIO_URL_ALLOWED_HOSTS — `host` or `host:port` entries /transcriptions may fetch although they resolve to a
+  ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS — `host` or `host:port` entries /transcriptions may fetch although they resolve to a
                           private address (e.g. `minio:9000`). Default empty
-  STT_AUDIO_URL_MAX_REDIRECTS — redirects an audio_url fetch follows, each re-checked (default 0: none)
-  STT_DOWNLOAD_TIMEOUT  — seconds for a whole audio_url fetch (default 30)
-  STT_DECODE_TIMEOUT    — seconds for one ffmpeg decode (default 120)
-  STT_MAX_DECODES       — requests (/transcribe, /transcriptions) that may decode at once (default 2); the rest
-                          wait up to STT_QUEUE_TIMEOUT_S, then 503. Bounds the bytes held and the ffmpeg processes run
-  STT_INPUT_FORMATS     — ffmpeg demuxers /transcribe and /transcriptions may decode non-WAV/FLAC audio with (comma
+  ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS — redirects an audio_url fetch follows, each re-checked (default 0: none)
+  ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT  — seconds for a whole audio_url fetch (default 30)
+  ARGUS_ECHO_WHISPER_DECODE_TIMEOUT    — seconds for one ffmpeg decode (default 120)
+  ARGUS_ECHO_WHISPER_MAX_DECODES       — requests (/transcribe, /transcriptions) that may decode at once (default 2); the rest
+                          wait up to ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S, then 503. Bounds the bytes held and the ffmpeg processes run
+  ARGUS_ECHO_WHISPER_INPUT_FORMATS     — ffmpeg demuxers /transcribe and /transcriptions may decode non-WAV/FLAC audio with (comma
                           list; default plain audio containers, no playlists). "none" accepts WAV/FLAC only
   ECHO_VERSION / ECHO_REVISION — the image's release and git revision (build args), reported in /health as ``image``
 """
@@ -77,6 +77,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
+import declared
 import numpy as np
 import structlog
 from argus_cortex import ModelState
@@ -117,35 +118,35 @@ MODEL_REVISION = os.getenv("STT_MODEL_REVISION", "0a363e9161cbc7ed1431c9597a8cea
 ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
 ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 MODEL_PATH = os.getenv("STT_MODEL_PATH", "")
-DEVICE = os.getenv("STT_DEVICE", "cuda")
-COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "float16" if DEVICE.startswith("cuda") else "int8")
-BEAM_SIZE = suite_settings.get_int("STT_BEAM_SIZE", 5)
-PRELOAD = os.getenv("STT_PRELOAD", "0") == "1"
-KEEP_ALIVE_GPU = suite_settings.get_float("STT_KEEP_ALIVE_GPU", 300)
-KEEP_ALIVE_CPU = suite_settings.get_float("STT_KEEP_ALIVE_CPU", 600)
-CONCURRENCY = max(1, suite_settings.get_int("STT_CONCURRENCY", 1))
-QUEUE_TIMEOUT_S = suite_settings.get_float("STT_QUEUE_TIMEOUT_S", 30)
+DEVICE = declared.DEVICE.get() or "cuda"
+COMPUTE_TYPE = declared.COMPUTE_TYPE.get() or ("float16" if DEVICE.startswith("cuda") else "int8")
+BEAM_SIZE = suite_settings.get_int(declared.BEAM_SIZE, 5)
+PRELOAD = declared.PRELOAD.get() == "1"
+KEEP_ALIVE_GPU = suite_settings.get_float(declared.KEEP_ALIVE_GPU, 300)
+KEEP_ALIVE_CPU = suite_settings.get_float(declared.KEEP_ALIVE_CPU, 600)
+CONCURRENCY = max(1, suite_settings.get_int(declared.CONCURRENCY, 1))
+QUEUE_TIMEOUT_S = suite_settings.get_float(declared.QUEUE_TIMEOUT_S, 30)
 #: How long a forced unload (shutdown) waits for held leases to drop before giving up without freeing the model.
 FORCE_UNLOAD_WAIT_S = 30.0
-MAX_DECODES = max(1, suite_settings.get_int("STT_MAX_DECODES", 2))
-MAX_UPLOAD_BYTES = int(suite_settings.get_float("STT_MAX_UPLOAD_MB", 50) * 1024 * 1024)
-MAX_SECONDS = suite_settings.get_float("STT_MAX_SECONDS", 600)
-STREAM_MAX_SESSIONS = max(1, suite_settings.get_int("STT_STREAM_MAX_SESSIONS", 4))
-STREAM_MIN_SILENCE_MS = suite_settings.get_int("STT_STREAM_MIN_SILENCE_MS", 600)
-STREAM_MAX_UTTERANCE_S = suite_settings.get_float("STT_STREAM_MAX_UTTERANCE_S", 30)
-STREAM_PARTIAL_S = suite_settings.get_float("STT_STREAM_PARTIAL_S", 1.0)
-VAD_THRESHOLD = suite_settings.get_float("STT_VAD_THRESHOLD", 0.5)
+MAX_DECODES = max(1, suite_settings.get_int(declared.MAX_DECODES, 2))
+MAX_UPLOAD_BYTES = int(suite_settings.get_float(declared.MAX_UPLOAD_MB, 50) * 1024 * 1024)
+MAX_SECONDS = suite_settings.get_float(declared.MAX_SECONDS, 600)
+STREAM_MAX_SESSIONS = max(1, suite_settings.get_int(declared.STREAM_MAX_SESSIONS, 4))
+STREAM_MIN_SILENCE_MS = suite_settings.get_int(declared.STREAM_MIN_SILENCE_MS, 600)
+STREAM_MAX_UTTERANCE_S = suite_settings.get_float(declared.STREAM_MAX_UTTERANCE_S, 30)
+STREAM_PARTIAL_S = suite_settings.get_float(declared.STREAM_PARTIAL_S, 1.0)
+VAD_THRESHOLD = suite_settings.get_float(declared.VAD_THRESHOLD, 0.5)
 # /transcriptions (agent-composer's route). Its byte and duration caps are MAX_UPLOAD_BYTES and MAX_SECONDS.
-VAD_FILTER = os.getenv("STT_VAD_FILTER", "1") == "1"
+VAD_FILTER = declared.VAD_FILTER.get() == "1"
 AUDIO_URL_ALLOWED_HOSTS = tuple(
-    h.strip().lower() for h in os.getenv("STT_AUDIO_URL_ALLOWED_HOSTS", "").split(",") if h.strip()
+    h.strip().lower() for h in (declared.AUDIO_URL_ALLOWED_HOSTS.get() or "").split(",") if h.strip()
 )
-AUDIO_URL_MAX_REDIRECTS = max(0, suite_settings.get_int("STT_AUDIO_URL_MAX_REDIRECTS", 0))
-DOWNLOAD_TIMEOUT = suite_settings.get_float("STT_DOWNLOAD_TIMEOUT", 30)
-DECODE_TIMEOUT = suite_settings.get_float("STT_DECODE_TIMEOUT", 120)
+AUDIO_URL_MAX_REDIRECTS = max(0, suite_settings.get_int(declared.AUDIO_URL_MAX_REDIRECTS, 0))
+DOWNLOAD_TIMEOUT = suite_settings.get_float(declared.DOWNLOAD_TIMEOUT, 30)
+DECODE_TIMEOUT = suite_settings.get_float(declared.DECODE_TIMEOUT, 120)
 # Demuxers ffmpeg may pick (it probes the content, whatever the URL says). Plain audio/AV containers only: a playlist
 # or concat demuxer (hls, concat, ...) would open other resources named inside the audio. Names are ffmpeg's.
-_INPUT_FORMATS_RAW = os.getenv("STT_INPUT_FORMATS", "wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au")
+_INPUT_FORMATS_RAW = declared.INPUT_FORMATS.get() or ""
 INPUT_FORMATS = "" if _INPUT_FORMATS_RAW.strip().lower() == "none" else _INPUT_FORMATS_RAW.replace(" ", "")
 
 SAMPLE_RATE = 16000  # Whisper's rate; uploads at other rates are resampled
@@ -622,7 +623,7 @@ async def transcribe(
         data = await read_upload(audio, MAX_UPLOAD_BYTES, what="audio")
         # WAV/FLAC through open_audio; anything else (a browser's webm/opus recording, mp3, ...) through ffmpeg,
         # reading only the audio (a pipe, or a private temp file for MP4) and only with a demuxer in
-        # STT_INPUT_FORMATS, as /transcriptions does.
+        # ARGUS_ECHO_WHISPER_INPUT_FORMATS, as /transcriptions does.
         samples, rate = await to_thread_to_the_end(decode_audio_bytes, data)
     except TooLarge as exc:
         return _error(413, str(exc))
