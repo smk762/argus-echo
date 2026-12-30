@@ -105,8 +105,9 @@ so the client sees a transport error, never a clean end of truncated audio.
 | Cause | Answer |
 | --- | --- |
 | `XAI_API_KEY` not set | `503`, and the message names the setting. `/health` is `degraded` (still `200`) with `model_state: "error"` |
-| xAI rejects the key (`401`/`403`) | `502` |
-| Unknown voice (`404`), bad request (`400`) | `422`, with xAI's message |
+| xAI rejects the key (`401`, or its `400` "Incorrect API key provided") | `503`, and the message names the setting. `/health` is `degraded` until xAI accepts the key or it is replaced |
+| xAI forbids the call (`403`) | `502`; on `/clone-voice`, `403` (see below) |
+| Unknown voice (`404`), any other bad request (`400`) | `422`. xAI's own message is in the engine's log |
 | xAI rate limit (`429`) | `503`, with xAI's `Retry-After` or 5 s |
 | The day's `ARGUS_ECHO_GROK_DAILY_CHARS` would be passed | `429`, with `Retry-After` set to the seconds until midnight UTC. xAI is not called. The count survives a restart |
 | xAI is down (`5xx`), every `ARGUS_ECHO_GROK_CONCURRENCY` slot busy for `ARGUS_ECHO_GROK_QUEUE_TIMEOUT_S` | `503`, `Retry-After: 5` |
