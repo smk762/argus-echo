@@ -404,6 +404,8 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
     environment:
+      ARGUS_ECHO_WYOMING_URI: tcp://0.0.0.0:10200  # inside the container; WYOMING_BIND limits who reaches it
+      WYOMING_URI: tcp://0.0.0.0:10200
       ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_XTTS_ENGINE_URL:-${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}}
       TTS_URL: ${ARGUS_ECHO_WYOMING_XTTS_ENGINE_URL:-${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}}
       ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_XTTS_TOKEN:-${WYOMING_XTTS_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
@@ -420,6 +422,8 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
     environment:
+      ARGUS_ECHO_WYOMING_URI: tcp://0.0.0.0:10200  # inside the container; WYOMING_BIND limits who reaches it
+      WYOMING_URI: tcp://0.0.0.0:10200
       ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_MISO_ENGINE_URL:-${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}}
       TTS_URL: ${ARGUS_ECHO_WYOMING_MISO_ENGINE_URL:-${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}}
       ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_MISO_TOKEN:-${WYOMING_MISO_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
@@ -449,6 +453,8 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
     environment:
+      ARGUS_ECHO_WYOMING_URI: tcp://0.0.0.0:10200  # inside the container; WYOMING_BIND limits who reaches it
+      WYOMING_URI: tcp://0.0.0.0:10200
       ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_QWEN_ENGINE_URL:-${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}}
       TTS_URL: ${ARGUS_ECHO_WYOMING_QWEN_ENGINE_URL:-${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}}
       ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_QWEN_TOKEN:-${WYOMING_QWEN_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
@@ -480,6 +486,8 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
     environment:
+      ARGUS_ECHO_WYOMING_URI: tcp://0.0.0.0:10200  # inside the container; WYOMING_BIND limits who reaches it
+      WYOMING_URI: tcp://0.0.0.0:10200
       ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_GROK_ENGINE_URL:-${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}}
       TTS_URL: ${ARGUS_ECHO_WYOMING_GROK_ENGINE_URL:-${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}}
       # Grok's synthesis needs a consumer's token: give the bridge one of ARGUS_ECHO_CLONE_TOKENS' (e.g. the token of a
@@ -518,6 +526,8 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_WHISPER_PORT:-10243}:10300"
     environment:
+      ARGUS_ECHO_WYOMING_URI: tcp://0.0.0.0:10300  # inside the container; WYOMING_BIND limits who reaches it
+      WYOMING_URI: tcp://0.0.0.0:10300
       ARGUS_ECHO_WYOMING_ASR_URL: ${ARGUS_ECHO_WYOMING_WHISPER_ENGINE_URL:-${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}}
       STT_URL: ${ARGUS_ECHO_WYOMING_WHISPER_ENGINE_URL:-${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}}
       ARGUS_ECHO_WYOMING_ASR_TOKEN: ${ARGUS_ECHO_WYOMING_WHISPER_TOKEN:-${WYOMING_WHISPER_TOKEN:-}}  # never falls back to ARGUS_ECHO_API_TOKEN

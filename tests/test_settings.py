@@ -355,6 +355,9 @@ def test_compose_hands_a_bridge_each_setting_under_both_names() -> None:
         }, bridge
         kind = "ASR" if bridge == "wyoming-whisper" else "TTS"
         assert {f"ARGUS_ECHO_WYOMING_{kind}_URL", f"ARGUS_ECHO_WYOMING_{kind}_TOKEN"} <= new, bridge
+        # A bridge listens on loopback by default, which a published port can't reach.
+        port = re.search(r'^      - "\$\{WYOMING_BIND:-127\.0\.0\.1\}:.*:(\d+)"$', block, re.M)
+        assert port and passed["ARGUS_ECHO_WYOMING_URI"] == f"tcp://0.0.0.0:{port[1]}", bridge
         assert set(passed) == new | {aliases[name] for name in new} | {"ARGUS_PLAIN_HTTP_KEY_HOSTS"}, bridge
 
 

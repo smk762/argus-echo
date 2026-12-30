@@ -24,6 +24,9 @@ ENV PYTHONUNBUFFERED=1
 # 10200: the TTS bridge (the default command). 10300: the ASR bridge, run with
 #   command: ["python", "asr_bridge.py"]
 # which forwards to a speech-to-text engine's POST /transcribe (ARGUS_ECHO_WYOMING_ASR_URL).
+# Both listen on 127.0.0.1 unless told otherwise, which a published port can't reach. compose.yaml sets
+# ARGUS_ECHO_WYOMING_URI=tcp://0.0.0.0:<port>; a container run by hand must too. Wyoming has no authentication, so
+# publish the port on loopback (-p 127.0.0.1:...) or firewall it.
 EXPOSE 10200 10300
 
 ENV HOME=/home/echo

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+- The Wyoming bridges listen on `127.0.0.1` by default, not on every address. Wyoming has no authentication, so any host
+  that reached a bridge started by hand could use the engine with the bridge's token. **Migration:** a bridge started by
+  hand that other hosts use, or a container started without echo's `compose.yaml`, needs
+  `ARGUS_ECHO_WYOMING_URI=tcp://0.0.0.0:10200` (`10300` for speech to text); firewall the port. Echo's `compose.yaml` sets
+  it, so update that file together with the image. Its ports are still published on `WYOMING_BIND`, loopback by default.
+
 ## [0.7.0] - 2026-12-30
 
 Only Miso changes; the other engines are as in 0.6.0.

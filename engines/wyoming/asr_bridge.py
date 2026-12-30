@@ -266,7 +266,8 @@ def _token_for(uri: str) -> str:
 async def main() -> None:
     global STT_TOKEN
     parser = argparse.ArgumentParser(description="Wyoming ASR bridge for argus-echo's stt engine")
-    parser.add_argument("--uri", default=declared.URI.get() or "tcp://0.0.0.0:10300")
+    # Wyoming has no authentication: a port other hosts reach, and the token behind it, is an explicit choice.
+    parser.add_argument("--uri", default=declared.URI.get() or "tcp://127.0.0.1:10300")
     parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = parser.parse_args()
 
