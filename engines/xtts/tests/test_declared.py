@@ -12,12 +12,33 @@ CONSENT_REQUIRED = "a consent_id is required while ARGUS_ECHO_REQUIRE_CONSENT is
 
 
 def _refuses(dependency) -> bool:
-    """Whether the route guard *dependency* turns away a write that carries no token."""
+    """Whether the route guard *dependency* turns away a write that carries no token (401 or 503)."""
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/x",
+        "raw_path": b"/x",
+        "query_string": b"",
+        "headers": [],
+        "server": ("127.0.0.1", 8031),
+    }
     try:
-        asyncio.run(dependency(HTTPConnection({"type": "http", "method": "POST", "path": "/x", "headers": []})))
-    except HTTPException:
-        return True
+        asyncio.run(dependency(HTTPConnection(scope)))
+    except HTTPException as exc:
+        return exc.status_code in (401, 503)
     return False
+
+
+def test_refuses_only_counts_auth_status_codes():
+    async def _fail(status: int):
+        raise HTTPException(status_code=status, detail="boom")
+
+    assert _refuses(lambda _conn: _fail(401))
+    assert _refuses(lambda _conn: _fail(503))
+    assert not _refuses(lambda _conn: _fail(404))
+    assert not _refuses(lambda _conn: _fail(500))
 
 
 @pytest.fixture(autouse=True)
