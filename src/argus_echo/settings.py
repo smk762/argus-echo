@@ -7,18 +7,19 @@ compose.yaml reads ``.env`` and gives each engine its variables, so these are th
 compose's (tests/test_settings.py compares the two). No engine imports this module: an engine declares the variables
 it reads in its own ``engines/<engine>/declared.py``, and the same test holds the shared ones to this list.
 
-Echo's own variables are being renamed ``ARGUS_ECHO_<NAME>``, with the old names still read. Done so far: who may call
+Echo's own variables are named ``ARGUS_ECHO_<NAME>``, with the names they had before still read: who may call
 an engine, clone consent (the "Access" section), Whisper's settings, whose old name is ``WHISPER_*`` here and
 ``STT_*`` in the engine, Grok's, XTTS's, and Qwen's, whose old name is ``QWEN_*`` here and ``TTS_*`` in the engine.
 The Wyoming bridges' are done too: one name per bridge here, and one per kind of bridge in the container
-(``..._WYOMING_TTS_*``, ``..._WYOMING_ASR_*``). ``MISO_*`` still have their old names.
+(``..._WYOMING_TTS_*``, ``..._WYOMING_ASR_*``). So are Miso's.
 What keeps its name for good:
 
 * third-party names (``HF_*``, ``S3_*``, ``XAI_API_KEY``, ``NVIDIA_VISIBLE_DEVICES``, ``COMPOSE_*``);
 * cortex's (``ARGUS_ADMIN_TOKEN``, ``ARGUS_GPU_*``, ``ARGUS_PLAIN_HTTP_KEY_HOSTS``);
 * what only compose reads (``ECHO_BIND``, ``WYOMING_BIND``, ``ECHO_TAG``, ``ECHO_GPU_TENANT``, the ports, ``GROK_DATA_DIR``,
-  ``XTTS_CHECKPOINT_ROOT``, ``QWEN_CHECKPOINT_ROOT``, ``QWEN_TAG``, ``ARGUS_SUITE_DIR``), and ``QWEN_MODEL_SIZE``, which
-  names what the image was built with.
+  ``MISO_DATA_DIR``, ``MISO_NO_CUDA_GRAPH``, ``XTTS_CHECKPOINT_ROOT``, ``QWEN_CHECKPOINT_ROOT``, ``QWEN_TAG``,
+  ``ARGUS_SUITE_DIR``), and ``QWEN_MODEL_SIZE``, which names what the image was built with;
+* ``MISO_TTS_TOKENIZER`` and ``MISO_TTS_TOKENIZER_REVISION``, which upstream's ``generator.py`` reads.
 """
 
 from __future__ import annotations
@@ -42,6 +43,12 @@ _GROK = "Grok Voice (hosted by xAI; docs/grok.md)"
 
 def _own(name: str, help: str, old: str, *, secret: bool = False) -> Setting:  # noqa: A002 - Setting's own field name
     return Setting(service_env("echo", name), help, aliases=(old,), secret=secret, section=_ACCESS)
+
+
+def _miso(name: str, help: str, default: str | None = None, **more: Any) -> Setting:  # noqa: A002
+    return Setting(
+        service_env("echo", f"MISO_{name}"), help, default=default, aliases=(f"MISO_{name}",), section=_MISO, **more
+    )
 
 
 def _xtts(name: str, help: str, default: str) -> Setting:  # noqa: A002 - Setting's own field name
@@ -234,7 +241,7 @@ _SHARED_SETTINGS = (
     Setting(
         "ARGUS_PLAIN_HTTP_KEY_HOSTS",
         "Hosts Miso may send a token to over plain http (comma-separated host or host:port): the broker's, or\n"
-        "MISO_STT_URL's. Compose passes it to Miso only; for another engine, set it in the suite file.",
+        "ARGUS_ECHO_MISO_STT_URL's. Compose passes it to Miso only; for another engine, set it in the suite file.",
         section=_BROKER,
     ),
     Setting(
@@ -285,7 +292,7 @@ _MISO_SETTINGS = (
         default="./cache/huggingface",
         section=_MISO,
     ),
-    Setting("MISO_MODEL", "Hugging Face repo or path of the model.", default="MisoLabs/MisoTTS", section=_MISO),
+    _miso("MODEL", "Hugging Face repo or path of the model.", default="MisoLabs/MisoTTS"),
     Setting("MISO_TTS_TOKENIZER", "The text tokenizer's repo.", default="unsloth/Llama-3.2-1B", section=_MISO),
     Setting(
         "MISO_TTS_TOKENIZER_REVISION",
@@ -293,44 +300,36 @@ _MISO_SETTINGS = (
         default="9535bd9b1d1dea6acafbdc4813b728796aeb28da",
         section=_MISO,
     ),
-    Setting("MISO_PRELOAD", "1 loads the model at startup.", default="0", section=_MISO),
-    Setting(
-        "MISO_STORAGE_BACKEND",
+    _miso("PRELOAD", "1 loads the model at startup.", default="0"),
+    _miso(
+        "STORAGE_BACKEND",
         "local: files under MISO_DATA_DIR, served by Miso at /media/{key}; s3: the bucket above.",
         default="local",
-        section=_MISO,
     ),
     Setting("MISO_DATA_DIR", "Host directory of the local backend's files.", default="./data/miso", section=_MISO),
-    Setting(
-        "MISO_PUBLIC_URL",
+    _miso(
+        "PUBLIC_URL",
         "Base of the audio_url Miso returns with the local backend: the URL clients use. Unset, compose uses\n"
         "http://localhost:$MISO_PORT, which only a client on this host can fetch: with ECHO_BIND off loopback, set it to\n"
         "the address other machines reach Miso on.",
         example="http://<this-host>:8140",
-        section=_MISO,
     ),
-    Setting("MISO_KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="300", section=_MISO),
-    Setting("MISO_KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="0", section=_MISO),
+    _miso("KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="300"),
+    _miso("KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="0"),
     Setting(
         "MISO_NO_CUDA_GRAPH",
         "1 turns CUDA graphs off: with them, Mimi's streaming decoder cuts every streamed utterance short.",
         default="1",
         section=_MISO,
     ),
-    Setting(
-        "MISO_STT_URL",
+    _miso(
+        "STT_URL",
         "Speech-to-text engine that transcribes /clone-voice clips sent without reference_text, e.g.\n"
         "http://whisper:8031 (the whisper profile). Empty or `off`: no transcription. The suite-wide ARGUS_WHISPER_URL\n"
-        "is not used; set this (or the old name MISO_WHISPER_URL) to opt in.",
-        section=_MISO,
+        "is not used; set this (or the oldest name, MISO_WHISPER_URL) to opt in.",
     ),
-    Setting(
-        "MISO_STT_TOKEN",
-        "Bearer for MISO_STT_URL. Unset: ARGUS_ECHO_API_TOKEN.",
-        secret=True,
-        section=_MISO,
-    ),
-    Setting("MISO_STT_TIMEOUT_S", "Seconds to wait for that transcript.", default="60", section=_MISO),
+    _miso("STT_TOKEN", "Bearer for ARGUS_ECHO_MISO_STT_URL. Unset: ARGUS_ECHO_API_TOKEN.", secret=True),
+    _miso("STT_TIMEOUT_S", "Seconds to wait for that transcript.", default="60"),
 )
 
 # ── XTTS-v2 ──────────────────────────────────────────────────────────

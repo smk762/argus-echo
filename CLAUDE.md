@@ -58,11 +58,11 @@ Run one test: `uv run --no-sync pytest tests/test_x.py::test_name -q`.
 - **A change to a contract changes every engine of that capability.** Edit each engine that advertises it and `contract/<capability>.py` together, and say in docs/api.md which engines differ. A new engine adds its capabilities to `/health` and a `test_health` that validates them.
 - **`GET /speakers` loads the model on XTTS and Qwen** (it takes a model lease). Nothing read-only may call it on an unloaded engine; `check` skips it.
 - **Each engine calls `argus_cortex.settings.apply()` at import**, before it reads its configuration, so shared values may come from the suite file. Engine tests turn the file off in `conftest.py` (`ARGUS_ENV_FILE=off`).
-- **Echo's own variables are moving to `ARGUS_ECHO_<NAME>`** (cortex ADR-0010), old names kept as aliases. Moved so
-  far: `API_TOKEN`, `CLONE_TOKENS`, `CLONE_INSECURE`, `REQUIRE_CONSENT`, and the settings of Whisper, Grok, XTTS, Qwen and the Wyoming bridges. An engine reads them
+- **Echo's own variables are named `ARGUS_ECHO_<NAME>`** (cortex ADR-0010), old names kept as aliases:
+  `API_TOKEN`, `CLONE_TOKENS`, `CLONE_INSECURE`, `REQUIRE_CONSENT`, and every engine's and Wyoming bridge's settings. An engine reads them
   through its `declared.py`, never `os.environ`. `src/argus_echo/settings.py` lists every variable `.env` may set and
   generates `.env.example`: edit it, then run `python -m argus_cortex.settings --env-example argus_echo.settings:SETTINGS`.
-- **The rest of an engine's variables keep their own prefixes** until they move (`MISO_*`); Grok's key keeps xAI's own name, `XAI_API_KEY`. What an image bakes in or compose mounts keeps its name for good: `XTTS_MODEL`, `XTTS_WEIGHTS_DIR`, `XTTS_CHECKPOINT_ROOT`, and Qwen's `TTS_MODEL_SIZE` and `TTS_CHECKPOINT_ROOT` (`QWEN_MODEL_SIZE` and `QWEN_CHECKPOINT_ROOT` in `.env`).
+- **Some names stay.** Grok's key keeps xAI's own name, `XAI_API_KEY`. What an image bakes in or compose mounts keeps its name for good: `MISO_DATA_DIR`, `MISO_TTS_TOKENIZER*`, `XTTS_MODEL`, `XTTS_WEIGHTS_DIR`, `XTTS_CHECKPOINT_ROOT`, and Qwen's `TTS_MODEL_SIZE` and `TTS_CHECKPOINT_ROOT` (`QWEN_MODEL_SIZE` and `QWEN_CHECKPOINT_ROOT` in `.env`).
 - **whisper, wyoming, grok and qwen are held to the root ruff config** (full rules, `make lint` and their CI jobs run `ruff check` and `ruff format --check`); keep them clean. miso and xtts are linted for errors only (ruff E9/F63/F7/F82) and excluded from the root config until each is cleaned up (#8). A new engine starts under the full rules: don't add it to the exclude list or to `engines.yml`'s errors-only list.
 
 ## Branches

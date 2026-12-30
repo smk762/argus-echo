@@ -100,7 +100,7 @@ curl -s localhost:8140/synthesise/stream -H 'content-type: application/json' \
 Generated WAVs and clones go to S3 (MinIO or any S3-compatible store): set `S3_ENDPOINT_URL` and the credentials
 in `.env`. Each engine has **its own bucket** (`voice-miso`, `voice-xtts`, `voice-qwen` by default), because all
 three store clones under the same keys in different formats. Create the buckets before first use. Miso can store
-on local disk instead (`MISO_STORAGE_BACKEND=local`, the default) and serves those files itself. Grok keeps no
+on local disk instead (`ARGUS_ECHO_MISO_STORAGE_BACKEND=local`, the default) and serves those files itself. Grok keeps no
 clones (xAI stores its custom voices) and keeps its WAVs on local disk for a day by default.
 
 ## Security
