@@ -3376,7 +3376,7 @@ async def list_speakers():
 
 # What shapes the audio besides the weights and the code: two builds of one revision can install different
 # libraries (#32), so /health names them. Read once (importlib.metadata, and torch for CUDA and cuDNN).
-RUNTIME_PACKAGES = ("moshi", "transformers", "torchaudio", "numpy")
+RUNTIME_PACKAGES = ("moshi", "tokenizers", "torchaudio", "numpy")
 
 
 @functools.lru_cache(maxsize=1)
