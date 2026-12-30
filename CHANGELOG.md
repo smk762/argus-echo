@@ -14,6 +14,11 @@
   still does for `ARGUS_ECHO_MISO_NUM_SPEAKERS`. A blank setting now means the default: a blank `MISO_PREPROCESS` or
   `MISO_STUCK_EXIT` used to turn it off; use `0`.
 
+### Security
+
+- Miso's image has pyarrow 27.0.0. 24.0.0 bundles a Brotli decoder that can write out of bounds. pyarrow comes in through
+  torchtune's `datasets`; Miso's own code doesn't use it.
+
 ## [0.6.0] - 2026-12-30
 
 **Before upgrading** (each item is explained below; coming from 0.4.0 or older, follow the 0.5.0 list first):
