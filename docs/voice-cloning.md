@@ -34,12 +34,12 @@ and consent in depth; this page is what each engine does with what you send.
   cover more phonemes, and identical conditions average cleanly.
 - Call `POST /analyze-clips` first. It scores each clip (SNR, clipping, seconds of speech, consistency with the
   rest of the set), leaves out low scorers, and orders the rest best first, which is the order that fills the
-  conditioning window (`XTTS_GPT_COND_LEN`, 30 s).
+  conditioning window (`ARGUS_ECHO_XTTS_GPT_COND_LEN`, 30 s).
 - Each clip is standardised before the latents are computed: mono, resample, high-pass, VAD trim, denoise when
   the SNR is low, loudness normalisation. `/clone-voice` returns a report per clip.
   A clip with no detected speech (or under 0.5 s of it) is left out and reported as `skipped_no_speech`; if none is
   left, the answer is `422`. A clip that preprocessing fails on is used as uploaded, as with
-  `XTTS_PREPROCESS=0`, and reported as `preprocess_failed:<reason>` and `used_unprocessed`.
+  `ARGUS_ECHO_XTTS_PREPROCESS=0`, and reported as `preprocess_failed:<reason>` and `used_unprocessed`.
 
 ## Miso
 
@@ -55,7 +55,7 @@ and consent in depth; this page is what each engine does with what you send.
 ## Qwen3-TTS
 
 - `/clone-voice` takes one clip and stores the Base model's prompt. It takes WAV or FLAC only (up to 96 kHz,
-  `TTS_CLIP_MAX_SECONDS`, 60 s by default): convert MP3 or M4A first.
+  `ARGUS_ECHO_QWEN_CLIP_MAX_SECONDS`, 60 s by default): convert MP3 or M4A first.
 - For a voice that doesn't exist, steer a CustomVoice speaker with a `voice_description` or an `instruction` (1.7B
   model only) instead of cloning.
 
@@ -91,7 +91,12 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
 - **An older version can't read a converted clone.** Add `--keep` to leave the pickles in place while you might go
   back, and run it again without `--keep` afterwards. If you do go back, run the command again when you next upgrade:
   a clone made again on the older version is then the newer of the two files, and the command keeps the newer one. It
-  goes by the dates in storage, so don't copy the storage somewhere that resets them in between. Anything else that
+  goes by the dates in storage, so don't copy the storage somewhere that resets them in between. For each clone with
+  both files, `--dry-run` prints both dates and the one it would keep. If it names the wrong file, back up both, then
+  delete the wrong one yourself before you convert, because the real run deletes the pickle either way: if it names
+  `prompt.safetensors` and the clone you want is `prompt.pt`, delete `prompt.safetensors`; if it names `prompt.pt` and
+  you want `prompt.safetensors`, delete `prompt.pt`. Two
+  files with the same date are reported and both left, for you to delete the one that isn't the clone. Anything else that
   reads the engine's bucket directly can't use a converted clone either.
 - The command's first line names the storage it looked in and how many pickles it found. `0` where you expected clones
   means it looked in the wrong place.
@@ -101,18 +106,20 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
   afterwards.
 - Converting unpickles the stored files, which is the risk the engines no longer take. Do it only if nobody but the
   engine could have written to that storage. `--storage-is-trusted` is you saying so, and the command refuses to
-  convert without it. If you aren't sure, don't: delete the clones and make them again.
+  convert without it. If you aren't sure, don't: empty the `voice_clones/` storage and make the clones again.
 - `--dry-run` opens no pickle, so it is safe on any storage. It can't say whether a clone will convert.
 - XTTS and Qwen up to 0.2 also unpickled the archives they imported. A hostile archive could have run code then, and
   that code could have replaced any stored `prompt.pt`. If one of those engines imported an archive you don't trust,
-  don't run the migration: rebuild that host, replace its credentials, delete the stored clones and make them again.
-  Delete and remake the clones of every engine that uses the same S3 credentials too, which is what `compose.yaml` sets up
-  for Miso (when it stores clones in S3), XTTS and Qwen: that code could have written to their buckets.
+  don't run the migration: rebuild that host, replace its credentials, empty the `voice_clones/` storage directly (don't
+  rely on `GET /clones`, which skips a `prompt.pt` with no `meta.json` on XTTS and Miso), and make the clones again.
+  Empty `voice_clones/` and remake the clones of every engine that uses the same S3 credentials too, which is what
+  `compose.yaml` sets up for Miso (when it stores clones in S3), XTTS and Qwen: that code could have written to their
+  buckets.
 
 ## Home Assistant
 
 The Wyoming bridges (one CPU image, [engines/wyoming/](../engines/wyoming/)) put echo's engines in Home Assistant's
-voice pipeline. Each is a Compose profile; run it next to its engine (or point its `WYOMING_*_ENGINE_URL` at an
+voice pipeline. Each is a Compose profile; run it next to its engine (or point its `ARGUS_ECHO_WYOMING_*_ENGINE_URL` at an
 engine on another host) and add it under **Settings → Devices & Services → Wyoming Protocol** with this host's
 address and the port:
 
@@ -125,13 +132,13 @@ address and the port:
 
 - **Text to speech** advertises the engine's default speaker and each stored clone as
   `clone:<companion_id>`. A clone with an owner is offered only when the bridge holds a token
-  (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN`, and that token's consumer must be the owner). Audio is streamed at the engine's `X-Sample-Rate`.
+  (`ARGUS_ECHO_WYOMING_XTTS_TOKEN`, `ARGUS_ECHO_WYOMING_MISO_TOKEN` or `ARGUS_ECHO_WYOMING_QWEN_TOKEN`, and that token's consumer must be the owner). Audio is streamed at the engine's `X-Sample-Rate`.
 - **Qwen sends its audio as one chunk at the end**: it renders the whole clip first, so the first audio arrives
   only when the utterance is done, where XTTS and Miso start within a sentence. The
-  bridge offers one built-in speaker, `WYOMING_QWEN_SPEAKER` (default `ryan`).
+  bridge offers one built-in speaker, `ARGUS_ECHO_WYOMING_QWEN_SPEAKER` (default `ryan`).
 - **Speech to text** buffers each utterance from `AudioStart` to `AudioStop` (Home Assistant does the endpointing),
   converts it to 16 kHz mono 16-bit, and posts one WAV to `/transcribe` with the language from the pipeline
-  (`en-US` becomes `en`; one Whisper lacks, or none, means detect; `WYOMING_WHISPER_LANGUAGE` sets a default).
+  (`en-US` becomes `en`; one Whisper lacks, or none, means detect; `ARGUS_ECHO_WYOMING_WHISPER_LANGUAGE` sets a default).
   A failure (engine down, busy, a rejected clip) is logged by the bridge and answered with an empty transcript.
-  Utterances are capped at 300 s (`WYOMING_ASR_MAX_SECONDS`), and the bridge waits up to
-  `WYOMING_WHISPER_TIMEOUT` (120 s) for the transcript, which covers loading the model on first use.
+  Utterances are capped at 300 s (`ARGUS_ECHO_WYOMING_ASR_MAX_SECONDS`), and the bridge waits up to
+  `ARGUS_ECHO_WYOMING_WHISPER_TIMEOUT` (120 s) for the transcript, which covers loading the model on first use.

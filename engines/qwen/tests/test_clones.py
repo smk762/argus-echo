@@ -31,6 +31,7 @@ except ImportError:
 
 import migrate_clones  # noqa: E402
 import numpy as np  # noqa: E402
+import safetensors.numpy  # noqa: E402
 import soundfile as sf  # noqa: E402
 import tts_server  # noqa: E402
 from argus_cortex import ModelState  # noqa: E402
@@ -540,6 +541,87 @@ class MigrateTests(_Base):
         self.assertEqual(migrate_clones.main([TRUSTED]), 0)
         self.assertNotIn(self.KEY, self.s3.objects)
 
+    TARGET = "voice_clones/old/prompt.safetensors"
+
+    def test_a_target_the_server_cannot_read_is_made_again_from_the_pickle(self):
+        self.s3.put_object(None, self.TARGET, b"corrupt, and newer than the pickle")
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
+        self.assertNotIn(self.KEY, self.s3.objects)
+
+    def test_a_failure_that_is_not_the_files_leaves_both(self):
+        # The stored clone is good and the newer of the two: taking it for corrupt would replace it with the old pickle.
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        before = dict(self.s3.objects)
+        for owner, name in ((tts_server, "_prompt_from_safetensors"), (safetensors.numpy, "load")):
+            real, calls = getattr(owner, name), []
+
+            def fails_once(data, real=real, calls=calls):  # as when memory is short for a moment
+                calls.append(data)
+                if len(calls) == 1:
+                    raise MemoryError("out of memory")
+                return real(data)
+
+            with (
+                self.subTest(fails=name),
+                mock.patch.object(owner, name, fails_once),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+            self.assertIn("out of memory", err.getvalue())
+            self.assertEqual(self.s3.objects, before)
+
+    def test_a_copy_that_does_not_read_back_is_not_left_for_the_next_run(self):
+        # Nor is the older clone it replaced: put back, it would be the newer file, and win over the pickle.
+        for before in (None, packed([xvec_item()])):
+            with self.subTest(before=before and "an older clone"):
+                if before is not None:
+                    self.s3.put_object(None, self.TARGET, before)
+                    self.s3.modified[self.KEY] = self.s3.modified[self.TARGET] + datetime.timedelta(seconds=1)
+                real, written = migrate_clones.write, []
+
+                def corrupt(key, data, real=real, written=written):
+                    written.append(key)
+                    real(key, packed([xvec_item()]) if len(written) == 1 else data)
+
+                with mock.patch.object(migrate_clones, "write", corrupt):
+                    self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+                self.assertEqual(list(self.s3.objects), [self.KEY])
+        self.assertEqual(migrate_clones.main([TRUSTED]), 0)
+        self.assertEqual(tts_server._load_clone_for(self.KEY, None), [self.item])
+
+    def test_a_bad_copy_that_cannot_be_removed_is_reported(self):
+        real = migrate_clones.write
+        with (
+            mock.patch.object(migrate_clones, "write", lambda key, data: real(key, packed([xvec_item()]))),
+            mock.patch.object(migrate_clones, "delete", side_effect=RuntimeError("denied")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertIn(f"{self.TARGET} did not read back as written and could not be removed", err.getvalue())
+        self.assertIn(self.KEY, self.s3.objects)
+
+    def test_two_files_with_the_same_date_are_both_left(self):
+        # A copy or a restore can give both one date. Picking either could delete the clone.
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        self.s3.modified[self.TARGET] = self.s3.modified[self.KEY]
+        before = dict(self.s3.objects)
+        for args in (["--dry-run"], [TRUSTED]):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(migrate_clones.main(args), 1)
+            self.assertIn("same date", err.getvalue())
+            self.assertEqual(self.s3.objects, before)
+
+    def test_a_dry_run_says_which_of_two_files_it_would_keep_and_their_dates(self):
+        self.s3.put_object(None, self.TARGET, packed([xvec_item()]))
+        noon = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.UTC)
+        self.s3.modified[self.KEY] = noon
+        for minutes, clone in ((1, "prompt.safetensors"), (-1, "prompt.pt")):
+            self.s3.modified[self.TARGET] = noon + datetime.timedelta(minutes=minutes)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(migrate_clones.main(["--dry-run"]), 0)
+            self.assertIn(f"{clone} is the clone by its date (prompt.pt 2026-01-01T12:00:00+00:00", out.getvalue())
+
 
 # ── GET /clones ───────────────────────────────────────────────────────────────
 
@@ -641,7 +723,7 @@ class DownloadDeleteTests(_Base):
         self.assertIn('filename="alice.zip"', r.headers["content-disposition"])
         zf = zipfile.ZipFile(io.BytesIO(r.content))
         self.assertEqual(sorted(zf.namelist()), ["meta.json", "prompt.safetensors"])
-        meta = tts_server._safetensors_metadata(zf.read("prompt.safetensors"))
+        meta = tts_server.safetensors_metadata(zf.read("prompt.safetensors"))
         self.assertEqual(
             meta,
             {
@@ -1528,6 +1610,91 @@ class ConcurrencyTests(_Base):
         with mock.patch.object(tts_server, "_s3_object_exists", slow_exists):
             codes = sorted(r.status_code for r in asyncio.run(run()))
         self.assertEqual(codes, [200, 409])
+
+    def test_clone_voice_does_not_overwrite_clone_created_while_rendering(self):
+        # _clone_voice_lock is an asyncio lock that /clones/import does not take, so an import can land while
+        # create_voice_clone_prompt renders off-lock. _store_checked must re-check replace and _clone_stored under
+        # _clone_lock instead of overwriting the imported clone and its metadata.
+        import httpx
+
+        mask, composer = "mask-token-0123456789abcdef", "composer-token-0123456789abcdef"
+        tokens = f"argus-mask:{mask},agent-composer:{composer}"
+
+        def race(cid, *, replace, import_token):
+            rendering, imported = threading.Event(), threading.Event()
+            base = mock.Mock()
+
+            def slow_prompt(*_args, **_kwargs):
+                rendering.set()
+                self.assertTrue(imported.wait(5))
+                return [icl_item("from clone")]
+
+            base.create_voice_clone_prompt.side_effect = slow_prompt
+            mgr = TTSModelManager()
+            mgr.keep_alive_gpu = mgr.keep_alive_cpu = -1
+            mgr._base_model, mgr._state = base, ModelState.GPU
+            zip_bytes = archive(packed([xvec_item()]), {"companion_id": cid, "name": "Imported"})
+            form = {
+                "companion_id": cid,
+                "reference_text": "from clone",
+                "consent_id": "consent:clone",
+                "replace": str(replace).lower(),
+            }
+
+            async def run():
+                transport = httpx.ASGITransport(app=tts_server.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+                    coro = c.post(
+                        "/clone-voice",
+                        files={"audio": ("a.wav", wav_bytes(), "audio/wav")},
+                        data=form,
+                        headers={"Authorization": f"Bearer {mask}"},
+                    )
+                    clone_task = asyncio.create_task(coro)
+                    self.assertTrue(await asyncio.to_thread(rendering.wait, 5))
+                    imp_resp = await c.post(
+                        "/clones/import",
+                        files={"archive": ("a.zip", zip_bytes, "application/zip")},
+                        headers={"Authorization": f"Bearer {import_token}"},
+                    )
+                    imported.set()
+                    clone_resp = await clone_task
+                    return imp_resp, clone_resp
+
+            with (
+                mock.patch.object(tts_server, "_mgr", mgr),
+                mock.patch.dict("os.environ", {"ECHO_CLONE_TOKENS": tokens}),
+            ):
+                return asyncio.run(run())
+
+        # replace=false + same consumer imports during render -> 409, imported prompt and meta preserved.
+        imp_resp, clone_resp = race("no-repl", replace=False, import_token=mask)
+        self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+        self.assertEqual(clone_resp.status_code, 409, clone_resp.text)
+        meta = json.loads(self.s3.objects["voice_clones/no-repl/meta.json"])
+        self.assertEqual(meta["name"], "Imported")
+        self.assertIs(meta.get("imported"), True)
+        self.assertIsNone(meta.get("consent_id"))
+        prompt = tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/no-repl/prompt.safetensors"])
+        self.assertTrue(prompt[0].x_vector_only_mode)
+
+        # replace=true + same consumer imports during render -> 200, rendered clone replaces the import.
+        imp_resp, clone_resp = race("do-repl", replace=True, import_token=mask)
+        self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+        self.assertEqual(clone_resp.status_code, 200, clone_resp.text)
+        meta = json.loads(self.s3.objects["voice_clones/do-repl/meta.json"])
+        self.assertEqual(meta["name"], "do-repl")
+        self.assertNotIn("imported", meta)
+        self.assertEqual(meta["consent_id"], "consent:clone")
+        prompt = tts_server._prompt_from_safetensors(self.s3.objects["voice_clones/do-repl/prompt.safetensors"])
+        self.assertTrue(prompt[0].icl_mode)
+
+        # replace=false + another consumer imports during render -> 404 (not 409), other consumer's clone untouched.
+        imp_resp, clone_resp = race("other", replace=False, import_token=composer)
+        self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+        self.assertEqual(clone_resp.status_code, 404, clone_resp.text)
+        meta = json.loads(self.s3.objects["voice_clones/other/meta.json"])
+        self.assertEqual((meta["owner"], meta["name"]), ("agent-composer", "Imported"))
 
 
 # ── Owned clones (#141, docs/api.md#clone-owners) ─────────────────────────────

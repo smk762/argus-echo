@@ -94,7 +94,7 @@ def test_download_carries_prompt_safetensors_and_meta(env):
     zf = zipfile.ZipFile(io.BytesIO(r.content))
     assert sorted(zf.namelist()) == ["meta.json", "prompt.safetensors"]
     data = zf.read("prompt.safetensors")
-    assert xs._safetensors_metadata(data) == {"format": "xtts-clone", "format_version": "1", "engine": "xtts"}
+    assert xs.safetensors_metadata(data) == {"format": "xtts-clone", "format_version": "1", "engine": "xtts"}
 
 
 def test_download_propagates_non_404_s3_errors_on_meta(env):
@@ -358,3 +358,33 @@ def test_refuse_unmigrated_ignores_non_botocore_exceptions(env):
             ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
         )
 
+
+def test_an_import_keeps_the_archives_consent_and_never_the_replaced_clones(env):
+    consent = "consent:" + "ab" * 32
+
+    def imported(meta, **form):
+        meta = json.dumps({"companion_id": "alice", **meta})
+        r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": meta}), **form)
+        assert r.status_code == 200, r.text
+        return r.json()["consent_id"]
+
+    assert imported({"consent_id": consent}) == consent
+    assert imported({"consent_id": consent}, replace="true") == consent
+    for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+        assert imported(unusable, replace="true") is None
+
+
+def test_require_consent_refuses_an_archive_without_one_and_leaves_the_clone(env, monkeypatch):
+    monkeypatch.setenv("ARGUS_ECHO_REQUIRE_CONSENT", "1")
+
+    def imported(meta):
+        meta = json.dumps({"companion_id": "alice", **meta})
+        return _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": meta}), replace="true")
+
+    r = imported({"consent_id": "consent:" + "ab" * 32})
+    assert r.status_code == 200, r.text
+    before = dict(env.s3.objects)
+    for unusable in ({}, {"consent_id": "../etc/passwd"}, {"consent_id": 7}):
+        r = imported(unusable)
+        assert r.status_code == 422 and "consent_id" in r.json()["error"], r.text
+    assert env.s3.objects == before

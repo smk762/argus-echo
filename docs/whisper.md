@@ -67,29 +67,31 @@ setting that keeps a clip or a transcript.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `STT_DEVICE` | `cuda` | `cpu` runs int8 on the CPU |
-| `STT_COMPUTE_TYPE` | `float16` (`int8` on CPU) | Any CTranslate2 compute type; `int8_float16` saves VRAM |
-| `STT_BEAM_SIZE` | `5` | |
-| `STT_PRELOAD` | `0` | `1` loads at startup |
-| `STT_KEEP_ALIVE_GPU` / `STT_KEEP_ALIVE_CPU` | `300` / `600` | Idle seconds before moving to RAM / freeing; negative pins |
-| `STT_CONCURRENCY` | `1` | Transcriptions at once |
-| `STT_QUEUE_TIMEOUT_S` | `30` | Wait for a slot before `503` |
-| `STT_MAX_UPLOAD_MB` / `STT_MAX_SECONDS` | `50` / `600` | Upload caps |
-| `STT_STREAM_MAX_SESSIONS` | `4` | Open streams |
-| `STT_STREAM_MIN_SILENCE_MS` | `600` | Silence that ends an utterance |
-| `STT_STREAM_MAX_UTTERANCE_S` | `30` | Longest utterance |
-| `STT_STREAM_PARTIAL_S` | `1.0` | Seconds of speech between partials; `0` sends none |
-| `STT_VAD_THRESHOLD` | `0.5` | Silero speech probability |
-| `STT_VAD_FILTER` | `1` | `/transcriptions` only: faster-whisper's Silero VAD filter (drops silence before Whisper runs) (`/transcribe` never) |
-| `STT_AUDIO_URL_ALLOWED_HOSTS` | empty | `/transcriptions`: `host` or `host:port` entries (comma-separated) whose `audio_url` may resolve to a private address, e.g. `minio:9000` |
-| `STT_AUDIO_URL_MAX_REDIRECTS` | `0` | Redirects an `audio_url` fetch follows; each hop is checked again |
-| `STT_DOWNLOAD_TIMEOUT` | `30` | Seconds for a whole `audio_url` fetch |
-| `STT_INPUT_FORMATS` | plain audio containers | ffmpeg demuxers `/transcriptions` may use for audio that isn't WAV/FLAC (comma-separated; never a playlist demuxer); `none`: WAV/FLAC only |
-| `STT_DECODE_TIMEOUT` | `120` | Seconds for one ffmpeg decode |
+| `ARGUS_ECHO_WHISPER_DEVICE` | `cuda` | `cpu` runs int8 on the CPU |
+| `ARGUS_ECHO_WHISPER_COMPUTE_TYPE` | `float16` (`int8` on CPU) | Any CTranslate2 compute type; `int8_float16` saves VRAM |
+| `ARGUS_ECHO_WHISPER_BEAM_SIZE` | `5` | |
+| `ARGUS_ECHO_WHISPER_PRELOAD` | `0` | `1` loads at startup |
+| `ARGUS_ECHO_WHISPER_KEEP_ALIVE_GPU` / `ARGUS_ECHO_WHISPER_KEEP_ALIVE_CPU` | `300` / `600` | Idle seconds before moving to RAM / freeing; negative pins |
+| `ARGUS_ECHO_WHISPER_CONCURRENCY` | `1` | Transcriptions at once |
+| `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S` | `30` | Wait for a slot before `503` |
+| `ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB` / `ARGUS_ECHO_WHISPER_MAX_SECONDS` | `50` / `600` | Upload caps |
+| `ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS` | `4` | Open streams |
+| `ARGUS_ECHO_WHISPER_STREAM_MIN_SILENCE_MS` | `600` | Silence that ends an utterance |
+| `ARGUS_ECHO_WHISPER_STREAM_MAX_UTTERANCE_S` | `30` | Longest utterance |
+| `ARGUS_ECHO_WHISPER_STREAM_PARTIAL_S` | `1.0` | Seconds of speech between partials; `0` sends none |
+| `ARGUS_ECHO_WHISPER_VAD_THRESHOLD` | `0.5` | Silero speech probability |
+| `ARGUS_ECHO_WHISPER_VAD_FILTER` | `1` | `/transcriptions` only: faster-whisper's Silero VAD filter (drops silence before Whisper runs) (`/transcribe` never) |
+| `ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS` | empty | `/transcriptions`: `host` or `host:port` entries (comma-separated) whose `audio_url` may resolve to a private address, e.g. `minio:9000` |
+| `ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS` | `0` | Redirects an `audio_url` fetch follows; each hop is checked again |
+| `ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT` | `30` | Seconds for a whole `audio_url` fetch |
+| `ARGUS_ECHO_WHISPER_INPUT_FORMATS` | plain audio containers | ffmpeg demuxers `/transcriptions` may use for audio that isn't WAV/FLAC (comma-separated; never a playlist demuxer); `none`: WAV/FLAC only |
+| `ARGUS_ECHO_WHISPER_DECODE_TIMEOUT` | `120` | Seconds for one ffmpeg decode |
 
-compose maps `WHISPER_*` onto these (see `.env.example`). The `/transcriptions` settings keep agent-composer's
-names (its sidecar used the same `STT_*` prefix), except the byte cap: composer's `STT_MAX_AUDIO_BYTES` is
-`STT_MAX_UPLOAD_MB` here, shared with `/transcribe`.
+Set the ones `.env.example` lists in `.env`: compose always passes those, so the suite file can't change them there. The
+others, and all of them for an engine run without compose, come from its environment or the suite file. The old names still work, with a
+warning in the log: `WHISPER_*` in `.env`, and `STT_*` in the engine's own environment or the suite file. `STT_MODEL`,
+`STT_MODEL_REVISION` and `STT_MODEL_PATH` keep their names. `ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB` replaces
+agent-composer's `STT_MAX_AUDIO_BYTES`, and `/transcribe` shares it.
 
 ## Home Assistant
 

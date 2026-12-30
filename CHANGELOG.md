@@ -2,6 +2,109 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+**Before upgrading** (each item is explained below; coming from 0.4.0 or older, follow the 0.5.0 list first):
+
+1. A Wyoming bridge run by hand that listens beyond loopback needs its own token, `ARGUS_ECHO_WYOMING_TTS_TOKEN` or
+   `ARGUS_ECHO_WYOMING_ASR_TOKEN`. It no longer sends `ARGUS_ECHO_API_TOKEN`. Bridges run by compose are unchanged.
+2. If Grok reaches xAI through a plain-http proxy on another host, use https or name the host in
+   `ARGUS_PLAIN_HTTP_KEY_HOSTS`. Synthesis answers `503` until then.
+3. If you turned off an XTTS preprocessing step, `STT_VAD_FILTER` or `STT_INPUT_FORMATS` by leaving it blank, set `0`
+   (`none` for the formats). Blank now means the default.
+4. If `MISO_PUBLIC_HOST` holds a port or a URL, move it to `MISO_PUBLIC_URL`. Miso won't start with it.
+5. With `ARGUS_ECHO_REQUIRE_CONSENT` set, add a `consent_id` to the `meta.json` of any older clone backup before
+   importing it.
+
+The old setting names still work; rename them when it suits.
+
+### Changed
+
+- argus-cortex 0.28. The engines use its `consumer_bearer`, `api_token` and `consent_id_from` in place of their own copies
+  of the clone route guard, the caller token gate and the consent check (#401). Who gets in is the same. Refusing a clone
+  with no consent id now says "a consent_id is required while ARGUS_ECHO_REQUIRE_CONSENT is set". The development
+  opt-outs also read `ARGUS_PUBLISHED_BIND` from the suite file while the server runs, not only from its environment.
+- **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
+  `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
+  isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
+- The Wyoming bridges' settings are named `ARGUS_ECHO_WYOMING_<NAME>` (smk762/argus-cortex#409). The old names still work
+  and log a warning. In `.env` that is the prefix: `WYOMING_XTTS_TOKEN` is `ARGUS_ECHO_WYOMING_XTTS_TOKEN`. For a bridge
+  run by hand, `TTS_URL` (or `XTTS_URL`), `TTS_TOKEN` and `XTTS_DEFAULT_SPEAKER` are `ARGUS_ECHO_WYOMING_TTS_URL`,
+  `..._TTS_TOKEN` and `..._TTS_DEFAULT_SPEAKER`; `STT_URL` and `STT_TOKEN` are `ARGUS_ECHO_WYOMING_ASR_URL` and
+  `..._ASR_TOKEN`; `WYOMING_*` gains the prefix. The new name wins when both are set, and is also read from the suite file.
+  The old names without `WYOMING_` are still read from the environment only. Compose passes both names, so an
+  older image still gets its settings; a new one logs that it ignores each old one. `WYOMING_BIND` and the ports keep
+  their names. A timeout that isn't a number now logs a warning and means the default, and so does a blank setting.
+- XTTS's settings are named `ARGUS_ECHO_XTTS_<NAME>` and Qwen's `ARGUS_ECHO_QWEN_<NAME>` (smk762/argus-cortex#409). The
+  old names still work and log a warning: `XTTS_<NAME>`, and for Qwen `QWEN_<NAME>` in `.env` and `TTS_<NAME>` in the
+  engine's environment or the suite file. The new name wins when both are set. Compose passes both, so an older image
+  still gets its settings; a new one logs that it ignores each old one. The ports, `XTTS_MODEL`, `XTTS_WEIGHTS_DIR`,
+  `XTTS_CHECKPOINT_ROOT`, `QWEN_TAG`, `QWEN_MODEL_SIZE` / `TTS_MODEL_SIZE`, `TTS_MODEL_REVISION_*` and
+  `QWEN_CHECKPOINT_ROOT` / `TTS_CHECKPOINT_ROOT` keep their names.
+- XTTS and Qwen start with the default, and log a warning, when a number setting isn't a number; they used to stop at
+  startup. A blank setting now means the default: a blank `XTTS_PREPROCESS`, `XTTS_PREPROCESS_VAD` or
+  `XTTS_PREPROCESS_DENOISE` used to turn that step off; use `0`.
+- Grok's settings are named `ARGUS_ECHO_GROK_<NAME>` (smk762/argus-cortex#409). The old `GROK_<NAME>` still works and logs
+  a warning; the new name wins when both are set. Compose passes both, so an older image still gets its settings; a new
+  one logs that it ignores each `GROK_*`. `GROK_PORT` and `GROK_DATA_DIR` keep their names. A blank `GROK_API_BASE` or
+  `GROK_PUBLIC_URL` now means the default.
+- Whisper's settings are named `ARGUS_ECHO_WHISPER_<NAME>` (smk762/argus-cortex#409). The old names still work and log a
+  warning: `WHISPER_<NAME>` in `.env`, `STT_<NAME>` in the engine's environment or the suite file. The new name wins when
+  both are set. Compose passes both, so an older image still gets its settings; a new one logs that it ignores each
+  `STT_*`. `WHISPER_PORT` and `STT_MODEL*` keep their names. A blank `STT_VAD_FILTER` or `STT_INPUT_FORMATS` now means
+  the default; use `0` or `none` to turn them off.
+- argus-cortex 0.27. The engines use its `get_float`, `UnreadyHealth`, `safetensors_metadata`, `read_member`, `slug_id`,
+  `time_stretch` and S3 helpers in place of their own copies (#401). What clients see is the same, except the wording of
+  three `422` errors from `/clones/import`: an oversized archive member is now "larger than N bytes", one that isn't
+  stored or deflated "uses an unsupported zip compression method", and a corrupt or encrypted one says "cannot read ...
+  from archive".
+- Miso refuses to start when `MISO_PUBLIC_HOST` holds a port or a URL. It built an `audio_url` nobody could fetch.
+  **Migration:** put the full URL in `MISO_PUBLIC_URL`.
+- `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
+- `migrate_clones.py` (Miso, XTTS, Qwen) prints both dates, and the file it takes as the clone, for each clone stored in
+  both formats. `--dry-run` does too.
+
+### Fixed
+
+- `migrate_clones.py` on Qwen and Miso makes a `prompt.safetensors` the server can't read again from the pickle, as on
+  XTTS. It failed on every run.
+- `migrate_clones.py` no longer leaves a `prompt.safetensors` that didn't read back, or puts back an older clone, where
+  the next run would take it as the newer one and delete the pickle.
+- `migrate_clones.py` takes a `prompt.safetensors` for unreadable only when the file is at fault. Running out of memory
+  while reading a good, newer one replaced it with the old pickle. The clone is now reported and both files are left.
+- `migrate_clones.py` reports a clone whose two files have the same date, and leaves both. It kept
+  `prompt.safetensors` and deleted the pickle.
+- `/clones/import` on Miso, XTTS and Qwen keeps the `consent_id` in the archive. Restoring a backup lost it.
+- **`/clones/import` refuses an archive with no valid `consent_id` (`422`) while `ARGUS_ECHO_REQUIRE_CONSENT` is set**, as
+  `/clone-voice` does. It was a way around the setting. **Migration:** to restore an older backup, add `consent_id` to the
+  `meta.json` in its zip.
+- Grok answers `503` when xAI rejects its API key, and `/health` is `degraded` until a key works. It answered `422`, as if
+  the request were at fault (or `502` for a `401`), and `/health` stayed `ok`.
+- Grok gives back the daily-budget characters of a request whose `200` from xAI broke before any audio arrived. A client
+  that leaves early still keeps its charge.
+- Grok counts the daily budget off the event loop. A slow disk, or another process holding the budget's lock, stalled
+  every request, stream and `/health`.
+- A Wyoming bridge run by hand no longer sends `ARGUS_ECHO_API_TOKEN` for a port other hosts can reach. Wyoming has no
+  authentication, so anyone who reached the port spent the suite's caller token. **Migration:** a hand-run bridge that
+  relied on it and listens beyond loopback (`WYOMING_URI` defaults to `0.0.0.0`) needs `TTS_TOKEN` or `STT_TOKEN`. This
+  narrows the fallback 0.5.0 added (its Changed and Fixed entries below): it now applies only on loopback or a Unix
+  socket. `WYOMING_URI` is the address a bridge listens on; `WYOMING_BIND`, loopback by default, is the host address
+  compose publishes it on and does nothing for a hand-run bridge.
+- Grok's `/clone-voice` records a voice's owner and consent in one step, and takes back both when either can't be stored.
+  A failed consent write left an owner record for a voice it had deleted.
+- Grok's `DELETE /clones/{voice_id}` can be retried when the consent record couldn't be cleared. The retry got `404`, and
+  the consent record stayed. Neither route holds the records' lock while it waits for xAI.
+- Grok no longer sends `XAI_API_KEY` over plain `http://` to a `GROK_API_BASE` that is not loopback. Calls to xAI answer
+  `503` and `/health` is `degraded`. **Migration:** if you front xAI with a plain-http proxy, use https or name its
+  host in `ARGUS_PLAIN_HTTP_KEY_HOSTS` in the suite file.
+- Miso answers `500` when its clone storage can't be read. It answered `422`, "Voice clone not found", as if the voice
+  were gone.
+- Miso, XTTS, Qwen and Grok close the connection after refusing a duplicate or malformed `Content-Length`.
+- Qwen checks again for an existing clone when it stores a new one. Two `/clone-voice` calls for one id without
+  `replace` could both succeed, the second overwriting the first; the later one is now `409`.
+- Grok deletes the voice it just made at xAI when recording it fails for any reason, not only a disk error.
+- Qwen frees a partly loaded model when a load fails. It could stay in GPU memory until the next load.
+
 ## [0.5.0] - 2026-12-27
 
 **Before upgrading**, in this order (each item is explained below):
@@ -33,6 +136,8 @@
   deprecation once; the new name wins when both are set. Error messages name the new ones. **Migration:** rename them in
   `.env` when it suits. In the suite file, keep `ECHO_API_TOKEN` while argus-mask or agent-composer reads it. An image
   built before this ignores the new names: this compose file passes both, a stack of your own must too.
+  `ARGUS_ECHO_TOKEN` is not one of them and has not changed: it is the client's side, the bearer `argus-echo check
+  --speak` sends (or `--token`). The check doesn't read `ARGUS_ECHO_API_TOKEN`.
 - `ARGUS_ECHO_REQUIRE_CONSENT` and the two `_INSECURE` opt-outs are read from the suite file on every request, like the
   tokens. A change there took a restart.
 - A Wyoming bridge run by hand falls back to `ARGUS_ECHO_API_TOKEN`, from its environment or the suite file, when it has
@@ -119,13 +224,16 @@
 - Grok treats a whitespace-only `language` as English, and caller-facing xAI errors no longer include the upstream body or key status.
 - Wyoming bridges publish on `WYOMING_BIND` (default loopback), not `ECHO_BIND`, and compose never gives them
   `ARGUS_ECHO_API_TOKEN` as their engine token (ADR 0014). **Migration:** if you widened `ECHO_BIND` to reach a bridge
-  from another machine, set `WYOMING_BIND` too. A bridge whose engine needs a token is given one in
-  `WYOMING_<ENGINE>_TOKEN`; without it the bridge sends none. Whisper accepts only the `ARGUS_ECHO_API_TOKEN` value, so
-  put that in `WYOMING_WHISPER_TOKEN`. The token goes over plain http, compose's default, only to loopback or a host
-  named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`). Those are empty by default, and
+  from another machine, set `WYOMING_BIND` too (a bridge that holds a token has no authentication of its own, so
+  widening `WYOMING_BIND` lets anyone who reaches it use that token). A bridge whose engine needs a token is given one
+  in `WYOMING_<ENGINE>_TOKEN`; without it the bridge sends none. Whisper accepts only the `ARGUS_ECHO_API_TOKEN` value,
+  so put that in `WYOMING_WHISPER_TOKEN`. The token goes over plain http, compose's default, only to loopback or a host
+  named in `WYOMING_<ENGINE>_PLAIN_HTTP_HOSTS` (for example `whisper:8031`; for a bridge run by hand, the allowlist is
+  `ARGUS_PLAIN_HTTP_KEY_HOSTS`). Those are empty by default, and
   `WYOMING_GROK_PLAIN_HTTP_HOSTS` no longer defaults to `grok:8031`: set it, or the Grok bridge's token stops being
   sent. A bridge run by hand, outside compose, now sends `ARGUS_ECHO_API_TOKEN` (or its old name, `ECHO_API_TOKEN`)
-  when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset or blank, so whoever
+  when its environment or a suite file it can read has it and `TTS_TOKEN` / `STT_TOKEN` is unset or empty (a
+  whitespace-only value sends no token and does not fall back), so whoever
   reaches that bridge's port spends the caller token.
 - The default Miso tokenizer and Qwen stock weights are pinned to Hub commits.
 - `/analyze-clips` on XTTS and Miso reports `speech_seconds: null` when voice activity detection fails. It reported
@@ -164,9 +272,10 @@ The access settings below go by their `ARGUS_ECHO_*` names. The old names are de
   ([docs/voice-cloning.md](docs/voice-cloning.md#migrate-stored-clones)). They keep their `voice_clone_id`, name,
   owner and sound. An older version can't read a converted clone: use `--keep` if you may go back. The command
   unpickles the old files, so it refuses to run without that flag: if anyone else could have written to that storage,
-  delete the clones and make them again instead. If an XTTS or Qwen engine
-  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, and
-  delete its clones and make them again instead of migrating them.
+  empty the `voice_clones/` storage and make the clones again instead. If an XTTS or Qwen engine
+  before 0.3.0 imported an archive you don't trust, code may already have run on it: rebuild it, replace its
+  credentials, and empty `voice_clones/` and remake the clones on it and every other engine sharing those S3 keys
+  instead of migrating them.
 - **Optional caller bearer `ARGUS_ECHO_API_TOKEN` for routes that had no token.** Synthesis on Miso, XTTS and Qwen,
   `/analyze-clips`, and Whisper's STT writes stay open on a loopback bind while the token is unset, and answer
   `503` when the published bind is not loopback until a token is set. Once set, the token is required on

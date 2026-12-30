@@ -77,7 +77,6 @@ on for the full 30 s.
 | --- | --- | --- |
 | `MISO_STREAM_FIRST_FRAMES` | `5` | Frames (80 ms each) decoded before the first chunk is sent. Lower means faster first byte |
 | `MISO_STREAM_DECODE_FRAMES` | `12` | Frames per later chunk. Higher means less decode overhead |
-| `MISO_STREAM_CHUNK_MS` | `240` | Read but currently unused; chunking follows the two settings above |
 
 ## Request context
 
@@ -104,7 +103,7 @@ on for the full 30 s.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ARGUS_ADMIN_TOKEN` | empty | `/admin/*` needs `Authorization: Bearer <token>` (else `401`). While it is empty the routes answer `503` |
-| `UVICORN_HOST` | `0.0.0.0` in the image | The address the server listens on. Unset (a server started by hand, `run_server.sh`), it is `127.0.0.1`: set it to serve other machines, only on a network you trust, since synthesis is unauthenticated |
+| `UVICORN_HOST` | `0.0.0.0` in the image | The address the server listens on. Unset (a server started by hand with `python miso_server.py`), it is `127.0.0.1`: set it to serve other machines, with `ARGUS_ECHO_API_TOKEN` configured |
 | `ARGUS_ADMIN_INSECURE` | empty | Exactly `1` opens `/admin/*` while `ARGUS_ADMIN_TOKEN` is empty, only on a server listening on loopback (`UVICORN_HOST=127.0.0.1`) with `ARGUS_PUBLISHED_BIND` loopback. `ARGUS_PUBLISHED_BIND` is argus-cortex's name for the address you publish a hand-started server on; it is not compose's `ECHO_BIND`, which the guard never reads. Compose passes neither variable and the container listens on every interface, so the opt-out never applies in a container, whatever `ECHO_BIND` is |
 
 ## Idle lifecycle
@@ -150,7 +149,7 @@ One generation holds the GPU at a time.
 | `MISO_STORAGE_BACKEND` | `local` | `local` or `s3` |
 | `MISO_DATA_DIR` | `./miso-data` | Local backend root (relative to the working directory) |
 | `MISO_PUBLIC_URL` | empty | Base URL put in `audio_url` for the local backend, for example the engine's https front (`https://<service>.smk.dog`-style). **Set this** whenever clients are on another machine or the server runs in a container |
-| `MISO_PUBLIC_HOST` | empty | Host used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). If both are empty, a server bound to a specific address uses that address; a wildcard bind uses the IP its hostname resolves to, unless that IP is loopback (Debian's `127.0.1.1`), in which case it falls back to `127.0.0.1` |
+| `MISO_PUBLIC_HOST` | empty | Host only (no scheme or port; use `MISO_PUBLIC_URL` for a full URL) used if `MISO_PUBLIC_URL` is empty: `http://<host>:<MISO_PORT>` (standalone; under compose `MISO_PUBLIC_URL` is set for you, see above). Passing `host:port` or a URL is refused. If both are empty, a server bound to a specific address uses that address; a wildcard bind uses the IP its hostname resolves to, unless that IP is loopback (Debian's `127.0.1.1`), in which case it falls back to `127.0.0.1` |
 
 S3 backend (`MISO_STORAGE_BACKEND=s3`). The endpoint, bucket and public URL
 default to a MinIO on `localhost`, which suits a quick local test only. The

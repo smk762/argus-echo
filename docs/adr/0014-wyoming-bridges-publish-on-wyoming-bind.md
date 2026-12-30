@@ -7,7 +7,7 @@ superseded-by: []
 tags: [compose, security, wyoming]
 ---
 
-# 0014. Publish Wyoming bridges on `WYOMING_BIND`, and do not inherit the operator bearer
+# 0014. Publish Wyoming bridges on `WYOMING_BIND`, and do not inherit the operator bearer in compose
 
 ## Context and problem
 
@@ -29,8 +29,8 @@ Wyoming client: the bridge is the caller, and Wyoming itself has no token.
 
 ## Considered options
 
-1. **Publish Wyoming ports on `WYOMING_BIND` (loopback by default) and require an explicit per-bridge
-   token.** Chosen.
+1. **Publish Wyoming ports on `WYOMING_BIND` (loopback by default), and give a bridge a token for its engine
+   only when one is set for that bridge.** Chosen.
 2. **Keep every port on `ECHO_BIND` and rely on `ARGUS_ECHO_API_TOKEN`.** Rejected: the bridges are
    unauthenticated, so a widened engine bind would still expose them.
 3. **Add Wyoming authentication.** Rejected for this change: Wyoming has no token of its own, and Home
@@ -40,18 +40,27 @@ Wyoming client: the bridge is the caller, and Wyoming itself has no token.
 
 - Engine ports stay on `ECHO_BIND`. Wyoming ports publish on `WYOMING_BIND`, default `127.0.0.1`.
 - Compose does not copy `ARGUS_ECHO_API_TOKEN` into a bridge. A TTS bridge sends `WYOMING_<ENGINE>_TOKEN`
-  when set; `wyoming-whisper` sends `WYOMING_WHISPER_TOKEN`. Unset, no bearer is sent.
+  when set; `wyoming-whisper` sends `WYOMING_WHISPER_TOKEN`. Unset, no bearer is sent. These tokens are for the
+  engine the bridge calls. They do not authenticate the bridge's own clients.
+- A bridge run by hand, outside compose, is the exception: it may use `ARGUS_ECHO_API_TOKEN`, but only while it listens
+  on loopback or a Unix socket.
+- A Wyoming port is unauthenticated on any address. The loopback default is its only protection. Setting `WYOMING_BIND`
+  to another address is the operator's explicit opt-in to an open port, so restrict who can reach it (a firewall rule
+  for the Home Assistant host).
 - `INVARIANTS.md` and `tests/test_repo_rules.py` hold engine ports to `ECHO_BIND` and Wyoming ports to
-  `WYOMING_BIND`, and refuse a bridge environment that still names the operator token.
+  `WYOMING_BIND`, and refuse a compose bridge environment that names the operator token. `INVARIANTS.md` and
+  `engines/wyoming/tests/test_declared.py` hold the hand-run rule.
 
 ## Consequences
 
 - Good: widening `ECHO_BIND` no longer publishes the unauthenticated bridges, and a bridge no longer
   spends the operator bearer by default.
 - Bad: a deployment that wants a bridge on another machine must set `WYOMING_BIND` and, for an owned
-  clone or Grok, give that bridge its own consumer token.
-- Gap: a hand-run bridge can still read `ARGUS_ECHO_API_TOKEN` from its environment; compose is what
-  stops the inherit.
+  clone or Grok, give that bridge its own consumer token. Whoever reaches the port can then speak or transcribe with
+  that token.
+- A hand-run bridge can still read `ARGUS_ECHO_API_TOKEN` from its environment or the suite file. It uses it only
+  while it listens on loopback or a Unix socket (`engines/wyoming/tests/test_declared.py`); compose stops the inherit
+  altogether.
 
 ## When to revisit
 

@@ -56,7 +56,7 @@ XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `
 | `voice_clone_id` | string | `null` | A stored clone. Wins over `speaker` and, on Qwen, `voice_description`: a request with both is spoken by the clone on the `base` slot (`model: base`, `X-Echo-Model: base`) |
 | `speaker` | string | `null` | A built-in speaker from `GET /speakers` |
 | `language` | string | `"en"` | ISO code. Miso: English only; any other language is `422` (`en-US`, `en_GB` are accepted). XTTS: 17 languages. Qwen: 10 (`en`, `zh`, `ja`, `ko`, `de`, `fr`, `ru`, `pt`, `es`, `it`) |
-| `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
+| `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `ARGUS_ECHO_QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
 | `instruction` | string | `null` | Qwen only: delivery instruction for a built-in speaker. Applied by the 1.7b model only; the 0.6b one ignores it. Ignored elsewhere |
 | `emotion` | string | `"neutral"` | Qwen only: a preset `instruction`, with the same 1.7b-only limit. Ignored elsewhere |
 | `speed` | number | `null` | Every engine: speaking-rate multiplier, `0.7` to `1.5` (Grok's, i.e. xAI's, range). A value outside it is clamped, not refused; unset, not positive or not finite is `1.0`. XTTS passes it to inference, Grok to xAI, and Miso and Qwen time-stretch their output after synthesis (pitch kept; Miso per streamed chunk, so speed-adjusted stream audio differs from `/synthesise` for the same seed and speed—see [Reproducibility](#reproducibility)—and Qwen per sentence). `1.0` leaves the audio untouched |
@@ -69,7 +69,7 @@ An engine ignores fields it has no use for instead of refusing them, so one requ
 exception is a `language` the engine cannot speak: Miso refuses it rather than mispronounce it.
 
 `/synthesise` stores a WAV and returns `{"audio_url", "duration", "duration_seconds", "format", "seed"}` (`seed`
-is the seed applied, or `null` when unseeded or unsupported — Grok always returns `null`). XTTS adds `device`: where it ran (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen add
+is the seed applied, or `null` when unseeded or unsupported — Grok always returns `null`). XTTS adds `device`: where it ran (`cpu` or its `ARGUS_ECHO_XTTS_DEVICE`). XTTS and Qwen add
 the weights that generated this utterance: `checkpoint` (the name loaded with `/admin/load`, or `null` for stock)
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
@@ -93,7 +93,7 @@ mark needs the whole clip ([Security](#security)); so the stream route is unmark
 watermarked. A client that treats an engine as watermarked and plays its stream gets unmarked audio. Read
 `X-Echo-Watermark` on the stream itself and label the audio yourself unless it says the audio is marked.
 
-XTTS also sends `X-XTTS-Device`: where the stream runs (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen send the
+XTTS also sends `X-XTTS-Device`: where the stream runs (`cpu` or its `ARGUS_ECHO_XTTS_DEVICE`). XTTS and Qwen send the
 weights generating the stream, with the other headers, before the first byte:
 
 | Header | Engines | Value |
@@ -125,7 +125,7 @@ disconnects, XTTS stops at the next chunk and Qwen starts no further sentence (t
 
 Busy, loading and out-of-memory answers are `503`, with `Retry-After` where the engine knows a good wait. XTTS
 answers a model it cannot move onto the GPU with `503`, the reason in `error` and `Retry-After:
-$XTTS_OOM_RETRY_AFTER_S`, unless `XTTS_CPU_FALLBACK` (the default) runs the request on the CPU instead. For that
+$ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S`, unless `ARGUS_ECHO_XTTS_CPU_FALLBACK` (the default) runs the request on the CPU instead. For that
 long after a promotion runs out of memory XTTS doesn't try another: requests run on the CPU (or get the `503`)
 without moving the weights. `POST /admin/wake` still tries at once.
 
@@ -136,18 +136,18 @@ RNG and `torch.manual_seed` (the CPU generator and every CUDA device's). Every e
 process-wide RNG, so no other generation may draw from it in between. Miso generates one request at a time anyway
 (its GPU lock). XTTS and Qwen let unseeded requests generate side by side, as before; a seeded generation waits
 for those, runs alone, and holds new ones back until it ends. A seeded XTTS stream therefore blocks every other
-XTTS generation for as long as it runs. Generations wait on their own threads (`XTTS_GENERATION_THREADS`,
-`TTS_GENERATION_THREADS`, default 8), never in the pool the engine's other work shares, and a wait longer than
-`XTTS_RNG_WAIT_S` / `TTS_RNG_WAIT_S` (default 60 s; `0` waits for ever) is a `503` with `Retry-After: 5`. A
+XTTS generation for as long as it runs. Generations wait on their own threads (`ARGUS_ECHO_XTTS_GENERATION_THREADS`,
+`ARGUS_ECHO_QWEN_GENERATION_THREADS`, default 8), never in the pool the engine's other work shares, and a wait longer than
+`ARGUS_ECHO_XTTS_RNG_WAIT_S` / `ARGUS_ECHO_QWEN_RNG_WAIT_S` (default 60 s; `0` waits for ever) is a `503` with `Retry-After: 5`. A
 seeded XTTS stream waits before its `200`, so that `503` comes instead of an empty stream, and one whose client
-takes nothing for `XTTS_RNG_WAIT_S` ends early, so a stalled client can't hold the others back for longer.
+takes nothing for `ARGUS_ECHO_XTTS_RNG_WAIT_S` ends early, so a stalled client can't hold the others back for longer.
 
 Same seed means same audio only when everything else is the same too:
 
 - the text, `language`, voice (`voice_clone_id` or `speaker`; Qwen's `voice_description`, `instruction`,
   `emotion`; Miso's `temperature`, `topk`, `context`) and `speed`;
 - the weights: compare `/health` `weights` (file hashes), since `/admin/load` can change them;
-- the engine's sampling settings (`XTTS_TEMPERATURE`, `XTTS_STREAM_CHUNK_SIZE`, `TTS_MAX_NEW_TOKENS`, ...);
+- the engine's sampling settings (`ARGUS_ECHO_XTTS_TEMPERATURE`, `ARGUS_ECHO_XTTS_STREAM_CHUNK_SIZE`, `ARGUS_ECHO_QWEN_MAX_NEW_TOKENS`, ...);
 - the device: a CPU run and a GPU run draw different random numbers and compute in different precision. **XTTS can
   run a request on the CPU** (`device: "cpu"`, or the CPU fallback when the GPU has no room), so check `device` in
   the response (`X-XTTS-Device` on a stream) and compare only runs on the same one. Qwen and Miso always generate
@@ -188,7 +188,7 @@ With everything above fixed, the table says what to expect for each engine; the 
 | Engine | `/synthesise`, same seed twice | `/synthesise/stream`, same seed twice | Stream vs `/synthesise` |
 | --- | --- | --- | --- |
 | Miso | Expected identical | Expected identical | Different audio: the stream decodes incrementally and is not watermarked; `/synthesise` decodes once and watermarks |
-| XTTS-v2 | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere (one seed; the text's sentences sample in order) | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere if `XTTS_STREAM_CHUNK_SIZE` is the same: tokens sample in the same order, under one seed, for the whole stream | Different audio: `inference_stream` decodes chunk by chunk with a cross-fade and takes latents from the sampler, while `inference` runs a second GPT pass and decodes once |
+| XTTS-v2 | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere (one seed; the text's sentences sample in order) | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere if `ARGUS_ECHO_XTTS_STREAM_CHUNK_SIZE` is the same: tokens sample in the same order, under one seed, for the whole stream | Different audio: `inference_stream` decodes chunk by chunk with a cross-fade and takes latents from the sampler, while `inference` runs a second GPT pass and decodes once |
 | Qwen3-TTS | **Measured identical** (0.6B, built-in speaker and clone, setup above); expected elsewhere (one seed, one generation over the whole text) | **Measured identical** (0.6B, built-in speaker and clone, setup above); expected elsewhere: sentence *i* (from 0) is generated alone with seed + *i* | Different audio for more than one sentence (each sentence is generated alone); the first sentence equals `/synthesise` of that sentence alone with the same seed |
 
 **Why "expected", not "guaranteed".** The engines run without `torch.use_deterministic_algorithms(True)` (some
@@ -218,7 +218,7 @@ On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 `POST /clone-voice` is `multipart/form-data` with one or more `audio` files, `reference_text` (the transcript;
 Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
 mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
-voice id). `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone that names none. Miso fills an empty `reference_text` from the
+voice id). `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone, or an imported archive, that names none. Miso fills an empty `reference_text` from the
 speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
 `voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns, the full key
@@ -258,7 +258,7 @@ Beside `capabilities`, two lists say what the engine supports, so a client needn
 | `honoured_fields` | TTS engines | The optional request fields it applies; it accepts and ignores the contract's others. Miso `voice_clone_id`, `speaker`, `language`, `speed`, `seed`, `temperature`, `topk`, `context`. XTTS `voice_clone_id`, `speaker`, `language`, `speed`, `device`, `seed`. Qwen `voice_clone_id`, `speaker`, `language`, `voice_description`, `instruction`, `emotion`, `speed`, `seed`, less the three instruction fields on the 0.6b CustomVoice model (read from the loaded model, else `QWEN_MODEL_SIZE`). Grok `voice_clone_id`, `speaker`, `language`, `speed`, `text_normalization`, `replace`, `optimize_streaming_latency` (not `seed`) |
 
 An engine from before these fields were added sends neither: treat that as unknown, not as empty. The Wyoming TTS bridge advertises
-`languages` to Home Assistant (unless `WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine
+`languages` to Home Assistant (unless `ARGUS_ECHO_WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine
 without it.
 
 The same `200` body is argus-cortex's `ServiceHealth`, the shape every Argus service answers `/health` with:
@@ -283,7 +283,14 @@ It answers `503 {"status": "loading"}` while a model loads. XTTS also answers `5
 context, so the worker needs a restart. (An out-of-memory is a `503 GPU OOM` on the request and can be retried.)
 Miso answers `503` with `"status": "stuck"` ([miso-api.md](miso-api.md#get-health)). These `503` bodies are the
 engines' own, not `ServiceHealth` (whose `status` is only `ok`, `degraded` or `starting`): the ones with fields
-keep every field above except the `ServiceHealth` ones.
+keep every field above except the `ServiceHealth` ones. A client that knows only `ServiceHealth` should go by the HTTP
+status and take any `503` as not ready. One that reads the body can tell them apart:
+
+| `503` `status` | Engines | Nearest `ServiceHealth` meaning |
+| --- | --- | --- |
+| `loading` | Miso, XTTS, Qwen, Whisper | `starting`: wait and ask again |
+| `gpu_error` | XTTS | None: the worker needs a restart |
+| `stuck` | Miso | None: see [miso-api.md](miso-api.md#get-health) |
 
 Two blocks identify what is running, so a client (argus-proof's run manifest) can pin it:
 
@@ -318,7 +325,7 @@ Two blocks identify what is running, so a client (argus-proof's run manifest) ca
   loaded, so nothing is reported.
 
 Each engine loads its model on first use and leaves the GPU after an idle period (`MISO_KEEP_ALIVE_GPU`,
-`XTTS_KEEP_ALIVE_GPU`, `TTS_KEEP_ALIVE_GPU`). The admin routes move it on demand:
+`ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU`, `ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU`). The admin routes move it on demand:
 
 | Route | Effect |
 | --- | --- |
@@ -392,7 +399,7 @@ The name is resolved with argus-cortex's `safe_join`, and the directory is check
 
 A load waits for a load or move already in progress, frees the old weights, and loads the new ones as a task that
 a disconnecting client cannot cancel half-way. Synthesis that arrives meanwhile gets `503 Model(s) still loading`.
-XTTS loads onto the CPU (the next request promotes it, as after any load); Qwen loads straight onto `TTS_DEVICE`.
+XTTS loads onto the CPU (the next request promotes it, as after any load); Qwen loads straight onto `ARGUS_ECHO_QWEN_DEVICE`.
 
 The checkpoint stays selected until the next `/admin/load` or `/admin/unload`: the idle eviction and unload keep
 it, so the next request reloads the same weights. If that reload fails (the directory was removed or a file in it
@@ -417,8 +424,8 @@ deprecation warning, and the new one wins when both are set. A caller that reads
   operator's xAI team. On that engine `POST /synthesise` and `POST /synthesise/stream` take the clone routes'
   named consumer tokens (next item): an `ARGUS_ECHO_CLONE_TOKENS` bearer, `401` without one, `503` while none is
   configured. Their development opt-out is their own, `ARGUS_ECHO_GROK_SYNTHESIS_INSECURE=1` (the same values and loopback
-  rule as `ARGUS_ECHO_CLONE_INSECURE`); `ARGUS_ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
-  `GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
+  rule as `ARGUS_ECHO_CLONE_INSECURE`); `ARGUS_ECHO_CLONE_INSECURE` opens only the clone routes, never Grok's synthesis. `ARGUS_ECHO_GROK_MAX_CHARS` limits each request, and the engine refuses synthesis with `429` once it has sent
+  `ARGUS_ECHO_GROK_DAILY_CHARS` characters (default 250,000) in a UTC day ([grok.md](grok.md#the-key-and-login)).
 - **The clone routes need a named consumer's token.** `POST /clone-voice`, `POST /clones/import`,
   `GET /clones/{companion_id}/download` and `DELETE /clones/{companion_id}` (on Grok, `/clone-voice` and
   `DELETE /clones/{voice_id}`) need `Authorization: Bearer <token>`, where the token is one of `ARGUS_ECHO_CLONE_TOKENS`
@@ -455,9 +462,12 @@ deprecation warning, and the new one wins when both are set. A caller that reads
   With `ARGUS_ECHO_API_TOKEN` unset those routes stay open on a loopback bind (compose's default `ECHO_BIND=127.0.0.1`)
   and close off loopback (`503` while no token is configured; `401` once `ARGUS_ECHO_API_TOKEN` or, on Miso/XTTS/Qwen,
   `ARGUS_ECHO_CLONE_TOKENS` is set). Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because
-  the image listens on `0.0.0.0`. In compose, the Wyoming TTS bridges send `WYOMING_<ENGINE>_TOKEN` when set
-  and `wyoming-whisper` sends `WYOMING_WHISPER_TOKEN`; none falls back to `ARGUS_ECHO_API_TOKEN`. A bridge run by hand
-  does fall back to it when `TTS_TOKEN` / `STT_TOKEN` is unset or blank.
+  the image listens on `0.0.0.0`. In compose, the Wyoming TTS bridges send `ARGUS_ECHO_WYOMING_<ENGINE>_TOKEN` when set
+  and `wyoming-whisper` sends `ARGUS_ECHO_WYOMING_WHISPER_TOKEN`; none falls back to `ARGUS_ECHO_API_TOKEN`. A bridge run by hand
+  does fall back to it (from its environment or the suite file) when `ARGUS_ECHO_WYOMING_TTS_TOKEN` / `ARGUS_ECHO_WYOMING_ASR_TOKEN` is unset or empty
+  (a whitespace-only value sends no token and does not fall back), but only while it listens on loopback or a
+  Unix socket: Wyoming has no authentication, so on any other address (`ARGUS_ECHO_WYOMING_URI`'s default, `0.0.0.0`, included)
+  it sends no token and logs why.
   `compose.yaml` publishes engine ports on `ECHO_BIND` and Wyoming ports on `WYOMING_BIND`; both default to
   `127.0.0.1`, so by default only the host itself reaches them. Widen `ECHO_BIND` only with `ARGUS_ECHO_API_TOKEN`
   (or `ARGUS_ECHO_CLONE_TOKENS` for TTS consumers) set,
@@ -472,8 +482,11 @@ deprecation warning, and the new one wins when both are set. A caller that reads
 - A clone of a real person's voice needs their consent. argus-mask's Voices page records it
   (`argus_cortex.consent`). `/clone-voice` accepts that record's id as the form field `consent_id` and
   stores it in the clone's `meta.json` (Miso, XTTS, Qwen). Echo does not look the record up: the id is
-  the caller's statement that consent exists. Default off, so a client that sends no id still clones.
-  `ARGUS_ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a clone that names none (`422`). On Grok the
+  the caller's statement that consent exists. `/clones/import` keeps the `consent_id` in the archive's
+  `meta.json`, if it has a valid one, and never keeps that of a clone it replaces. Default off, so a
+  client that sends no id still clones. `ARGUS_ECHO_REQUIRE_CONSENT=1` (`1`, `true` or `yes`) refuses a
+  clone, or an imported archive, that names none (`422`). To restore a backup made without one, add
+  `consent_id` to the `meta.json` in the zip. On Grok the
   clone lives at xAI, which keeps the voice: the engine stores the id locally in
   `GROK_DATA_DIR/consent.json` against xAI's voice id, and the consent wording must cover sending the
   voice to that third party. Keep `GROK_DATA_DIR` on a volume, or the records go with the container.
@@ -503,7 +516,7 @@ importing it records the caller as its owner. That is deliberate: such a clone h
 consumer to re-create it adopts it. The check runs under the clone's write lock, so it holds for the
 write it guards. Synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs
 the owner's bearer too; anyone else gets the `422` of a missing clone. A Wyoming bridge that offers an owned clone needs
-its owner's token (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN` in compose). Grok keeps no clone archive, so it records the
+its owner's token (`ARGUS_ECHO_WYOMING_XTTS_TOKEN`, `ARGUS_ECHO_WYOMING_MISO_TOKEN` or `ARGUS_ECHO_WYOMING_QWEN_TOKEN` in compose). Grok keeps no clone archive, so it records the
 consumer that made each voice through `/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}`
 answers `404` to every other caller under the same rule. Unlike the other engines' clones, a Grok voice with no
 recorded owner (one made in the xAI console) is not open: no consumer's token deletes it, because xAI's delete
@@ -542,19 +555,19 @@ in memory and posts it to `/transcribe`.
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), read directly by `open_audio` when 1 or 2 channels (averaged) at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz; or any audio (including a WAV or FLAC `open_audio` refuses, such as 12 kHz) that ffmpeg can demux with a format in `STT_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...; `none` accepts `open_audio` WAV/FLAC only), resampled to 16 kHz mono |
+| `audio` | file | required | WAV or FLAC (sniffed from the magic bytes), read directly by `open_audio` when 1 or 2 channels (averaged) at one of 8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200 or 96000 Hz; or any audio (including a WAV or FLAC `open_audio` refuses, such as 12 kHz) that ffmpeg can demux with a format in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (a browser's webm/opus recording, mp3, ogg, m4a, ...; `none` accepts `open_audio` WAV/FLAC only), resampled to 16 kHz mono |
 | `language` | string | detected | ISO 639-1 (`en`). A region suffix is dropped (`en-US` → `en`). An unknown code is `422`. Also accepted as a query parameter (`?language=en`, as agent-composer's sidecar took it); the form field wins |
 | `word_timestamps` | bool | `false` | Adds `words` to every segment |
 
-The upload is read through argus-cortex's `read_upload`, so the byte cap (`STT_MAX_UPLOAD_MB`, default 50) holds
-first. WAV and FLAC then go through `open_audio`, which checks channels, rate and duration (`STT_MAX_SECONDS`,
+The upload is read through argus-cortex's `read_upload`, so the byte cap (`ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB`, default 50) holds
+first. WAV and FLAC then go through `open_audio`, which checks channels, rate and duration (`ARGUS_ECHO_WHISPER_MAX_SECONDS`,
 default 600) before a sample is decoded; one `open_audio` refuses (a rate outside the list above, such as 12 kHz) goes
-to ffmpeg as well unless `STT_INPUT_FORMATS=none`. Other formats go through ffmpeg too, exactly as on `/transcriptions`
+to ffmpeg as well unless `ARGUS_ECHO_WHISPER_INPUT_FORMATS=none`. Other formats go through ffmpeg too, exactly as on `/transcriptions`
 (below):
-it reads only the audio (a pipe, or a private temp file for MP4/M4A), may use only a demuxer in `STT_INPUT_FORMATS`
-(`none`: WAV/FLAC only), and stops past `STT_MAX_SECONDS` (`413`). Undecodable audio is `400`. At most
-`STT_MAX_DECODES` requests (default 2, shared with `/transcriptions`) decode at once; the rest wait up to
-`STT_QUEUE_TIMEOUT_S`, then get `503`. Nothing is stored.
+it reads only the audio (a pipe, or a private temp file for MP4/M4A), may use only a demuxer in `ARGUS_ECHO_WHISPER_INPUT_FORMATS`
+(`none`: WAV/FLAC only), and stops past `ARGUS_ECHO_WHISPER_MAX_SECONDS` (`413`). Undecodable audio is `400`. At most
+`ARGUS_ECHO_WHISPER_MAX_DECODES` requests (default 2, shared with `/transcriptions`) decode at once; the rest wait up to
+`ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S`, then get `503`. Nothing is stored.
 
 ```json
 {
@@ -574,12 +587,12 @@ is empty for silence. Times are seconds from the start of the clip.
 
 | Status | When |
 | --- | --- |
-| `400` | Undecodable audio, or a format not in `STT_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
+| `400` | Undecodable audio, or a format not in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
 | `413` | Over the byte cap or the duration cap |
 | `422` | Unknown `language` |
-| `503` | Loading, out of GPU memory, or every transcription or decode slot busy for `STT_QUEUE_TIMEOUT_S` (default 30); with `Retry-After` |
+| `503` | Loading, out of GPU memory, or every transcription or decode slot busy for `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S` (default 30); with `Retry-After` |
 
-Transcriptions run one at a time (`STT_CONCURRENCY`); later requests queue for up to `STT_QUEUE_TIMEOUT_S`.
+Transcriptions run one at a time (`ARGUS_ECHO_WHISPER_CONCURRENCY`); later requests queue for up to `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S`.
 Whisper writes numbers as digits (`7.30`, `12%`): normalise both sides before scoring a transcript against a script.
 
 ### `POST /transcriptions`
@@ -604,36 +617,36 @@ Exactly one of `audio_url` and `audio_base64`: both is `422`, neither `400`.
 it says nothing about the transcript. No segments or word times: use `/transcribe` for those.
 
 The audio gets the same caps as a `/transcribe` upload before anything is decoded: the request body is capped at the
-base64 size of `STT_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
-download, the format and the duration (`STT_MAX_SECONDS`) are checked as on `/transcribe`. At most
-`STT_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `STT_QUEUE_TIMEOUT_S`, then get
+base64 size of `ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB`, the base64 length is checked before decoding, and the decoded bytes, the
+download, the format and the duration (`ARGUS_ECHO_WHISPER_MAX_SECONDS`) are checked as on `/transcribe`. At most
+`ARGUS_ECHO_WHISPER_MAX_DECODES` requests (default 2) fetch and decode at once; the rest wait up to `ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S`, then get
 `503`. WAV and FLAC go through argus-cortex's `open_audio`; one it refuses (a sample rate outside the list under `/transcribe`,
-such as 12 kHz) goes to ffmpeg as well, unless `STT_INPUT_FORMATS=none`. Anything else is decoded by the
+such as 12 kHz) goes to ffmpeg as well, unless `ARGUS_ECHO_WHISPER_INPUT_FORMATS=none`. Anything else is decoded by the
 ffmpeg CLI (in the image): the bytes go in on a pipe, and `-protocol_whitelist pipe` stops anything inside them (a
 playlist, a reference) from opening a file or the network. MP4/M4A/MOV is the exception, because its index often
 comes after the audio (ffmpeg's and most recorders' default without faststart) and the demuxer must seek back to it,
 which a pipe can't do: those bytes are written to a private temporary file (0600, in a 0700 directory, deleted
 afterwards) that ffmpeg opens with `-protocol_whitelist file` and `-enable_drefs 0`, so an MP4's external data
-references are never followed. `-format_whitelist` allows only the demuxers in `STT_INPUT_FORMATS` (plain audio
+references are never followed. `-format_whitelist` allows only the demuxers in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (plain audio
 containers by default: WAV, MP3, Ogg/Opus, FLAC, WebM/Matroska, MP4/M4A, AAC, AIFF, CAF, AMR, AU; no playlists),
-and output stops just past `STT_MAX_SECONDS`. `STT_INPUT_FORMATS=none` accepts WAV and FLAC only. Nothing is stored.
+and output stops just past `ARGUS_ECHO_WHISPER_MAX_SECONDS`. `ARGUS_ECHO_WHISPER_INPUT_FORMATS=none` accepts WAV and FLAC only. Nothing is stored.
 
 Unlike `/transcribe`, it runs faster-whisper's Silero VAD filter, which drops silence before Whisper runs
-(`STT_VAD_FILTER`, default `1`), as composer's sidecar did: Whisper is prone to inventing text for silence, and
+(`ARGUS_ECHO_WHISPER_VAD_FILTER`, default `1`), as composer's sidecar did: Whisper is prone to inventing text for silence, and
 audio fetched from a URL is often unedited.
-`/transcribe` keeps it off so its segment times cover the whole clip; set `STT_VAD_FILTER=0` for the same here.
+`/transcribe` keeps it off so its segment times cover the whole clip; set `ARGUS_ECHO_WHISPER_VAD_FILTER=0` for the same here.
 
 `audio_url` is fetched with argus-cortex's `afetch`:
 
 - `http` and `https` only, and no `user:password@`.
 - Every address the host resolves to must be public: loopback, private, link-local (cloud metadata), CGNAT,
   multicast, reserved and unspecified addresses are refused, IPv4 inside IPv6 included, unless the host (`host` or
-  `host:port`) is in `STT_AUDIO_URL_ALLOWED_HOSTS` (e.g. `minio:9000`).
+  `host:port`) is in `ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS` (e.g. `minio:9000`).
 - The connection is pinned to the address that was checked (`Host` and TLS SNI keep the name), so a DNS rebind
   between the check and the connect can't move it.
-- Redirects are not followed (`STT_AUDIO_URL_MAX_REDIRECTS`, default `0`); when they are, every hop is checked again.
-- The body is capped at `STT_MAX_UPLOAD_MB` as it streams (a larger `Content-Length` is refused before reading), and
-  the whole fetch at `STT_DOWNLOAD_TIMEOUT` seconds (default 30). Environment proxies are ignored.
+- Redirects are not followed (`ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS`, default `0`); when they are, every hop is checked again.
+- The body is capped at `ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB` as it streams (a larger `Content-Length` is refused before reading), and
+  the whole fetch at `ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT` seconds (default 30). Environment proxies are ignored.
 
 A refused URL answers `{"error": "audio_url is not an allowed http(s) URL"}` (`400`) and a failed download (refused
 connection, timeout, redirect, a non-200 answer) `{"error": "Could not download audio_url"}` (`502`), whatever the
@@ -641,7 +654,7 @@ reason; the reason is logged, never the resolved address.
 
 | Status | When |
 | --- | --- |
-| `400` | Neither field, bad base64, a refused `audio_url`, undecodable audio, or a format not in `STT_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
+| `400` | Neither field, bad base64, a refused `audio_url`, undecodable audio, or a format not in `ARGUS_ECHO_WHISPER_INPUT_FORMATS` (when `none`: not WAV or FLAC, too many channels, or a rate outside the list) |
 | `413` | Body, download, decoded bytes or duration over its cap |
 | `422` | Both fields, a body that isn't the JSON object above, or an unknown `language` |
 | `502` | `audio_url` could not be downloaded |
@@ -660,15 +673,15 @@ model faster-whisper ships, on the CPU) and transcribes each one.
 3. The client sends audio as binary frames: 16 kHz mono little-endian int16, at most 1 MiB a frame, split
    anywhere (an odd byte is carried to the next frame).
 4. While an utterance is open the server sends `{"type": "partial", "start", "text"}` every
-   `STT_STREAM_PARTIAL_S` (default 1.0) seconds of speech; each replaces the last.
-5. After `STT_STREAM_MIN_SILENCE_MS` of silence (default 600), or `STT_STREAM_MAX_UTTERANCE_S` of speech (default
+   `ARGUS_ECHO_WHISPER_STREAM_PARTIAL_S` (default 1.0) seconds of speech; each replaces the last.
+5. After `ARGUS_ECHO_WHISPER_STREAM_MIN_SILENCE_MS` of silence (default 600), or `ARGUS_ECHO_WHISPER_STREAM_MAX_UTTERANCE_S` of speech (default
    30), it sends `{"type": "final", "start", "end", ...}` with the `POST /transcribe` fields. Every time is seconds
    from the start of the stream; an utterance starts 200 ms before the detected onset, and `end` includes the
    silence that closed it.
 6. `{"type": "end"}` flushes the open utterance (its final) and closes the socket.
 
 A bad control message, a bad `language` or an oversized frame gets `{"type": "error", "error"}` and a close.
-At most `STT_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next gets an error and close code
+At most `ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS` (default 4) streams are open at once; the next gets an error and close code
 `1013`. The model lease is held per transcription, not per stream, so an idle stream does not keep the model on
 the GPU. Silence alone loads nothing. Nothing is stored.
 

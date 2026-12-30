@@ -115,4 +115,4 @@ def test_every_guide_is_linked_from_the_readme():
 
 def test_groks_refusal_of_unbounded_media_is_documented():
     text = (ROOT / "docs/grok.md").read_text()
-    assert "The engine refuses to start when both this and `GROK_MEDIA_TTL_S` are `0`" in text
+    assert "The engine refuses to start when both this and `ARGUS_ECHO_GROK_MEDIA_TTL_S` are `0`" in text

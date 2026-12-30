@@ -192,6 +192,22 @@ def test_speak_reports_the_watermark(sent, reported) -> None:
     assert f"watermark {reported}" in _finding(report, "POST /synthesise/stream").detail
 
 
+def test_speak_flags_unknown_watermark_as_unverified() -> None:
+    report = check("http://e", speak="Hello.", transport=engine(stream_headers={**STREAM_HEADERS}))
+    assert report.ok, report.findings
+    detail = _finding(report, "POST /synthesise/stream").detail
+    assert "watermark unknown; unverified" in detail
+
+
+def test_speak_does_not_flag_none_watermark_as_unverified() -> None:
+    report = check(
+        "http://e", speak="Hello.", transport=engine(stream_headers={**STREAM_HEADERS, "X-Echo-Watermark": "none"})
+    )
+    assert report.ok, report.findings
+    detail = _finding(report, "POST /synthesise/stream").detail
+    assert "unverified" not in detail
+
+
 @pytest.mark.parametrize(
     ("headers", "pcm", "why"),
     [

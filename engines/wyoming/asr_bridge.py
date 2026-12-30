@@ -9,7 +9,7 @@ any Wyoming client) can use echo's speech-to-text engine as an ``asr`` service:
 The bridge buffers the audio until ``AudioStop``, converts it to 16 kHz mono
 signed 16-bit (Whisper's rate; most clients already send exactly that), wraps it
 in one WAV and posts it to the engine's ``POST /transcribe`` with the language
-from ``Transcribe`` (or ``WYOMING_ASR_LANGUAGE``; neither means detect). The
+from ``Transcribe`` (or ``ARGUS_ECHO_WYOMING_ASR_LANGUAGE``; neither means detect). The
 client does the endpointing (Home Assistant's own VAD), so the engine's
 streaming route is not needed here.
 
@@ -28,9 +28,10 @@ import os
 import wave
 from functools import partial
 
+import declared
 import httpx
-from argus_cortex.net import plaintext_credential_host
-from declared import API_TOKEN
+from argus_cortex.settings import get_float
+from declared import API_TOKEN, bearer_headers, bridge_token, from_environment, serves_only_this_host
 from wyoming.asr import Transcribe, Transcript
 from wyoming.audio import AudioChunk, AudioChunkConverter, AudioStart, AudioStop
 from wyoming.event import Event
@@ -39,22 +40,22 @@ from wyoming.server import AsyncEventHandler, AsyncServer
 
 _LOGGER = logging.getLogger("wyoming_asr")
 
-STT_URL = (os.getenv("STT_URL") or "http://whisper:8031").rstrip("/")
-# Bearer token for the whisper engine when ARGUS_ECHO_API_TOKEN is set (or STT_TOKEN). Unset: no header is sent.
-STT_TOKEN = (os.getenv("STT_TOKEN") or API_TOKEN.get() or "").strip()
-DEFAULT_LANGUAGE = os.getenv("WYOMING_ASR_LANGUAGE", "").strip() or None
-PROGRAM_NAME = os.getenv("WYOMING_ASR_PROGRAM_NAME", "whisper").strip() or "whisper"
-PROGRAM_DESC = os.getenv("WYOMING_ASR_PROGRAM_DESC", "Whisper large-v3-turbo (faster-whisper) on argus-echo")
-MODEL_NAME = os.getenv("WYOMING_ASR_MODEL_NAME", "large-v3-turbo").strip() or "large-v3-turbo"
-ATTRIBUTION_NAME = os.getenv("WYOMING_ASR_ATTRIBUTION_NAME", "OpenAI Whisper (MIT), via faster-whisper (MIT)")
-ATTRIBUTION_URL = os.getenv("WYOMING_ASR_ATTRIBUTION_URL", "https://github.com/SYSTRAN/faster-whisper")
+STT_URL = (from_environment(declared.ASR_URL) or "").rstrip("/")
+# Bearer token for the whisper engine when ARGUS_ECHO_API_TOKEN is set (or its own). Unset: no header is sent.
+STT_TOKEN, _OWN_TOKEN = bridge_token(declared.ASR_TOKEN)
+DEFAULT_LANGUAGE = declared.ASR_LANGUAGE.get() or None
+PROGRAM_NAME = declared.ASR_PROGRAM_NAME.get() or "whisper"
+PROGRAM_DESC = declared.ASR_PROGRAM_DESC.get() or ""
+MODEL_NAME = declared.ASR_MODEL_NAME.get() or "large-v3-turbo"
+ATTRIBUTION_NAME = declared.ASR_ATTRIBUTION_NAME.get() or ""
+ATTRIBUTION_URL = declared.ASR_ATTRIBUTION_URL.get() or ""
 
-# The engine queues for a slot (STT_QUEUE_TIMEOUT_S), may load the model, then transcribes:
+# The engine queues for a slot (ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S), may load the model, then transcribes:
 # a generous read timeout, but a short connect so a down engine is reported at once.
-REQUEST_TIMEOUT = float(os.getenv("WYOMING_ASR_TIMEOUT", "120"))
-CONNECT_TIMEOUT = float(os.getenv("WYOMING_ASR_CONNECT_TIMEOUT", "5"))
-# The engine's own duration cap is STT_MAX_SECONDS (600 by default); stop buffering past ours.
-MAX_SECONDS = float(os.getenv("WYOMING_ASR_MAX_SECONDS", "300"))
+REQUEST_TIMEOUT = get_float(declared.ASR_TIMEOUT, 120)
+CONNECT_TIMEOUT = get_float(declared.ASR_CONNECT_TIMEOUT, 5)
+# The engine's own duration cap is ARGUS_ECHO_WHISPER_MAX_SECONDS (600 by default); stop buffering past ours.
+MAX_SECONDS = get_float(declared.ASR_MAX_SECONDS, 300)
 
 RATE = 16000
 WIDTH = 2
@@ -121,18 +122,10 @@ def _auth_headers() -> dict[str, str]:
     """The /transcribe request's ``Authorization`` header, or nothing. The token never crosses plain http to a host
     that is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule)."""
     global _token_refusal_logged
-    if not STT_TOKEN:
-        return {}
-    if host := plaintext_credential_host(STT_URL):
-        if not _token_refusal_logged:
-            _token_refusal_logged = True
-            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure -- names the variable and the host; the token is never an argument
-            _LOGGER.error(
-                "not sending STT_TOKEN to %s over plain http; use https, or add the host to ARGUS_PLAIN_HTTP_KEY_HOSTS",
-                host,
-            )
-        return {}
-    return {"Authorization": f"Bearer {STT_TOKEN}"}
+    headers, _token_refusal_logged = bearer_headers(
+        STT_TOKEN, STT_URL, token_var=declared.ASR_TOKEN.name, logger=_LOGGER, already_logged=_token_refusal_logged
+    )
+    return headers
 
 
 def normalise_language(raw: str | None) -> str | None:
@@ -255,15 +248,32 @@ class AsrEventHandler(AsyncEventHandler):
         await self.write_event(Transcript(text=text, language=heard).event())
 
 
+def _token_for(uri: str) -> str:
+    """The token to use when listening on ``uri``. Wyoming has no authentication, so whoever reaches the port spends
+    it: the suite's caller token, which this bridge was not given but found, is only for a port no other host reaches."""
+    if _OWN_TOKEN or not STT_TOKEN or serves_only_this_host(uri):
+        return STT_TOKEN
+    _LOGGER.warning(
+        "not sending %s to the engine: this bridge has no authentication and %s may be reached from other hosts. "
+        "Set %s to give the bridge a token, or listen on 127.0.0.1",
+        API_TOKEN.name,
+        uri,
+        declared.ASR_TOKEN.name,
+    )
+    return ""
+
+
 async def main() -> None:
+    global STT_TOKEN
     parser = argparse.ArgumentParser(description="Wyoming ASR bridge for argus-echo's stt engine")
-    parser.add_argument("--uri", default=os.getenv("WYOMING_URI", "tcp://0.0.0.0:10300"))
+    parser.add_argument("--uri", default=declared.URI.get() or "tcp://0.0.0.0:10300")
     parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = parser.parse_args()
 
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
     _LOGGER.info("Wyoming %s ASR bridge listening on %s -> %s", PROGRAM_NAME, args.uri, STT_URL)
 
+    STT_TOKEN = _token_for(args.uri)
     server = AsyncServer.from_uri(args.uri)
     await server.run(partial(AsrEventHandler))
 

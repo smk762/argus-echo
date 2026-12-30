@@ -24,8 +24,8 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       `model_state`, `busy` (a bool), `idle_s`, and a memory-only `gpu` block, plus `engine`, `model`, `device` and
       **`capabilities`**, and `languages` (plus `honoured_fields` on a TTS engine; docs/api.md, Health)
       (`_health_fields()`, `_gpu_block()`). A failed load is `status: degraded`, still `200`
-      (argus-iris raises on anything else). `503 {"status": "loading"}` while loading, answered by the
-      `_UnreadyHealth` middleware (`_health_unready()`), not by `readiness=`.
+      (argus-iris raises on anything else). `503 {"status": "loading"}` while loading, answered by
+      `app.add_middleware(argus_cortex.server.UnreadyHealth, check=_health_unready)`, not by `readiness=`.
 - [ ] **A model manager**: `unloaded -> loading -> gpu <-> cpu -> unloaded`. Work holds a lease for its whole run;
       evict and unload wait for leases to drop; keep-alive timers demote GPU to RAM, then free it; a negative
       keep-alive pins that stage; a load runs shielded so a cancelled request can't strand `loading`
@@ -34,8 +34,15 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
       `argus_cortex.auth.admin_bearer(listen_host=...)` reading `UVICORN_HOST` (the image sets it, and passes no
       `--host`): **closed (503) when the token is unset**, with no hand-written opt-out. A busy model
       answers `409` (`_require_admin`, `admin_*`). Log a warning at startup when the token is unset.
+- [ ] **Callers through `argus_cortex.server.api_token`**, on the app: `ARGUS_ECHO_API_TOKEN`, open without it only while
+      `published_on_loopback(...)`, exempting the routes that take another token. Clone routes take
+      `argus_cortex.auth.consumer_bearer`. Copy the setup from `engines/whisper/` or, with clones, `engines/qwen/`;
+      `tests/test_repo_rules.py` checks it is the same in each.
 - [ ] **Uploads through `argus_cortex.limits`** (`read_upload`, and `open_audio` for audio): byte, format, channel,
       rate and duration caps are checked before decoding (`transcribe()`).
+- [ ] **Request body cap through `argus_cortex.server.BodyCap`** (`app.add_middleware(BodyCap, path_caps=...,
+      methods=("POST",), error_key="error")`): caps every POST upload/request route before FastAPI spools multipart
+      uploads or parses JSON. Do not define a local body-cap middleware (`tests/test_repo_rules.py` checks).
 - [ ] **Bounded concurrency**: a semaphore sized by an env var and a bounded queue wait that answers
       `503` + `Retry-After` (`_slots`, `run_transcription`). Out of memory is a retryable `503`.
 - [ ] **Never import `argus_echo`** (the engine's environment doesn't have it; `tests/test_repo_rules.py` checks).
@@ -49,8 +56,9 @@ when it can serve and `"error"` when it can't. [engines/grok/](../engines/grok/)
 - [ ] `requirements.txt` (what the image installs) and `requirements-test.txt` (what CI installs: the server's
       imports minus the heavy model libraries, which the tests fake). Miso, with a vendored model, locks its own
       `pyproject.toml` / `uv.lock` instead.
-- [ ] A `Dockerfile` from a slim Python base: weights **pinned to a commit** and baked in, the VRAM cap set in the
-      environment, `EXPOSE 8031`, `uvicorn <module>:app --port 8031`. Name the licences in a header comment.
+- [ ] A `Dockerfile` from a slim Python base **pinned by digest** (`FROM python:3.13-slim@sha256:...`, enforced by
+      `test_every_engine_image_pins_its_base_by_digest`): weights **pinned to a commit** and baked in, the VRAM cap set
+      in the environment, `EXPOSE 8031`, `uvicorn <module>:app --port 8031`. Name the licences in a header comment.
 
 ## Tests (`engines/<engine>/tests/`)
 

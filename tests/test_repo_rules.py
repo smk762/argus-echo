@@ -921,11 +921,23 @@ HOME_BAKES = {"qwen": "Qwen3TTSModel.from_pretrained", "xtts": "snapshot_downloa
 WRITABLE_DIRS = {"miso": ("/data", "/hf-cache"), "grok": ("/data",)}
 
 
+#: A continuation: a backslash that ends its line (Docker allows blanks after it), with the whitespace around it.
+_CONTINUATION = re.compile(r"(?P<before>[ \t]*)(?<!\\)\\[ \t]*\n(?P<after>[ \t]*)")
+
+
 def _instructions(dockerfile: str) -> list[str]:
-    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped."""
-    # Docker drops a `#` line even inside a continued instruction. Joining first would paste that text into the RUN.
-    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
-    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
+    """The Dockerfile's instructions, continuation lines joined, comments and blanks dropped.
+
+    A word split by a continuation is joined with nothing between, as Docker does; whitespace on either side of the
+    break becomes one space."""
+    # Docker drops a `#` line, and a blank one, even inside a continued instruction. Joining first would paste a
+    # comment's text into the RUN, or end the instruction at the blank line.
+    lines = [
+        line
+        for line in dockerfile.replace("\r\n", "\n").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    joined = _CONTINUATION.sub(lambda m: " " if m["before"] or m["after"] else "", "\n".join(lines))
     return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
@@ -936,6 +948,19 @@ def test_instructions_join_continuations_in_crlf_dockerfiles() -> None:
 def test_instructions_drop_a_comment_inside_a_continued_instruction() -> None:
     dockerfile = "RUN apt-get install a \\\n  # note\n  b\nUSER echo\n"
     assert _instructions(dockerfile) == ["RUN apt-get install a b", "USER echo"]
+
+
+def test_instructions_join_a_word_split_by_a_continuation_without_a_space() -> None:
+    assert _instructions("FROM python:3.13\\\n-slim\nUSER echo\n") == ["FROM python:3.13-slim", "USER echo"]
+    assert _instructions("RUN a\\\n  && b\n") == ["RUN a && b"]
+
+
+def test_instructions_continue_where_docker_does() -> None:
+    # Blanks may follow the backslash, and a blank line inside a continued instruction is skipped (BuildKit warns).
+    assert _instructions("RUN a \\ \n  b\nUSER echo\n") == ["RUN a b", "USER echo"]
+    assert _instructions("RUN a \\\n\n  b\nUSER echo\n") == ["RUN a b", "USER echo"]
+    # An escaped backslash at the end of a line continues nothing.
+    assert _instructions("RUN echo a\\\\\nUSER echo\n") == ["RUN echo a\\\\", "USER echo"]
 
 
 def _is_home_env(instruction: str) -> bool:
@@ -1054,14 +1079,16 @@ _SHELL_COMMENT = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|])#[^\n
 
 
 def _shell_commands(script: str) -> list[list[str]]:
-    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") else m[0], script)
-    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|")
+    # A backslash before a newline joins the two lines. Any other newline ends a command, as `;` does.
+    script = _SHELL_COMMENT.sub(lambda m: "" if m[0].startswith("#") or m[0] == "\\\n" else m[0], script)
+    lex = shlex.shlex(script, posix=True, punctuation_chars=";&|\n")
+    lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""  # shlex would drop the rest of the line at any `#`, even inside a word
     commands: list[list[str]] = []
     current: list[str] = []
     for tok in lex:
-        if set(tok) <= set(";&|"):
+        if tok and set(tok) <= set(";&|\n"):  # an empty word (`""`) is an argument, not a separator
             if current:
                 commands.append(current)
                 current = []
@@ -1128,6 +1155,21 @@ def test_the_shell_scan_ends_a_line_only_at_a_real_comment() -> None:
     # What a comment says is not run.
     assert _shell_commands("true # && useradd echo") == [["true"]]
     assert _shell_commands("true;# it's off\nnext") == [["true"], ["next"]]
+
+
+def test_the_shell_scan_ends_a_command_at_a_newline() -> None:
+    assert _shell_commands("cmd1 a\ncmd2 b") == [["cmd1", "a"], ["cmd2", "b"]]
+    assert _shell_commands("true # off\n\nnext") == [["true"], ["next"]]
+    # Not at one that is escaped or quoted.
+    assert _shell_commands("cmd1 a \\\n  b\ncmd2") == [["cmd1", "a", "b"], ["cmd2"]]
+    assert _shell_commands("echo 'a\nb' c") == [["echo", "a\nb", "c"]]
+    assert _run_creates_user("RUN set -e\nuseradd --uid 1000 echo", IMAGE_USER)
+
+
+def test_the_shell_scan_keeps_an_empty_quoted_argument() -> None:
+    assert _shell_commands("cmd \"\" arg && next ''") == [["cmd", "", "arg"], ["next", ""]]
+    # useradd's comment left empty: the user name after it still belongs to the same command.
+    assert _run_creates_user('RUN useradd --uid 1000 -c "" echo', IMAGE_USER)
 
 
 def test_no_engine_image_runs_as_root() -> None:
@@ -1483,10 +1525,10 @@ def test_groks_synthesis_routes_take_the_consumer_token() -> None:
     source = (ENGINES / "grok/grok_server.py").read_text()
     for route in ("/synthesise", "/synthesise/stream"):
         assert f'@app.post("{route}", dependencies=[Depends(_synthesis_consumer)])' in source, route
-    # _synthesis_consumer hands a configured token to the clone routes' check, and has its own opt-out: the clone
-    # routes' ECHO_CLONE_INSECURE must never open billed synthesis.
-    guard = source[source.index("async def _synthesis_consumer") :].split("\n\n\n", 1)[0]
-    assert "_clone_consumer(conn)" in guard and "_clone_insecure" not in guard
+    # It has its own opt-out: the clone routes' ARGUS_ECHO_CLONE_INSECURE must never open billed synthesis.
+    assert _assigned(source, "_synthesis_consumer") == (
+        "consumer_bearer(_CONSUMERS, insecure=SYNTHESIS_INSECURE, listen_host=_listen_host, on_call=_log_synthesis_call)"
+    )
 
 
 def test_the_clone_route_scan_bites() -> None:
@@ -1660,36 +1702,25 @@ def test_only_a_final_release_tag_moves_latest(tmp_path: Path) -> None:
 GPU_SERVERS = ("miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py", "whisper/stt_server.py")
 
 
-def _block(source: str, start: str, end: str) -> str:
-    """The text from the line that starts with *start* to the line that starts with *end*, both included."""
-    lines = source.splitlines(keepends=True)
-    first = next(i for i, line in enumerate(lines) if line.startswith(start))
-    last = next(i for i, line in enumerate(lines) if i > first and line.startswith(end))
-    return "".join(lines[first : last + 1])
+def _assigned(source: str, name: str) -> str:
+    """The expression the module assigns to *name*, on one line. It must be assigned once, so nothing replaces it."""
+    values = [
+        ast.unparse(node.value)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+    ]
+    assert len(values) == 1, (name, values)
+    return values[0]
 
 
-def test_every_tts_engine_carries_the_same_clone_route_guard() -> None:
-    # Engines don't share code, so the named-consumer guard is copied: a fix to one copy must reach them all.
-    blocks = {
-        path: _block((ENGINES / path).read_text(), "# ── Clone routes: named consumer tokens", "# ── end of the clone")
-        for path in CLONE_GUARDED
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
-    assert "_clone_consumer" in next(iter(blocks.values()))
-
-
-def test_every_tts_engine_carries_the_same_clone_consent() -> None:
-    # Engines don't share code, so the consent form check is copied: a fix to one copy must reach them all.
-    blocks = {
-        path: _block(
-            (ENGINES / path).read_text(),
-            "# ── Clone consent: optional record id",
-            "# ── end of the clone consent",
-        )
-        for path in CLONE_GUARDED
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
-    assert "_consent_from_form" in next(iter(blocks.values()))
+def test_every_tts_engine_guards_its_clone_routes_with_cortexs_consumer_check() -> None:
+    for path in CLONE_GUARDED:
+        source = (ENGINES / path).read_text()
+        assert _assigned(source, "_CONSUMERS") == "ConsumerTokens(CLONE_TOKENS, on_skipped=_log_skipped_token)", path
+        assert _assigned(source, "_clone_consumer") == (
+            "consumer_bearer(_CONSUMERS, insecure=CLONE_INSECURE, listen_host=_listen_host, on_call=_log_clone_call)"
+        ), path
 
 
 CALLER_GUARDED = (
@@ -1699,24 +1730,28 @@ CALLER_GUARDED = (
     "whisper/stt_server.py",
     "grok/grok_server.py",
 )
+#: Where a consumer's token passes the caller gate too: the engines whose synthesis reads the consumer from it.
+CALLER_TAKES_CONSUMERS = {"miso/miso_server.py", "xtts/xtts_server.py", "qwen/tts_server.py"}
 
 
-def test_every_engine_carries_the_same_caller_bearer() -> None:
-    # Engines don't share code, so the optional caller bearer is copied: a fix to one copy must reach them all.
-    blocks = {
-        path: _block(
-            (ENGINES / path).read_text(),
-            "# ── Caller bearer: optional on loopback, required off it",
-            "# ── end of the caller bearer",
-        )
-        for path in CALLER_GUARDED
-    }
-    assert len(set(blocks.values())) == 1, sorted(blocks)
-    body = next(iter(blocks.values()))
-    assert "_require_caller" in body and "ECHO_API_TOKEN" in body
+def test_every_engine_holds_its_other_writes_to_cortexs_api_token() -> None:
     for path in CALLER_GUARDED:
         source = (ENGINES / path).read_text()
+        consumers = ", consumers=_CONSUMERS" if path in CALLER_TAKES_CONSUMERS else ""
+        assert _assigned(source, "_require_caller") == (
+            "api_token(API_TOKEN, open_without_token=lambda: published_on_loopback(_listen_host()), "
+            f"exempt_paths=_CALLER_EXEMPT{consumers})"
+        ), path
         assert "Depends(_require_caller)" in source, path
+
+
+def test_every_engine_counts_an_unset_listen_host_as_every_interface() -> None:
+    # The guards above open without a token only on loopback, so a loopback default here would open them in the image.
+    for path in CALLER_GUARDED:
+        tree = ast.parse((ENGINES / path).read_text())
+        (listen,) = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_listen_host"]
+        returned = ast.unparse(listen.body[-1])
+        assert returned == "return os.environ.get('UVICORN_HOST', '0.0.0.0').strip()", path
 
 
 def test_every_gpu_engine_leaves_the_plain_http_broker_rule_to_cortex() -> None:
@@ -1993,10 +2028,10 @@ def _plain_http_key_host_defaults(text: str) -> list[str]:
         value = (match.groupdict().get("value") or "").strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1].strip()
+        # Unwrap ${NEW:-${OLD:-default}} to the innermost default: anything left is a host compose supplies itself.
+        while interp := re.fullmatch(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?::?-(.*))?\})", value):
+            value = (interp.group(1) or "").strip()
         if not value:
-            continue
-        interp = re.fullmatch(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\})", value)
-        if interp is not None and not (interp.group(3) or "").strip():
             continue
         bad.append(f"line {number}: {raw.strip()}")
     return bad
@@ -2010,9 +2045,10 @@ def test_env_example_does_not_enable_plain_http_grok_token_by_default() -> None:
         if not stripped or "=" not in stripped:
             continue
         key, value = stripped.split("=", 1)
-        if key.strip() in {"WYOMING_GROK_PLAIN_HTTP_HOSTS", "ARGUS_PLAIN_HTTP_KEY_HOSTS"}:
+        key = key.strip().removeprefix("ARGUS_ECHO_")
+        if key in {"WYOMING_GROK_PLAIN_HTTP_HOSTS", "ARGUS_PLAIN_HTTP_KEY_HOSTS"}:
             assert value.strip() == "", f".env.example pre-populates {key}={value!r}"
-        assert not key.strip().startswith("WYOMING_") or not key.strip().endswith("_ENGINE_URL"), (
+        assert not key.startswith("WYOMING_") or not key.endswith("_ENGINE_URL"), (
             f".env.example hard-sets {key}, masking the ARGUS_*_URL fallback"
         )
     # compose.yaml's ${VAR:-default} overrides an empty .env value, so wyoming-grok must not supply a host default.
@@ -2031,6 +2067,9 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         '      ARGUS_PLAIN_HTTP_KEY_HOSTS: "grok:8031"\n',
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS=${WYOMING_GROK_PLAIN_HTTP_HOSTS:-grok:8031}\n",
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS=grok:8031\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-${WYOMING_GROK_PLAIN_HTTP_HOSTS:-grok:8031}}\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-}${OLD_HOSTS:-grok:8031}\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-${OLD_HOSTS:-},grok:8031}\n",
     ):
         assert _plain_http_key_host_defaults(bad), bad
     for ok in (
@@ -2042,6 +2081,7 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         "      ARGUS_PLAIN_HTTP_KEY_HOSTS:\n",
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS\n",
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS=${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}}\n",
     ):
         assert _plain_http_key_host_defaults(ok) == [], ok
 
@@ -2175,6 +2215,19 @@ def test_the_compose_job_fails_when_any_profile_does_not_resolve(tmp_path: Path,
     assert run(broken).returncode != 0
 
 
+def _miso_locked_sync_pythons(dockerfile: str) -> list[str]:
+    # Comment lines are not a live install: a dead `# uv sync --locked --python 3.12` must not satisfy the pin.
+    live = [line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")]
+    return re.findall(r"\buv sync --locked --python (\d+\.\d+)", "\n".join(live))
+
+
+def test_the_locked_sync_scan_reads_every_sync_on_a_line() -> None:
+    dockerfile = (
+        "# uv sync --locked --python 3.10\nRUN uv sync --locked --python 3.11 && uv sync --locked --python 3.12\n"
+    )
+    assert _miso_locked_sync_pythons(dockerfile) == ["3.11", "3.12"]
+
+
 def test_miso_names_one_python_everywhere() -> None:
     # Miso's environment is locked for one minor version: the image, uv's pin file and the sync must all name it.
     miso = ENGINES / "miso"
@@ -2183,8 +2236,21 @@ def test_miso_names_one_python_everywhere() -> None:
     assert re.findall(r"^FROM\s+python:(\d+\.\d+)", dockerfile, flags=re.MULTILINE) == [pinned]
     # --locked: a uv.lock that no longer matches pyproject.toml fails the build. Without it uv resolves again, and the
     # image installs versions nobody reviewed.
-    assert re.findall(r"uv sync --locked --python (\d+\.\d+)", dockerfile) == [pinned]
+    assert _miso_locked_sync_pythons(dockerfile) == [pinned]
     assert len(re.findall(r"^[^#\n]*\buv sync\b", dockerfile, flags=re.MULTILINE)) == 1
+
+
+def test_miso_lock_check_ignores_a_commented_locked_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A comment that still names `--locked` must not hide a live `uv sync` that dropped it.
+    miso = tmp_path / "miso"
+    miso.mkdir()
+    (miso / ".python-version").write_text("3.12\n")
+    (miso / "Dockerfile").write_text(
+        "FROM python:3.12-slim\n# uv sync --locked --python 3.12\nRUN uv sync --python 3.12 --no-install-project\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "ENGINES", tmp_path)
+    with pytest.raises(AssertionError):
+        test_miso_names_one_python_everywhere()
 
 
 def test_release_workflow_skips_existing_pypi_uploads_on_rerun() -> None:
@@ -2402,23 +2468,23 @@ def _vram_shortfalls(manifest: str) -> list[str]:
     pre_peaks: list[float] = []
     resident_peaks: list[float] = []
     name = ""
-    open_block = False
     in_resident = False
+    resident_indent = 0
     for line in manifest.splitlines():
         stripped = line.strip()
         if not stripped:
             in_resident = False
         elif stripped.startswith("#"):
             found = [float(gb) * 1024 for gb in re.findall(r"measured peak (\d+(?:\.\d+)?) GB", line)]
-            if in_resident:
+            indent = len(line) - len(line.lstrip())
+            if in_resident and indent > resident_indent:
                 resident_peaks += found
             else:
+                in_resident = False
                 pre_peaks += found
-        elif match := re.match(r"\s*- name:\s*(\S+)", line):
-            if open_block:  # the block just closed had no vram_mb line: its peaks belong to nobody else
-                resident_peaks = []
-            name = match[1]
-            open_block = True
+        elif match := re.match(r"(\s*)- name:\s*(\S+)", line):
+            resident_indent = len(match[1])
+            name = match[2]
             resident_peaks = pre_peaks
             pre_peaks = []
             in_resident = True
@@ -2426,7 +2492,6 @@ def _vram_shortfalls(manifest: str) -> list[str]:
             short += [f"{name}: {match[1]} MiB <= {peak:.0f} MiB" for peak in resident_peaks if int(match[1]) <= peak]
             resident_peaks = []
             in_resident = False
-            open_block = False
     return short
 
 
@@ -2444,6 +2509,15 @@ def test_vram_budgets_are_above_their_measured_peak() -> None:
         "    vram_mb: 2000\n"
     )
     assert _vram_shortfalls(no_vram_first) == []
+    # A peak comment before the next resident still counts when the previous resident had no vram_mb and no blank line.
+    adjacent_next = (
+        "  # measured peak 2 GB of device memory\n"
+        "  - name: a\n"
+        "  # measured peak 18.1 GB of device memory\n"
+        "  - name: b\n"
+        "    vram_mb: 18500\n"
+    )
+    assert _vram_shortfalls(adjacent_next) == ["b: 18500 MiB <= 18534 MiB"]
     manifest = (ROOT / "gpu-tenant.yaml").read_text()
     assert len(re.findall(r"measured peak \d", manifest)) >= 2  # Miso's and Whisper's: the pattern still finds them
     assert _vram_shortfalls(manifest) == []
@@ -2575,3 +2649,204 @@ def test_stock_model_downloads_are_pinned_to_a_hub_commit() -> None:
     assert "MISO_TTS_TOKENIZER_REVISION=9535bd9b1d1dea6acafbdc4813b728796aeb28da" in miso
     generator = (ENGINES / "miso" / "generator.py").read_text()
     assert "9535bd9b1d1dea6acafbdc4813b728796aeb28da" in generator
+
+
+def _http_engine_servers() -> list[Path]:
+    servers = sorted(ENGINES.glob("*/*_server.py"))
+    assert len(servers) >= 5, servers
+    return servers
+
+
+def test_every_engine_installs_cortex_body_cap_and_defines_no_local_copy() -> None:
+    for path in _http_engine_servers():
+        tree = ast.parse(path.read_text(), filename=str(path))
+        imports_body_cap = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "argus_cortex.server"
+            and any(a.name == "BodyCap" for a in node.names)
+            for node in ast.walk(tree)
+        )
+        assert imports_body_cap, f"{path.relative_to(ROOT)} does not import BodyCap from argus_cortex.server"
+        installs_body_cap = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_middleware"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "BodyCap"
+            for node in ast.walk(tree)
+        )
+        assert installs_body_cap, f"{path.relative_to(ROOT)} does not install BodyCap middleware"
+        local_caps = [
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef) and (node.name.endswith("BodyCap") or node.name == "_BodyOverCap")
+        ]
+        assert not local_caps, f"{path.relative_to(ROOT)} defines local body-cap class(es): {local_caps}"
+
+
+# What the engines take from argus-cortex, each of which was once a copy in two or more of them (#401).
+_CORTEX_HELPERS = frozenset(
+    {
+        "api_token",
+        "bearer_consumer",
+        "check_bearer",
+        "clone_consumer",
+        "clone_insecure",
+        "clone_tokens",
+        "consent_id_from",
+        "consumer_bearer",
+        "ConsumerTokens",
+        "env_float",
+        "get_float",
+        "is_s3_not_found",
+        "loopback_only",
+        "published_on_loopback",
+        "read_member",
+        "require_caller",
+        "safetensors_metadata",
+        "slug_id",
+        "synthesis_consumer",
+        "time_stretch",
+        "TimeStretcher",
+        "UnreadyHealth",
+    }
+)
+
+
+def _own_copies(source: str) -> list[str]:
+    """The cortex helpers *source* defines for itself, at any depth, with or without a leading underscore."""
+    defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    names = (node.name for node in ast.walk(ast.parse(source)) if isinstance(node, defs))
+    return sorted(name for name in names if name.lstrip("_") in _CORTEX_HELPERS)
+
+
+def test_no_engine_defines_its_own_copy_of_a_cortex_helper() -> None:
+    for path in _http_engine_servers():
+        assert not (copies := _own_copies(path.read_text())), f"{path.relative_to(ROOT)}: {copies}"
+    assert _own_copies("class _TimeStretcher: ...\ndef f():\n    def read_member(): ...") == [
+        "_TimeStretcher",
+        "read_member",
+    ]
+    assert _own_copies("from argus_cortex.fs import slug_id\nx = slug_id('a')") == []
+
+
+def _dotted(node: ast.AST) -> str | None:
+    """``a.b.c`` as written, or None for anything but a name and its attributes."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (base := _dotted(node.value)):
+        return f"{base}.{node.attr}"
+    return None
+
+
+def _run_at_import(node: ast.AST):
+    """*node* and what is under it, less the function bodies, which don't run when the module is imported."""
+    yield node
+    children = ast.iter_child_nodes(node)
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        children = [*node.decorator_list, node.args]
+    elif isinstance(node, ast.Lambda):
+        children = [node.args]
+    for child in children:
+        yield from _run_at_import(child)
+
+
+def _settings_apply_problem(source: str) -> str | None:
+    """Why an engine breaks CLAUDE.md's rule that it applies cortex's settings at import, before it reads its own
+    configuration (the environment, cortex's settings, or a setting from its ``declared.py``). None when it doesn't."""
+    body = ast.parse(source).body
+    settings: set[str] = set()  # names for the module argus_cortex.settings
+    functions: dict[str, str] = {}  # names imported from it, each with the name it has there
+    declared: set[str] = set()  # names for declared.py, and for what is imported from it
+    for node in body:
+        if isinstance(node, ast.ImportFrom) and node.module == "argus_cortex":
+            settings |= {a.asname or a.name for a in node.names if a.name == "settings"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "argus_cortex.settings":
+            functions |= {a.asname or a.name: a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module == "declared":
+            declared |= {a.asname or a.name for a in node.names}
+        elif isinstance(node, ast.Import):
+            settings |= {a.asname or a.name for a in node.names if a.name == "argus_cortex.settings"}
+            declared |= {a.asname or a.name for a in node.names if a.name == "declared"}
+    if not (settings or functions):
+        return "does not import argus_cortex.settings at module top level"
+
+    def reads_configuration(node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute | ast.Name):
+            return (node.attr if isinstance(node, ast.Attribute) else node.id) in ("environ", "getenv")
+        if not (isinstance(node, ast.Call) and (called := _dotted(node.func))):
+            return False
+        owner, _, name = called.rpartition(".")
+        if not owner:
+            return functions.get(name, "").startswith("get")
+        # declared.API_TOKEN.get() reads through the module, so any name under a declared one counts.
+        of_declared = any(owner == known or owner.startswith(f"{known}.") for known in declared)
+        return name.startswith("get") and (owner in settings or of_declared)
+
+    applies = {f"{module}.apply" for module in settings} | {n for n, name in functions.items() if name == "apply"}
+    for stmt in body:
+        # A call inside an ``if`` or a ``try`` doesn't count: it may not run.
+        value = stmt.value if isinstance(stmt, ast.Expr | ast.Assign | ast.AnnAssign) else None
+        if isinstance(value, ast.Call) and _dotted(value.func) in applies:
+            return None
+        if any(reads_configuration(node) for node in _run_at_import(stmt)):
+            return f"reads its configuration on line {stmt.lineno}, before it calls argus_cortex.settings.apply()"
+    return "does not call argus_cortex.settings.apply() at import"
+
+
+def test_every_engine_applies_cortex_settings_at_import() -> None:
+    # CLAUDE.md: each engine calls argus_cortex.settings.apply() at import before reading its configuration.
+    for path in _http_engine_servers():
+        problem = _settings_apply_problem(path.read_text())
+        assert problem is None, f"{path.relative_to(ROOT)} {problem}"
+
+
+def test_the_settings_scan_accepts_every_way_to_name_the_module() -> None:
+    for source in (
+        "from argus_cortex import settings\nsettings.apply()",
+        "from argus_cortex import settings as suite\nsuite.apply()",
+        "import argus_cortex.settings\nargus_cortex.settings.apply()",
+        "import argus_cortex.settings as suite\nsuite.apply()",
+        "from argus_cortex.settings import apply\napply()",
+        "from argus_cortex.settings import apply as load\nload()",
+        "from argus_cortex import settings\nloaded = settings.apply()",
+        "from argus_cortex import settings\nloaded: object = settings.apply()",
+    ):
+        assert _settings_apply_problem(source) is None, source
+    assert _settings_apply_problem("import os") == "does not import argus_cortex.settings at module top level"
+    for source in (
+        "from argus_cortex import settings\nother.apply()",
+        "import argus_cortex.settings\nargus_cortex.apply()",
+        "from argus_cortex import settings\ndef main():\n    settings.apply()",
+        "from argus_cortex.settings import get_int\napply()",
+        "from argus_cortex.settings import apply\nstarted = apply",
+    ):
+        assert _settings_apply_problem(source) == "does not call argus_cortex.settings.apply() at import", source
+
+
+def test_the_settings_scan_refuses_configuration_read_before_apply() -> None:
+    head = "import os\nfrom argus_cortex import settings\nfrom declared import API_TOKEN\n"
+    for read in (
+        'PORT = os.getenv("PORT")',
+        'PORT = os.environ["PORT"]',
+        'PORT = settings.get_int("PORT", 1)',
+        "TOKEN = API_TOKEN.get()",
+        'def f(port=os.getenv("PORT")): ...',
+        'class C:\n    port = os.getenv("PORT")',
+    ):
+        problem = _settings_apply_problem(f"{head}{read}\nsettings.apply()")
+        assert problem and "on line" in problem, read
+        assert _settings_apply_problem(f"{head}settings.apply()\n{read}") is None, read
+    for imported, read in (
+        ("import declared", "TOKEN = declared.API_TOKEN.get()"),
+        ("import declared", "TOKEN = declared.SETTINGS.get('API_TOKEN')"),
+        ("import declared as own", "TOKEN = own.API_TOKEN.get()"),
+        ("from argus_cortex.settings import get_int", 'PORT = get_int("PORT", 1)'),
+        ("from argus_cortex.settings import get_int as number", 'PORT = number("PORT", 1)'),
+    ):
+        problem = _settings_apply_problem(f"{head}{imported}\n{read}\nsettings.apply()")
+        assert problem and "on line 5" in problem, read
+        assert _settings_apply_problem(f"{head}{imported}\nsettings.apply()\n{read}") is None, read
+    # A function's body runs when it is called, not at import.
+    assert _settings_apply_problem(f'{head}def port():\n    return os.getenv("PORT")\nsettings.apply()') is None

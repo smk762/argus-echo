@@ -58,7 +58,7 @@ def xai(monkeypatch, tmp_path):
     monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
     monkeypatch.setattr(gs, "_voices_cache", (None, []))
-    monkeypatch.setattr(gs, "_spent_day", -1, raising=False)  # each test starts a new day's budget
+    monkeypatch.setattr(gs, "_rejected_auth", None)
     monkeypatch.setenv("XAI_API_KEY", KEY)
     yield fake
     asyncio.run(gs._close_client())
@@ -256,9 +256,19 @@ def test_media_serves_only_names_it_made(xai, client, tmp_path):
     assert served.status_code == 200 and served.headers["content-type"] == "audio/wav"
     with wave.open(io.BytesIO(served.content)) as w:
         assert w.readframes(w.getnframes()) == PCM
-    (tmp_path / "secret.txt").write_text("x")
-    for bad in ("secret.txt", "..%2Fsecret.txt", "0" * 32 + ".wav"):  # nothing but the server's own names
-        assert client.get(f"/media/{bad}").status_code == 404
+    planted = "PLANTED-SECRET"
+    (tmp_path / "secret.txt").write_text(planted)
+    # ..%2Fsecret.txt decodes to ../secret.txt, which joins to DATA_DIR/../secret.txt, not the file above.
+    escaped = tmp_path.parent / f"{tmp_path.name}-secret.txt"
+    escaped.write_text("ESCAPED-SECRET")
+    try:
+        for bad in ("secret.txt", "../secret.txt", f"../{escaped.name}", "0" * 32 + ".wav"):
+            response = client.get("/media/" + quote(bad, safe=""))
+            assert response.status_code == 404, bad
+            assert planted.encode() not in response.content
+            assert b"ESCAPED-SECRET" not in response.content
+    finally:
+        escaped.unlink(missing_ok=True)
 
 
 def test_old_and_surplus_media_is_pruned(xai, monkeypatch, tmp_path):
@@ -289,7 +299,7 @@ def test_the_engine_refuses_to_start_with_no_bound_on_stored_media(tmp_path, ttl
     )
     assert (run.returncode == 0) is starts, run.stderr
     if not starts:
-        assert "GROK_MEDIA_TTL_S and GROK_MEDIA_MAX_FILES are both 0 or less" in run.stderr
+        assert "ARGUS_ECHO_GROK_MEDIA_TTL_S and ARGUS_ECHO_GROK_MEDIA_MAX_FILES are both 0 or less" in run.stderr
 
 
 def test_without_a_key_synthesis_is_a_503_naming_the_setting_and_xai_is_not_called(xai, client, monkeypatch):
@@ -434,6 +444,72 @@ def test_a_200_with_no_audio_gives_the_daily_budget_back(xai, client, monkeypatc
     xai.routes[("POST", "/v1/tts")] = _tts_ok()
     assert client.post("/synthesise", json={"text": text}).status_code == 200
     assert client.get("/health").json()["daily_chars"]["used"] == len(text)
+
+
+async def _cut(parts=()):
+    for part in parts:
+        yield part
+    raise httpx.ReadError("xAI hung up")
+
+
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream"])
+@pytest.mark.parametrize(("parts", "used"), [((), 0), ((PCM,), 8)])
+def test_a_200_cut_before_any_audio_gives_the_daily_budget_back(xai, monkeypatch, path, parts, used):
+    # xAI's failure, not the caller's: with no audio sent it counts as a 200 with none. Audio already sent is kept.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = lambda request: httpx.Response(200, content=_cut(parts))
+    with contextlib.suppress(Exception):  # the stream aborts after its 200; /synthesise answers an error
+        TestClient(gs.app).post(path, json={"text": "abcdefgh"})
+    assert len(xai.seen) == 1
+    assert gs._spent_today() == used
+
+
+def test_a_client_that_leaves_before_any_audio_keeps_its_charge(xai, monkeypatch):
+    # xAI took the text. A refund here would let a client that always leaves spend past the day's budget.
+    monkeypatch.setattr(gs, "DAILY_CHARS", 8)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+
+    async def leave():
+        response = await gs.synthesise_stream(gs.SynthesiseRequest(text="abcdefgh"))
+
+        async def gone(_message):
+            raise OSError("client disconnected")
+
+        with contextlib.suppress(BaseException):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, gone)
+
+    asyncio.run(leave())
+    assert gs._spent_today() == 8
+
+
+def test_a_held_budget_lock_does_not_stall_the_event_loop(xai, tmp_path):
+    # Another process sharing GROK_DATA_DIR holds the lock: the charge waits for it, and /health still answers.
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    (tmp_path / "daily-chars").mkdir()
+    fd = os.open(tmp_path / "daily-chars" / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    gs.fcntl.flock(fd, gs.fcntl.LOCK_EX)
+    released = threading.Event()
+
+    def release():
+        released.set()
+        os.close(fd)
+
+    timer = threading.Timer(1.5, release)  # so a server that blocks its loop fails here instead of hanging
+
+    async def run():
+        transport = httpx.ASGITransport(app=gs.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            timer.start()
+            speaking = asyncio.create_task(c.post("/synthesise", json={"text": "hello"}))
+            await asyncio.sleep(0.2)
+            health = await c.get("/health")
+            answered_while_held = not released.is_set()
+            return health.status_code, answered_while_held, (await speaking).status_code
+
+    try:
+        assert asyncio.run(run()) == (200, True, 200)
+    finally:
+        timer.join()
 
 
 @pytest.mark.parametrize("broken", ["unopenable", "symlink", "flock"])
@@ -660,7 +736,8 @@ def test_a_zero_budget_is_no_limit(xai, client, monkeypatch):
 @pytest.mark.parametrize(
     ("status", "headers", "expected", "retry"),
     [
-        (401, {}, 502, None),
+        (401, {}, 503, None),
+        (403, {}, 502, None),
         (404, {}, 422, None),
         (400, {}, 422, None),
         (429, {"retry-after": "7"}, 503, "7"),
@@ -677,6 +754,48 @@ def test_upstream_errors_map_to_contract_answers(xai, client, status, headers, e
         assert "nope" not in r.text
 
 
+# What xAI answers for a key it doesn't know (2026-12-30): a 400, not a 401.
+BAD_KEY = {"code": "Client specified an invalid argument", "error": "Incorrect API key provided. You can obtain ..."}
+
+
+@pytest.mark.parametrize("answer", [(400, BAD_KEY), (401, {"error": "nope"})])
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream", "/speakers", "/clone-voice"])
+def test_a_rejected_key_is_the_operators_503_and_degrades_health(xai, client, monkeypatch, path, answer):
+    status, body = answer
+    for route in (("POST", "/v1/tts"), ("GET", "/v1/tts/voices"), ("POST", "/v1/custom-voices")):
+        xai.routes[route] = httpx.Response(status, json=body)
+    if path == "/speakers":
+        r = client.get(path)
+    elif path == "/clone-voice":
+        r = client.post(path, data={"companion_id": "n"}, files={"audio": ("a.wav", b"RIFF", "audio/wav")})
+    else:
+        r = client.post(path, json={"text": "hi"})
+    assert r.status_code == 503 and "XAI_API_KEY" in r.json()["error"]
+    health = client.get("/health")
+    assert health.status_code == 200
+    body = health.json()
+    assert (body["status"], body["model_state"], body["error"]) == ("degraded", "error", "xAI rejected XAI_API_KEY")
+    assert KEY not in r.text + health.text
+    monkeypatch.setenv("XAI_API_KEY", "rotated-key")  # a refusal says nothing about another key
+    assert client.get("/health").json()["status"] == "ok"
+
+
+def test_a_rejected_key_that_works_again_clears_health(xai, client):
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(400, json=BAD_KEY)
+    assert client.post("/synthesise", json={"text": "hi"}).status_code == 503
+    assert client.get("/health").json()["status"] == "degraded"
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "hi"}).status_code == 200  # still sent to xAI while degraded
+    assert client.get("/health").json()["status"] == "ok"
+
+
+@pytest.mark.parametrize("error", ["bad text: 'Incorrect API key provided'", {"message": "x"}, None])
+def test_any_other_400_is_still_the_callers(xai, client, error):
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(400, json={"error": error})
+    assert client.post("/synthesise", json={"text": "hi"}).status_code == 422
+    assert client.get("/health").json()["status"] == "ok"
+
+
 def test_the_key_is_never_logged_or_returned(xai, client, capsys):
     # xAI echoing the key back in an error body is the worst case; the engine still mustn't print its own header.
     xai.routes[("POST", "/v1/tts")] = httpx.Response(401, json={"error": "invalid key"})
@@ -691,6 +810,44 @@ def test_the_key_is_never_logged_or_returned(xai, client, capsys):
     out = capsys.readouterr()
     assert logs  # the failures were logged
     assert KEY not in json.dumps(logs, default=str) + "".join(answers) + out.out + out.err
+
+
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream", "/speakers", "/clone-voice", "/clones/abcdefgh"])
+def test_the_key_never_crosses_plain_http(xai, client, monkeypatch, path):
+    def call():
+        if path == "/speakers":
+            return client.get(path)
+        if path == "/clone-voice":
+            return client.post(path, files={"audio": ("a.wav", b"clip")}, data={"companion_id": "bob"})
+        if path.startswith("/clones/"):
+            return client.delete(path)
+        return client.post(path, json={"text": "hi"})
+
+    monkeypatch.setattr(gs, "API_BASE", "http://xai-proxy:8080/v1")
+    r = call()
+    assert xai.seen == []  # nothing was sent, so neither was the key
+    if path != "/speakers":  # which falls back to the built-in list
+        assert r.status_code == 503 and "plain http to xai-proxy:8080" in r.text
+    assert KEY not in r.text
+
+
+def test_health_says_the_key_would_cross_plain_http(xai, client, monkeypatch):
+    monkeypatch.setattr(gs, "API_BASE", "http://xai-proxy:8080/v1")
+    body = client.get("/health").json()
+    assert (body["status"], body["model_state"]) == ("degraded", "error")
+    assert "plain http to xai-proxy:8080" in body["error"] and KEY not in json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    ("base", "allowed"),
+    [("http://127.0.0.1:8080/v1", ""), ("http://xai-proxy:8080/v1", "xai-proxy:8080"), ("https://xai-proxy/v1", "")],
+)
+def test_the_key_goes_to_https_loopback_or_a_listed_host(xai, client, monkeypatch, base, allowed):
+    monkeypatch.setattr(gs, "API_BASE", base)
+    monkeypatch.setenv("ARGUS_PLAIN_HTTP_KEY_HOSTS", allowed)
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise/stream", json={"text": "hi"}).status_code == 200
+    assert xai.seen[0].headers["authorization"] == f"Bearer {KEY}"
 
 
 # ── voices ──
@@ -1602,3 +1759,26 @@ def test_store_wav_refuses_path_traversal_and_unsafe_names(xai, tmp_path):
     gs._store_wav(_MEDIA_STEM, b"\x00\x00")
     assert (tmp_path / _MEDIA_STEM).is_file()
     assert not (tmp_path / f".{_MEDIA_STEM}.part").exists()
+
+
+@pytest.mark.parametrize("lengths", [[b"1000", b"1"], [b"1e9"]], ids=["duplicate", "not a number"])
+def test_an_ambiguous_content_length_closes_the_connection(lengths):
+    # The body stays unread, so on a kept-alive connection its bytes could be taken for the next request.
+    sent = []
+
+    async def app(scope, receive, send):
+        raise AssertionError("the request must not reach the app")
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/clone-voice",
+        "headers": [(b"content-length", value) for value in lengths],
+    }
+    cap = gs.BodyCap(app, path_caps=gs._BODY_CAPS, methods=("POST",), error_key="error")
+    asyncio.run(cap(scope, None, send))
+    assert sent[0]["status"] == 400
+    assert (b"connection", b"close") in sent[0]["headers"]

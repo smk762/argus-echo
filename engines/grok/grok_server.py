@@ -7,7 +7,7 @@ Synthesis and the clone routes (POST, DELETE) need a consumer's bearer token (AR
 
   POST   /synthesise          — xAI renders the utterance; stored as a WAV under GROK_DATA_DIR, served at /media/{name}
   POST   /synthesise/stream   — xAI's PCM (s16le) relayed as the contract's 24 kHz mono pcm_f32le, as it arrives
-  GET    /speakers            — xAI's built-in voices (GET /v1/tts/voices), cached GROK_VOICES_TTL_S
+  GET    /speakers            — xAI's built-in voices (GET /v1/tts/voices), cached ARGUS_ECHO_GROK_VOICES_TTL_S
   GET    /clones              — the team's custom voices (GET /v1/custom-voices), console-created ones included
   POST   /clone-voice         — POST /v1/custom-voices (one clip, at most 120 s). xAI gates it to Enterprise teams:
                                 anything else is a 403 that says to create the voice in the xAI console
@@ -24,7 +24,8 @@ xAI assigns a custom voice its own id (8 lowercase characters), so a clone's ``c
 /clone-voice answers with it, /clones lists it as both ``companion_id`` and ``voice_clone_id``, and a synthesis
 request passes it as ``voice_clone_id``. The ``companion_id`` sent to /clone-voice becomes the voice's name.
 
-The API key is sent only to GROK_API_BASE, in the Authorization header, and never logged or echoed: errors carry
+The API key is sent only to ARGUS_ECHO_GROK_API_BASE, in the Authorization header, over https (plain http only to loopback or a
+host in ARGUS_PLAIN_HTTP_KEY_HOSTS; otherwise every call to xAI is a 503 that says so), and never logged or echoed: errors carry
 xAI's status and a truncated message body, never request headers.
 
 Env vars:
@@ -35,27 +36,27 @@ Env vars:
   ARGUS_ECHO_CLONE_INSECURE — "1" opens the clone routes while no token is set; never synthesis
   ARGUS_ECHO_GROK_SYNTHESIS_INSECURE — "1" opens /synthesise and /synthesise/stream while no token
                             is set (xAI bills each call)
-  GROK_API_BASE           — default https://api.x.ai/v1
-  GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
-  GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
-  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
+  ARGUS_ECHO_GROK_API_BASE           — default https://api.x.ai/v1
+  ARGUS_ECHO_GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
+  ARGUS_ECHO_GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
+  ARGUS_ECHO_GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
                             caller) and by every process that shares GROK_DATA_DIR; past it synthesis is 429 until
                             midnight UTC (default 250000, about $3.75 a day; 0 means no limit). Stored under
                             GROK_DATA_DIR, keyed by the UTC date, so a restart does not clear it
-  GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
-  GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
-  GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
-  GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
-  GROK_QUEUE_TIMEOUT_S    — how long a request waits for a slot before 503 (default 30)
-  GROK_TEXT_NORMALIZATION — "1" asks xAI to speak numbers and abbreviations as words by default (default 0)
-  GROK_STREAM_LATENCY     — xAI's optimize_streaming_latency for /synthesise/stream, 0-2 (default 1)
-  GROK_VOICES_TTL_S       — seconds the built-in voice list is cached (default 3600)
-  GROK_MAX_CLIP_MB        — /clone-voice upload cap (default 25)
+  ARGUS_ECHO_GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
+  ARGUS_ECHO_GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
+  ARGUS_ECHO_GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
+  ARGUS_ECHO_GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
+  ARGUS_ECHO_GROK_QUEUE_TIMEOUT_S    — how long a request waits for a slot before 503 (default 30)
+  ARGUS_ECHO_GROK_TEXT_NORMALIZATION — "1" asks xAI to speak numbers and abbreviations as words by default (default 0)
+  ARGUS_ECHO_GROK_STREAM_LATENCY     — xAI's optimize_streaming_latency for /synthesise/stream, 0-2 (default 1)
+  ARGUS_ECHO_GROK_VOICES_TTL_S       — seconds the built-in voice list is cached (default 3600)
+  ARGUS_ECHO_GROK_MAX_CLIP_MB        — /clone-voice upload cap (default 25)
   ARGUS_ECHO_REQUIRE_CONSENT — "1" refuses /clone-voice without a consent_id (default off)
   GROK_DATA_DIR           — where /synthesise keeps WAVs, owners.json and consent.json (default ./grok-data)
-  GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
-  GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
-  GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit).
+  ARGUS_ECHO_GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
+  ARGUS_ECHO_GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
+  ARGUS_ECHO_GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit).
                             Not both 0: the engine then refuses to start
   ECHO_VERSION / ECHO_REVISION — the image's release and git revision (build args), reported in /health as ``image``
 """
@@ -65,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import functools
+import hmac
 import json
 import math
 import os
@@ -81,21 +83,28 @@ from typing import Any
 from urllib.parse import quote
 
 import anyio
+import declared
 import httpx
 import numpy as np
 import structlog
 from argus_cortex import settings as suite_settings
-from argus_cortex.auth import check_bearer
+from argus_cortex.auth import (
+    ConsumerCall,
+    ConsumerTokens,
+    consumer_bearer,
+    consumer_token_required,
+    published_on_loopback,
+)
+from argus_cortex.consent import consent_id_from
 from argus_cortex.fs import PathRefused, safe_join, safe_name
 from argus_cortex.limits import TooLarge, read_upload
-from argus_cortex.net import is_loopback_host
+from argus_cortex.net import PLAIN_HTTP_KEY_HOSTS_VAR, plaintext_credential_host
+from argus_cortex.server import BodyCap, api_token
 from argus_cortex.service import DependencyCheck, install_health
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT, SYNTHESIS_INSECURE
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import HTTPConnection
 
 logger = structlog.get_logger()
 
@@ -103,44 +112,28 @@ logger = structlog.get_logger()
 suite_settings.apply()
 
 
-def _env_float(name: str, default: float) -> float:
-    """The setting *name* as a finite float, read as ``suite_settings.get_int`` reads an int: *default* when it is
-    unset or blank (``GROK_TIMEOUT_S=`` in an env file), and *default* with a warning naming the variable (never the
-    value) when it is not a finite number, instead of crashing the import."""
-    raw = suite_settings.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if not math.isfinite(value):
-        logger.warning("setting_not_a_number", setting=name, default=default)
-        return default
-    return value
-
-
-API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
-DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
-MAX_CHARS = suite_settings.get_int("GROK_MAX_CHARS", 5000)
-DAILY_CHARS = max(0, suite_settings.get_int("GROK_DAILY_CHARS", 250_000))  # 0: no limit
-TIMEOUT_S = _env_float("GROK_TIMEOUT_S", 120)
-KEEPALIVE_S = _env_float("GROK_KEEPALIVE_S", 300)
-CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
-QUEUE_TIMEOUT_S = _env_float("GROK_QUEUE_TIMEOUT_S", 30)
-TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
-STREAM_LATENCY = min(2, max(0, suite_settings.get_int("GROK_STREAM_LATENCY", 1)))  # in xAI's range, 0-2
-VOICES_TTL_S = _env_float("GROK_VOICES_TTL_S", 3600)
-MAX_CLIP_BYTES = int(_env_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
+API_BASE = (declared.API_BASE.get() or "").rstrip("/")
+DEFAULT_VOICE = declared.DEFAULT_VOICE.get() or "eve"
+MAX_CHARS = suite_settings.get_int(declared.MAX_CHARS, 5000)
+DAILY_CHARS = max(0, suite_settings.get_int(declared.DAILY_CHARS, 250_000))  # 0: no limit
+TIMEOUT_S = suite_settings.get_float(declared.TIMEOUT_S, 120)
+KEEPALIVE_S = suite_settings.get_float(declared.KEEPALIVE_S, 300)
+CONCURRENCY = max(1, suite_settings.get_int(declared.CONCURRENCY, 8))
+QUEUE_TIMEOUT_S = suite_settings.get_float(declared.QUEUE_TIMEOUT_S, 30)
+TEXT_NORMALIZATION = declared.TEXT_NORMALIZATION.get() == "1"
+STREAM_LATENCY = min(2, max(0, suite_settings.get_int(declared.STREAM_LATENCY, 1)))  # in xAI's range, 0-2
+VOICES_TTL_S = suite_settings.get_float(declared.VOICES_TTL_S, 3600)
+MAX_CLIP_BYTES = int(suite_settings.get_float(declared.MAX_CLIP_MB, 25) * 1024 * 1024)
 DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"))).resolve()
-PUBLIC_URL = os.getenv("GROK_PUBLIC_URL", "http://localhost:8145").strip().rstrip("/")
-MEDIA_TTL_S = _env_float("GROK_MEDIA_TTL_S", 86400)
-MEDIA_MAX_FILES = suite_settings.get_int("GROK_MEDIA_MAX_FILES", 500)
+PUBLIC_URL = (declared.PUBLIC_URL.get() or "").rstrip("/")
+MEDIA_TTL_S = suite_settings.get_float(declared.MEDIA_TTL_S, 86400)
+MEDIA_MAX_FILES = suite_settings.get_int(declared.MEDIA_MAX_FILES, 500)
 if MEDIA_TTL_S <= 0 and MEDIA_MAX_FILES <= 0:
     # Nothing would ever delete a WAV, so any caller who may synthesise could fill the volume, and a full volume stops
     # the daily count (and with it all synthesis) too.
     raise RuntimeError(
-        "GROK_MEDIA_TTL_S and GROK_MEDIA_MAX_FILES are both 0 or less, so stored WAVs would grow until the volume fills; "
+        f"{declared.MEDIA_TTL_S.name} and {declared.MEDIA_MAX_FILES.name} are both 0 or less, so stored WAVs would grow "
+        "until the volume fills; "
         "set at least one of them above 0"
     )
 ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
@@ -149,7 +142,7 @@ ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 CAPABILITIES = ["tts"]
 SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing is resampled
 # /synthesise holds the whole reply in memory to write a WAV: bound it (int16 mono), as CONCURRENCY multiplies it.
-MAX_PCM_BYTES = int(_env_float("GROK_MAX_AUDIO_S", 1800) * SAMPLE_RATE * 2)
+MAX_PCM_BYTES = int(suite_settings.get_float(declared.MAX_AUDIO_S, 1800) * SAMPLE_RATE * 2)
 SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range, and the tts contract's
 STREAM_LATENCY_MIN, STREAM_LATENCY_MAX = 0, 2  # xAI's range: 0 best quality, 2 fastest first audio
 CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)
@@ -262,16 +255,54 @@ class StreamAborted(RuntimeError):
     """A /synthesise/stream body that ended before the utterance was complete."""
 
 
-def _api_key() -> str:
-    key = os.environ.get("XAI_API_KEY", "").strip()
-    if not key:
-        raise ApiError(503, "XAI_API_KEY is not set on this engine: it is required to call Grok Voice")
-    return key
+def _plain_http_refusal() -> str | None:
+    """Why the key may not be sent to ARGUS_ECHO_GROK_API_BASE (argus-cortex's rule: never in the clear off this machine, unless
+    the host is listed), or None when it may."""
+    if host := plaintext_credential_host(API_BASE):
+        return (
+            f"{declared.API_BASE.name} is plain http to {host}, which would send XAI_API_KEY in the clear: use https, or add the "
+            f"host to {PLAIN_HTTP_KEY_HOSTS_VAR}"
+        )
+    return None
 
 
 def _auth() -> dict[str, str]:
-    """The Authorization header, read per request so a new key needs no restart. 503 when unset."""
-    return {"Authorization": f"Bearer {_api_key()}"}
+    """The Authorization header for ARGUS_ECHO_GROK_API_BASE, read per request so a new key needs no restart. 503 when the key is
+    unset or would cross the network in the clear."""
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if not key:
+        raise ApiError(503, "XAI_API_KEY is not set on this engine: it is required to call Grok Voice")
+    if refusal := _plain_http_refusal():
+        raise ApiError(503, refusal)
+    return {"Authorization": f"Bearer {key}"}
+
+
+#: The Authorization header xAI last refused, or None. Only /health reads it: requests still go to xAI, so a key that
+#: starts working again (re-enabled in the console) clears it. A new key is a different header, so it starts clean.
+_rejected_auth: str | None = None
+
+
+def _key_was_rejected(status: int, body: bytes) -> bool:
+    """Whether xAI refused the key itself: a 401, or the 400 it answers for a key it doesn't know."""
+    if status != 400:
+        return status == 401
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError, RecursionError):
+        return False
+    # The start of the message, not anywhere in it: a 400 may quote the caller's text.
+    return isinstance(error, str) and error.lower().startswith("incorrect api key")
+
+
+def _is_rejected(auth: str) -> bool:
+    return _rejected_auth is not None and hmac.compare_digest(auth.encode(), _rejected_auth.encode())
+
+
+async def _note_accepted_key(r: httpx.Response) -> None:
+    """Forget a refusal once xAI takes the same key (a response hook on the client)."""
+    global _rejected_auth
+    if r.is_success and _is_rejected(r.request.headers.get("authorization", "")):
+        _rejected_auth = None
 
 
 _http: httpx.AsyncClient | None = None
@@ -287,7 +318,7 @@ _unstarted_closes_lock = threading.Lock()
 
 
 def _client() -> httpx.AsyncClient:
-    """The engine's one xAI client. Its pool keeps connections open for GROK_KEEPALIVE_S, so a request reuses one
+    """The engine's one xAI client. Its pool keeps connections open for ARGUS_ECHO_GROK_KEEPALIVE_S, so a request reuses one
     instead of paying for a DNS lookup and a TLS handshake. Rebuilt if the event loop or the transport changes (tests).
     The client that was just replaced is closed, or its transport dropped if that loop is already gone, so the pool
     is not left to GC. The key is not on the client: each request sends it (``_auth``), so the pool never outlives
@@ -304,6 +335,7 @@ def _client() -> httpx.AsyncClient:
             timeout=httpx.Timeout(TIMEOUT_S, connect=10),
             transport=transport,
             follow_redirects=False,  # the key must not follow a redirect to another host
+            event_hooks={"response": [_note_accepted_key]},
             limits=httpx.Limits(
                 max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY, keepalive_expiry=KEEPALIVE_S
             ),
@@ -461,10 +493,14 @@ def _upstream_message(body: bytes) -> str:
 
 def _upstream_error(r: httpx.Response, body: bytes, *, what: str) -> ApiError:
     """Map an xAI error status to the caller's answer."""
+    global _rejected_auth
     detail = _upstream_message(body)
     status = r.status_code
     logger.warning("grok_upstream_error", what=what, status=status, detail=detail)
-    if status in (401, 403) and what != "clone":
+    if _key_was_rejected(status, body):  # the operator's to fix, so never a 4xx that blames the caller
+        _rejected_auth = r.request.headers.get("authorization")
+        return ApiError(503, "xAI rejected this engine's XAI_API_KEY: its operator must set a working one")
+    if status == 403 and what != "clone":
         return ApiError(502, "upstream authentication failed")
     if status == 404:
         return ApiError(404 if what == "delete" else 422, "xAI does not know that voice")
@@ -565,15 +601,14 @@ def _error(exc: ApiError) -> JSONResponse:
 # ── Daily budget ──────────────────────────────────────────────────────────────
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
-# GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
-# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. Within a process
-# there is one event loop and no await between the check and the add, so concurrent requests can't both take the
-# last of it. Across processes the file is the count: each charge and refund reads it, checks and writes it back
-# under an exclusive lock on daily-chars/.lock, so two processes can't both act on the same total. The count is
-# written under DATA_DIR, keyed by the UTC date, so a restart cannot spend the day's budget again.
+# ARGUS_ECHO_GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
+# one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. The file is the
+# count: each charge and refund reads it, checks and writes it back under an exclusive lock on daily-chars/.lock, so
+# neither two requests nor two processes can both take the last of it. That waits for the lock and the disk, so the
+# routes run it in a thread (_budget_step), one at a time per process. The count is written under DATA_DIR, keyed by
+# the UTC date, so a restart cannot spend the day's budget again.
 # daily-chars/<YYYY-MM-DD>.json is not a media name, so /media and prune (*.wav) ignore it.
-_spent_day = -1  # days since the epoch (UTC) that _spent_chars counts; -1 means not loaded from disk
-_spent_chars = 0
+_budget_gate = asyncio.Lock()
 
 
 def _utc_date(day: int) -> str:
@@ -644,11 +679,8 @@ def _write_spent(day: int, chars: int) -> None:
 
 def _spent_today() -> int:
     """The day's count as the data directory has it now: another process sharing GROK_DATA_DIR may have added to it
-    since this one last looked, so the copy in memory is never the answer."""
-    global _spent_day, _spent_chars
-    today = int(time.time() // 86400)
-    _spent_day, _spent_chars = today, _load_spent(today)
-    return _spent_chars
+    since this one last looked, so no copy is kept in memory."""
+    return _load_spent(int(time.time() // 86400))
 
 
 @contextmanager
@@ -674,27 +706,27 @@ def _budget_unrecorded(reason: str, chars: int, exc: OSError) -> None:
     logger.warning("grok_daily_budget_persist_failed", reason=reason, chars=chars, error=type(exc).__name__)
 
 
-def _charge(chars: int) -> None:
-    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends.
+def _charge(chars: int) -> int:
+    """Count *chars* against ARGUS_ECHO_GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends. Returns the day
+    (since the epoch, UTC) it was charged to, for _refund.
 
-    The new total is stored before it is kept in memory, so a crash cannot drop a charge that was allowed through.
+    The new total is stored before this returns, so a crash cannot drop a charge that was allowed through.
     A charge that cannot take the budget's lock, or cannot be stored, is refused with a 503.
     """
-    global _spent_chars
     try:
         with _budget_locked():
-            spent = _spent_today()
+            day = int(time.time() // 86400)
+            spent = _load_spent(day)
             if DAILY_CHARS and spent + chars > DAILY_CHARS:
                 logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
                 raise ApiError(
                     429,
-                    f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
+                    f"this engine's daily budget of {DAILY_CHARS} characters ({declared.DAILY_CHARS.name}) is spent "
                     f"({spent} used, {chars} asked); it resets at midnight UTC",
                     retry_after=int(86400 - time.time() % 86400) + 1,
                 )
-            updated = spent + chars
-            _write_spent(_spent_day, updated)
-            _spent_chars = updated
+            _write_spent(day, spent + chars)
+            return day
     except OSError as exc:
         _budget_unrecorded("grok_daily_budget_unrecorded", chars, exc)
         raise ApiError(
@@ -704,14 +736,11 @@ def _charge(chars: int) -> None:
 
 def _refund(chars: int, day: int) -> None:
     """Give back a charge xAI never rendered (it refused the request, could not be reached, or sent no audio)."""
-    global _spent_chars
     try:
         with _budget_locked():
             if day != int(time.time() // 86400):
                 return  # the day it was charged to is over
-            updated = max(0, _spent_today() - chars)
-            _write_spent(day, updated)
-            _spent_chars = updated
+            _write_spent(day, max(0, _load_spent(day) - chars))
     except OSError as exc:
         # Keep the charge. Losing a refund over-counts; a missing record would let a restart spend again, and a
         # write made without the lock could undo another process's charge. A failed write leaves the previous
@@ -719,17 +748,28 @@ def _refund(chars: int, day: int) -> None:
         _budget_unrecorded("grok_daily_budget_unrefunded", chars, exc)
 
 
+async def _budget_step(step, *args):
+    """Run _charge or _refund in a thread: either can wait on another process's lock and on the disk, and on the event
+    loop that would stall every request, stream and /health. One runs at a time, so a held lock ties up one thread,
+    not the pool. Shielded: a cancelled request (a disconnect) waits for its step, so a charge that was stored is
+    known to the caller that has to give it back."""
+    with anyio.CancelScope(shield=True):
+        async with _budget_gate:
+            return await asyncio.to_thread(step, *args)
+
+
 async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     """Send POST /tts and return the open streaming response, or raise ApiError before any audio. The text is
-    charged to the day's budget first, and given back if this raises. extensions["grok_charge"] is the (chars, day)
-    taken, so a caller that reads no audio gives it back too — this returns before the body is read."""
+    charged to the day's budget first, and given back if this raises. This returns before the body is read, so
+    extensions["grok_charge"] is the (chars, day) taken: a caller gives it back when xAI's body ends or fails with no
+    audio in it. A caller whose own client left keeps the charge: xAI took the text and may bill it, and a client
+    that could undo its charge by leaving could spend past the day's budget."""
     chars = len(body["text"])
-    _charge(chars)
-    day = _spent_day
+    day = await _budget_step(_charge, chars)
     try:
         response = await _send_tts(client, body)
     except BaseException:
-        _refund(chars, day)
+        await _budget_step(_refund, chars, day)
         raise
     response.extensions["grok_charge"] = (chars, day)
     return response
@@ -788,77 +828,46 @@ _CALLER_EXEMPT = frozenset(
     }
 )
 
-# ── Caller bearer: optional on loopback, required off it ─────────────────────
-# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
-# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
-# and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
-# and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
-# required on loopback too. Read per request. The same block is in every argus-echo engine
-# (tests/test_repo_rules.py checks they match).
-_CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_caller_token_open_logged = False
+
+def _listen_host() -> str:
+    """The address this server listens on. Unset is every interface, as in the image."""
+    return os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
 
 
-def _caller_token() -> str:
-    return (API_TOKEN.get() or "").strip()
+# ── Clone routes: named consumer tokens (argus-cortex's consumer_bearer) ─────
+# The routes that create, export, replace or delete a stored voice need the bearer token of a consumer named in
+# ARGUS_ECHO_CLONE_TOKENS (`argus-mask:<hex>,agent-composer:<hex>`). The consumer's name is logged on every call and
+# recorded as the clone's `owner` on create and import. With no token configured they are closed (503), unless
+# ARGUS_ECHO_CLONE_INSECURE opens them for local development on a loopback bind.
 
 
-def _caller_bind_is_loopback() -> bool:
-    # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
-    # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
-    # server with no published bind uses UVICORN_HOST (unset counts as every interface).
-    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
-    if published:
-        return is_loopback_host(published)
-    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
-    return is_loopback_host(listen)
+def _log_skipped_token(variable: str, entry: int, reason: str) -> None:
+    logger.warning("clone_token_entry_skipped", variable=variable, entry=entry, reason=reason)
 
 
-def _caller_token_required() -> bool:
-    return bool(_caller_token()) or not _caller_bind_is_loopback()
+def _log_clone_call(call: ConsumerCall) -> None:
+    if call.outcome == "refused":
+        logger.warning("clone_route_refused", route=call.route)
+    elif call.outcome == "insecure":
+        logger.warning("clone_route_call", consumer=None, route=call.route, insecure=True)
+    else:
+        logger.info("clone_route_call", consumer=call.consumer, route=call.route)
 
 
-def _caller_consumer_tokens_configured() -> bool:
-    clone_tokens = globals().get("_clone_tokens")
-    bearer_consumer = globals().get("_bearer_consumer")
-    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
+_CONSUMERS = ConsumerTokens(CLONE_TOKENS, on_skipped=_log_skipped_token)
+_clone_consumer = consumer_bearer(
+    _CONSUMERS, insecure=CLONE_INSECURE, listen_host=_listen_host, on_call=_log_clone_call
+)
 
+# ── Caller bearer: optional on loopback, required off it (argus-cortex's api_token) ──
+# Every other write takes ARGUS_ECHO_API_TOKEN. Unset, those routes stay open while the port is
+# published on loopback (compose passes that address as ARGUS_PUBLISHED_BIND; the image listens on 0.0.0.0), else 503.
+_require_caller = api_token(
+    API_TOKEN,
+    open_without_token=lambda: published_on_loopback(_listen_host()),
+    exempt_paths=_CALLER_EXEMPT,
+)
 
-def _caller_matches_consumer(header: str | None) -> bool:
-    bearer_consumer = globals().get("_bearer_consumer")
-    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
-
-
-async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
-    on engines that define one) when it is required."""
-    global _caller_token_open_logged
-    if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
-        return
-    path = getattr(conn.scope.get("route"), "path", None)
-    if path in _CALLER_EXEMPT:
-        return
-    if not _caller_token_required():
-        if not _caller_token_open_logged:
-            _caller_token_open_logged = True
-            logger.info("caller_token_unset", routes="open because the bind is loopback")
-        return
-    token = _caller_token()
-    if not token and not _caller_consumer_tokens_configured():
-        raise StarletteHTTPException(
-            status_code=503,
-            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
-        )
-    header = conn.headers.get("authorization")
-    ok_api = bool(token) and check_bearer(header, token)
-    ok_consumer = _caller_matches_consumer(header)
-    if not (ok_api or ok_consumer):
-        raise StarletteHTTPException(
-            status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
-        )
-
-
-# ── end of the caller bearer ─────────────────────────────────────────────────
 
 app = FastAPI(
     title="argus-echo — Grok Voice TTS (xAI)",
@@ -876,62 +885,7 @@ _BODY_CAPS = {
     "/synthesise": lambda: 8 * MAX_CHARS + _FORM_SLACK,
     "/synthesise/stream": lambda: 8 * MAX_CHARS + _FORM_SLACK,
 }
-
-
-class _BodyOverCap(Exception):
-    pass
-
-
-class _BodyCap:
-    """Pure ASGI: 413 for a POST body over its route's cap (``_BODY_CAPS``), 400 for a malformed Content-Length."""
-
-    def __init__(self, app) -> None:
-        self.app = app
-
-    async def __call__(self, scope, receive, send) -> None:
-        cap_for = _BODY_CAPS.get(scope.get("path", "")) if scope["type"] == "http" else None
-        if cap_for is None or scope["method"] != "POST":
-            return await self.app(scope, receive, send)
-        cap = cap_for()
-        lengths = [value for name, value in scope["headers"] if name == b"content-length"]
-        if len(lengths) > 1:
-            return await JSONResponse({"error": "Duplicate Content-Length"}, 400)(scope, receive, send)
-        raw = lengths[0] if lengths else None
-        if raw is not None:
-            raw = raw.strip()
-            if not raw.isdigit():
-                return await JSONResponse({"error": "Content-Length is not a number"}, 400)(scope, receive, send)
-            if int(raw) > cap:
-                return await self._refuse(scope, receive, send, cap)
-        seen, over = 0, False
-
-        async def counted():
-            nonlocal seen, over
-            message = await receive()
-            if message["type"] == "http.request":
-                seen += len(message.get("body", b""))
-                if seen > cap:
-                    over = True
-                    raise _BodyOverCap()
-            return message
-
-        async def guarded(message):
-            if not over:
-                await send(message)
-
-        with suppress(_BodyOverCap):
-            await self.app(scope, counted, guarded)
-        if over:
-            await self._refuse(scope, receive, send, cap)
-
-    @staticmethod
-    async def _refuse(scope, receive, send, cap: int) -> None:
-        logger.warning("request_body_too_large", path=scope.get("path"), cap_bytes=cap)
-        body = {"error": f"request body is larger than {cap} bytes"}
-        await JSONResponse(body, 413, headers={"Connection": "close"})(scope, receive, send)
-
-
-app.add_middleware(_BodyCap)
+app.add_middleware(BodyCap, path_caps=_BODY_CAPS, methods=("POST",), error_key="error")
 
 
 @app.exception_handler(ApiError)
@@ -939,91 +893,9 @@ async def _api_error_handler(_request, exc: ApiError):
     return _error(exc)
 
 
-# ── Clone routes: named consumer tokens ──────────────────────────────────────
-# The routes that create, export, replace or delete a stored voice need `Authorization: Bearer <token>`, where the
-# token is one of ARGUS_ECHO_CLONE_TOKENS: comma- or space-separated `consumer:token` pairs (environment or suite file),
-# such as `argus-mask:<hex>,agent-composer:<hex>`. The matching consumer's name is logged on every call (never the
-# token) and recorded as the clone's `owner` on create and import. A consumer may hold two tokens while it rotates.
-# With no token configured the routes are closed (503) unless ARGUS_ECHO_CLONE_INSECURE=1 (1, true or yes) opens them for
-# local development on a loopback bind only (see _clone_insecure); a configured token wins over it. A wrong or missing token is 401. Read per request, so
-# rotating a token needs no restart. The same block is in every argus-echo TTS engine (tests/test_repo_rules.py
-# checks they match); it belongs in argus-cortex's auth module, which has only an anonymous bearer today.
-_CONSUMER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_CLONE_TOKEN_MIN_LEN = 16
-_clone_tokens_warned: set[str] = set()
-
-
-def _clone_insecure() -> bool:
-    # Value check, not presence: blank or anything but 1/true/yes stays closed. Like the suite's ARGUS_ADMIN_INSECURE
-    # it counts only on loopback: the server listens there (UVICORN_HOST; unset is every interface, as in the image)
-    # and ARGUS_PUBLISHED_BIND is set and loopback, so it never opens the routes in a container or on a network.
-    if (CLONE_INSECURE.get() or "").lower() not in ("1", "true", "yes"):
-        return False
-    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
-    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
-    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
-
-
-def _clone_tokens() -> list[tuple[str, str]]:
-    """The usable ``(consumer, token)`` pairs of ARGUS_ECHO_CLONE_TOKENS. An entry that isn't ``name:token`` with a
-    lower-case name and a token of at least 16 characters is skipped, as is a token already given to a consumer
-    listed earlier; each is warned about once, by its position, never its content."""
-    pairs: list[tuple[str, str]] = []
-    taken: set[str] = set()
-    entries = [e for e in re.split(r"[\s,]+", CLONE_TOKENS.get() or "") if e]
-    for number, entry in enumerate(entries, start=1):
-        name, sep, token = entry.partition(":")
-        problem = None
-        if not sep or not _CONSUMER_NAME_RE.fullmatch(name) or len(token) < _CLONE_TOKEN_MIN_LEN:
-            problem = "not consumer:token, with a lower-case name and a token of 16+ characters"
-        elif token in taken:
-            problem = "its token is already another entry's"
-        if problem:
-            if f"{number}:{problem}" not in _clone_tokens_warned:
-                _clone_tokens_warned.add(f"{number}:{problem}")
-                logger.warning("clone_token_entry_skipped", variable=CLONE_TOKENS.name, entry=number, reason=problem)
-            continue
-        taken.add(token)
-        pairs.append((name, token))
-    return pairs
-
-
-async def _clone_consumer(conn: HTTPConnection) -> str | None:
-    """The consumer calling a clone route, or None when ARGUS_ECHO_CLONE_INSECURE opened it. Refuses everyone else."""
-    route = f"{conn.scope.get('method', '')} {conn.url.path}"
-    tokens = _clone_tokens()
-    if not tokens:
-        if _clone_insecure():
-            logger.warning("clone_route_call", consumer=None, route=route, insecure=True)
-            return None
-        raise StarletteHTTPException(
-            status_code=503, detail=f"{CLONE_TOKENS.name} is not configured, so this route is closed"
-        )
-    header = conn.headers.get("authorization")
-    consumer = None
-    for name, token in tokens:  # every token is compared, so the time taken doesn't say which one matched
-        if check_bearer(header, token) and consumer is None:
-            consumer = name
-    if consumer is None:
-        logger.warning("clone_route_refused", route=route)
-        raise StarletteHTTPException(
-            status_code=401, detail="a consumer's bearer token is required", headers={"WWW-Authenticate": "Bearer"}
-        )
-    logger.info("clone_route_call", consumer=consumer, route=route)
-    return consumer
-
-
-# ── end of the clone routes' guard ───────────────────────────────────────────
-
 # ── Clone consent: optional record id, required when ARGUS_ECHO_REQUIRE_CONSENT is set
-# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that
-# record's id as the form field `consent_id` and stores it with the clone. Echo does not
-# look the record up. Default off, so existing clients keep working. ARGUS_ECHO_REQUIRE_CONSENT=1
-# (1, true or yes) refuses a clone that names none.
-
-_CONSENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_CONSENT_REQUIRED_ERROR = "clone-voice needs a consent_id while ARGUS_ECHO_REQUIRE_CONSENT is set"
-_CONSENT_ID_ERROR = "consent_id must match ^[A-Za-z0-9._:-]{1,128}$"
+# Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that record's id as the form field
+# `consent_id` and stores it with the clone. Echo does not look the record up. Off by default.
 
 
 def _require_consent() -> bool:
@@ -1032,48 +904,29 @@ def _require_consent() -> bool:
 
 def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
     """``(consent_id, error)``. ``error`` is set when the form is refused."""
-    value = (raw or "").strip()
-    if not value:
-        if _require_consent():
-            return None, _CONSENT_REQUIRED_ERROR
-        return None, None
-    if not _CONSENT_ID_RE.fullmatch(value):
-        return None, _CONSENT_ID_ERROR
-    return value, None
-
-
-# ── end of the clone consent
+    try:
+        return consent_id_from(raw, required_by=REQUIRE_CONSENT.name if _require_consent() else None), None
+    except ValueError as exc:
+        return None, str(exc)
 
 
 # ── Synthesis: the same named consumer tokens ────────────────────────────────
-# Every utterance is billed to XAI_API_KEY's team, so on this engine /synthesise and /synthesise/stream take the
-# clone routes' named consumer tokens (the block above): a consumer's ARGUS_ECHO_CLONE_TOKENS bearer, 401 without one,
-# closed (503) while none is configured. Their development opt-out is their own, ARGUS_ECHO_GROK_SYNTHESIS_INSECURE=1 (loopback
-# only, as for ARGUS_ECHO_CLONE_INSECURE): ARGUS_ECHO_CLONE_INSECURE is named for cloning and must not also open paid synthesis.
+# Every utterance is billed to XAI_API_KEY's team, so on this engine /synthesise and /synthesise/stream take a named
+# consumer's token too, and are closed (503) while none is configured. Their development opt-out is their own,
+# ARGUS_ECHO_GROK_SYNTHESIS_INSECURE: ARGUS_ECHO_CLONE_INSECURE is named for cloning and must not also open paid synthesis.
 # The GPU engines' synthesis routes stay open (docs/api.md).
 
 
-def _synthesis_insecure() -> bool:
-    # The same value and loopback checks as _clone_insecure, on synthesis's own variable.
-    if (SYNTHESIS_INSECURE.get() or "").lower() not in ("1", "true", "yes"):
-        return False
-    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
-    published = os.environ.get("ARGUS_PUBLISHED_BIND", "").strip()
-    return bool(listen and published) and is_loopback_host(listen) and is_loopback_host(published)
+def _log_synthesis_call(call: ConsumerCall) -> None:
+    if call.outcome == "insecure":
+        logger.warning("synthesis_route_call", consumer=None, route=call.route, insecure=True)
+    else:
+        _log_clone_call(call)
 
 
-async def _synthesis_consumer(conn: HTTPConnection) -> str | None:
-    """The consumer calling a synthesis route, or None when ARGUS_ECHO_GROK_SYNTHESIS_INSECURE opened it. ARGUS_ECHO_CLONE_INSECURE
-    never opens these routes."""
-    if not _clone_tokens():
-        route = f"{conn.scope.get('method', '')} {conn.url.path}"
-        if _synthesis_insecure():
-            logger.warning("synthesis_route_call", consumer=None, route=route, insecure=True)
-            return None
-        raise StarletteHTTPException(
-            status_code=503, detail=f"{CLONE_TOKENS.name} is not configured, so this route is closed"
-        )
-    return await _clone_consumer(conn)  # a token is configured: the clone routes' check, which ignores the opt-outs
+_synthesis_consumer = consumer_bearer(
+    _CONSUMERS, insecure=SYNTHESIS_INSECURE, listen_host=_listen_host, on_call=_log_synthesis_call
+)
 
 
 @app.post("/synthesise/stream", dependencies=[Depends(_synthesis_consumer)])
@@ -1102,7 +955,7 @@ async def synthesise_stream(req: SynthesiseRequest):
     async def relay() -> AsyncIterator[bytes]:
         carry = b""  # an odd byte split across chunks waits for its other half
         n_bytes = 0
-        finished = False
+        ended = False  # xAI ended the body or it broke, as opposed to our client leaving
         try:
             async for chunk in upstream.aiter_bytes():
                 data = carry + chunk
@@ -1111,17 +964,18 @@ async def synthesise_stream(req: SynthesiseRequest):
                 if cut:
                     n_bytes += cut
                     yield s16le_to_f32le(data[:cut])
-            finished = True
+            ended = True
         except httpx.HTTPError as exc:
+            ended = True
             # The 200 is sent, so the status can't change. Raising aborts the response: the connection closes without
             # the chunked body's terminator, and the client sees an incomplete response, not a clean end of truncated
             # audio (as on Miso and XTTS). Only the error's type: its text can carry the request.
             logger.warning("grok_stream_cut", error=type(exc).__name__, bytes=n_bytes)
             raise StreamAborted(f"xAI's stream failed: {type(exc).__name__}") from None
         finally:
-            # A finished 200 with no samples is the same as /synthesise's empty-audio 502: xAI rendered nothing.
-            if finished and n_bytes == 0:
-                _refund(*charged)
+            # A 200 that ended or broke with no samples is /synthesise's 502: xAI rendered nothing.
+            if ended and n_bytes == 0:
+                await _budget_step(_refund, *charged)
             logger.info("grok_streamed", voice=body["voice_id"], seconds=round(n_bytes / 2 / SAMPLE_RATE, 2))
 
     headers = {
@@ -1150,6 +1004,8 @@ async def synthesise(req: SynthesiseRequest):
                 if len(pcm) > MAX_PCM_BYTES:
                     raise ApiError(502, f"xAI returned more than {MAX_PCM_BYTES // (SAMPLE_RATE * 2)} s of audio")
         except httpx.HTTPError as exc:
+            if len(pcm) < 2:  # not one sample: as for a 200 with no audio, below
+                await _budget_step(_refund, *charged)
             raise _transport_error(exc) from None
         finally:
             await upstream.aclose()
@@ -1157,7 +1013,7 @@ async def synthesise(req: SynthesiseRequest):
         pcm = pcm[:-1]
     if not pcm:
         # 200 with no samples: xAI rendered nothing, so the characters charged before the call are given back.
-        _refund(*charged)
+        await _budget_step(_refund, *charged)
         raise ApiError(502, "xAI returned no audio")
     name = f"{uuid.uuid4().hex}.wav"
     await asyncio.to_thread(_store_wav, name, bytes(pcm))
@@ -1195,7 +1051,7 @@ def _store_wav(name: str, pcm: bytes) -> None:
 
 
 def _prune_media() -> None:
-    """Drop WAVs older than GROK_MEDIA_TTL_S, then the oldest beyond GROK_MEDIA_MAX_FILES."""
+    """Drop WAVs older than ARGUS_ECHO_GROK_MEDIA_TTL_S, then the oldest beyond ARGUS_ECHO_GROK_MEDIA_MAX_FILES."""
     files = []
     for path in DATA_DIR.glob("*.wav"):
         try:
@@ -1345,7 +1201,7 @@ def _read_owners() -> dict[str, str]:
         data = json.loads(_owners_path().read_text())
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         # Unreadable is not "no owners": failing open would let any consumer delete any voice.
         logger.error("grok_owners_unreadable", error=type(exc).__name__)
         raise ApiError(500, "the voice owner records are unreadable") from None
@@ -1392,7 +1248,7 @@ def _read_consents() -> dict[str, str]:
         data = json.loads(_consents_path().read_text())
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         logger.error("grok_consents_unreadable", error=type(exc).__name__)
         raise ApiError(500, "the voice consent records are unreadable") from None
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
@@ -1421,6 +1277,67 @@ def _write_consents(consents: dict[str, str]) -> None:
         with suppress(FileNotFoundError):
             tmp.unlink()
         raise
+
+
+async def _record_voice(voice_id: str, consumer: str | None, consent_id: str | None) -> None:
+    """Record a voice this request just made at xAI: its owner and its consent, under one hold of _owners_lock, so no
+    other request sees the one without the other. If either can't be stored the voice is deleted at xAI and what was
+    recorded for it is taken back. That delete is a network call, so it runs with the lock released."""
+    failure: Exception | None = None
+    unrecorded = "owner"
+    async with _owners_lock:
+        try:
+            owners = _read_owners() if consumer is not None else {}
+            existing = owners.get(voice_id)
+            conflict = existing is not None and existing != consumer
+            if not conflict:
+                if consumer is not None and existing is None:
+                    _write_owners({**owners, voice_id: consumer})
+                if consent_id is not None:
+                    unrecorded = "consent record"
+                    _write_consents({**_read_consents(), voice_id: consent_id})
+        except Exception as exc:  # ApiError, OSError, or unexpected read/write failure after the upload
+            failure, conflict = exc, False
+    if conflict:
+        # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they can
+        # delete it.
+        logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
+        raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
+    if failure is None:
+        return
+    logger.error("grok_voice_record_failed", voice_id=voice_id, unrecorded=unrecorded, error=type(failure).__name__)
+    removed = await _discard_voice(voice_id)
+    if removed:
+        await _forget_voice(voice_id, consumer)
+    raise ApiError(
+        500,
+        f"the voice's {unrecorded} could not be stored under GROK_DATA_DIR, so the voice was "
+        + ("deleted" if removed else f"left at xAI with no {unrecorded}: delete {voice_id!r} in the xAI console"),
+    ) from None
+
+
+async def _forget_voice(voice_id: str, consumer: str | None) -> None:
+    """Best effort: drop the records of a voice that is gone from xAI. A record left behind grants nothing, and its
+    owner's DELETE clears it."""
+    try:
+        async with _owners_lock:
+            _drop_records(voice_id, consumer)
+    except Exception as exc:
+        logger.warning("grok_voice_records_left", voice_id=voice_id, error=type(exc).__name__)
+
+
+def _drop_records(voice_id: str, consumer: str | None) -> None:
+    """Remove a deleted voice's consent, then its owner. The owner goes last because it is what lets a retry of a
+    delete that failed here finish it. The caller holds _owners_lock."""
+    consents = _read_consents()
+    if consents.pop(voice_id, None) is not None:
+        _write_consents(consents)
+    if consumer is None:
+        return  # no consumer: nothing was recorded as owned
+    owners = _read_owners()
+    if owners.get(voice_id) == consumer:
+        del owners[voice_id]
+        _write_owners(owners)
 
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
@@ -1479,51 +1396,9 @@ async def clone_voice(
     if not isinstance(voice, dict) or not voice.get("voice_id"):
         raise ApiError(502, "xAI's /custom-voices answer has no voice_id")
     item = _clone_item(voice)
-    if consumer is not None:
-        voice_id = item["companion_id"]
-        async with _owners_lock:
-            owners = _read_owners()
-            existing = owners.get(voice_id)
-            if existing is not None and existing != consumer:
-                # Not deleted at xAI: the id is recorded as the other consumer's, so it may be their voice, and they
-                # can delete it.
-                logger.warning("grok_voice_owner_conflict", voice_id=voice_id, consumer=consumer)
-                raise ApiError(409, f"voice {voice_id!r} is already owned by another consumer")
-            if existing != consumer:
-                owners[voice_id] = consumer
-                try:
-                    _write_owners(owners)
-                except OSError as exc:
-                    logger.error("grok_owner_write_failed", voice_id=voice_id, error=type(exc).__name__)
-                    removed = await _discard_voice(voice_id)
-                    raise ApiError(
-                        500,
-                        "the voice's owner could not be recorded under GROK_DATA_DIR, so the voice was "
-                        + (
-                            "deleted"
-                            if removed
-                            else f"left at xAI with no owner: delete {voice_id!r} in the xAI console"
-                        ),
-                    ) from None
+    if consumer is not None or consent_id is not None:
+        await _record_voice(item["companion_id"], consumer, consent_id)
     if consent_id is not None:
-        voice_id = item["companion_id"]
-        async with _owners_lock:
-            consents = _read_consents()
-            consents[voice_id] = consent_id
-            try:
-                _write_consents(consents)
-            except OSError as exc:
-                logger.error("grok_consent_write_failed", voice_id=voice_id, error=type(exc).__name__)
-                removed = await _discard_voice(voice_id)
-                raise ApiError(
-                    500,
-                    "the voice's consent record could not be stored under GROK_DATA_DIR, so the voice was "
-                    + (
-                        "deleted"
-                        if removed
-                        else f"left at xAI with no consent record: delete {voice_id!r} in the xAI console"
-                    ),
-                ) from None
         item = {**item, "consent_id": consent_id}
     logger.info("grok_voice_cloned", voice_id=item["companion_id"], owner=consumer)
     return JSONResponse(status_code=201, content={**item, "status": "cloned", "requested_companion_id": companion_id})
@@ -1560,31 +1435,30 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
     if not _VOICE_ID_RE.fullmatch(voice_id):
         raise ApiError(422, "voice id must match ^[A-Za-z0-9_-]{1,64}$")
     async with _owners_lock:
-        owners = _read_owners()
-        owner = owners.get(voice_id)
-        # A named consumer deletes only a voice recorded as its own. No record is not "anyone's": owners.json may
-        # be lost, or the voice made in the console, by another engine on the same key, or by a /clone-voice whose
-        # owner write and clean-up both failed. The delete at xAI cannot be undone.
-        if owner != consumer:
-            logger.warning(
-                "grok_voice_delete_refused", voice_id=voice_id, consumer=consumer, recorded_owner=owner is not None
-            )
-            raise ApiError(404, f"voice {voice_id!r} not found")
-        try:
-            # nosemgrep: request-url-outbound -- the client's base_url fixes the host; the id is one checked segment
-            r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
-        except httpx.HTTPError as exc:
-            raise _transport_error(exc) from None
-        # A 404 for a voice this consumer still owns on record is a delete already done whose owners
-        # write failed: take it as deleted so the stale record can be cleared, not orphaned for good.
-        already_gone = r.status_code == 404 and owner is not None
+        owner = _read_owners().get(voice_id)
+    # A named consumer deletes only a voice recorded as its own. No record is not "anyone's": owners.json may
+    # be lost, or the voice made in the console, by another engine on the same key, or by a /clone-voice whose
+    # owner write and clean-up both failed. The delete at xAI cannot be undone.
+    if owner != consumer:
+        logger.warning(
+            "grok_voice_delete_refused", voice_id=voice_id, consumer=consumer, recorded_owner=owner is not None
+        )
+        raise ApiError(404, f"voice {voice_id!r} not found")
+    # Not under the lock: every clone and delete waits on it, and this can take as long as xAI does. An id's owner
+    # never changes while the voice exists (a clone that would change it is a 409), so the check above still holds.
+    try:
+        # nosemgrep: request-url-outbound -- the client's base_url fixes the host; the id is one checked segment
+        r = await _client().delete(_custom_voice_path(voice_id), headers=_auth())
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
+    async with _owners_lock:
+        # A 404 for a voice that still had a record here (its owner's, or for ARGUS_ECHO_CLONE_INSECURE's caller its
+        # consent) is a delete already done whose record write failed: take it as deleted so the stale record can be
+        # cleared, not orphaned for good.
+        already_gone = r.status_code == 404 and (owner is not None or voice_id in _read_consents())
         if not (200 <= r.status_code < 300 or already_gone):  # a 204 No Content is a delete done, not an error
             raise _upstream_error(r, r.content, what="delete")
-        if owners.pop(voice_id, None) is not None:
-            _write_owners(owners)
-        consents = _read_consents()
-        if consents.pop(voice_id, None) is not None:
-            _write_consents(consents)
+        _drop_records(voice_id, consumer)
     logger.info("grok_voice_deleted", voice_id=voice_id)
     return {"status": "deleted", "companion_id": voice_id, "objects": 1}
 
@@ -1592,8 +1466,14 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
 # ── Health ────────────────────────────────────────────────────────────────────
 
 
-def _key_set() -> bool:
-    return bool(os.environ.get("XAI_API_KEY", "").strip())
+def _key_problem() -> str | None:
+    """Why this engine can't call xAI (``_auth`` would answer 503, or xAI refused this key when last used), or None."""
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if not key:
+        return "XAI_API_KEY is not set"
+    if refusal := _plain_http_refusal():
+        return refusal
+    return "xAI rejected XAI_API_KEY" if _is_rejected(f"Bearer {key}") else None
 
 
 @functools.lru_cache(maxsize=1)
@@ -1611,7 +1491,7 @@ def _runtime() -> dict:
 
 
 def _health_fields() -> dict:
-    ready = _key_set()
+    problem = _key_problem()
     body = {
         "engine": "grok",
         "languages": sorted(v for v in LANGUAGES.values() if v != "auto"),
@@ -1621,23 +1501,25 @@ def _health_fields() -> dict:
         "hosted": True,
         "api_base": API_BASE,
         "default_voice": DEFAULT_VOICE,
-        "model_state": "cpu" if ready else "error",
+        "model_state": "error" if problem else "cpu",
         "daily_chars": {"limit": DAILY_CHARS or None, "used": _spent_today()},
         # Whether /synthesise and /synthesise/stream need a consumer's bearer token right now (they are 503 while
         # this is true and no token is configured).
-        "synthesis_token_required": bool(_clone_tokens()) or not _synthesis_insecure(),
+        "synthesis_token_required": consumer_token_required(
+            _CONSUMERS, insecure=SYNTHESIS_INSECURE, listen_host=_listen_host
+        ),
         "busy": _active > 0,
         "idle_s": round(time.time() - _last_used, 1) if _last_used and not _active else None,
         "image": {"version": ECHO_VERSION, "revision": ECHO_REVISION, "runtime": _runtime()},
     }
-    if not ready:
-        body["error"] = "XAI_API_KEY is not set"
+    if problem:
+        body["error"] = problem
     return body
 
 
 async def _key_check() -> DependencyCheck:
-    ok = _key_set()
-    return DependencyCheck(ok=ok, detail=None if ok else "XAI_API_KEY is not set")
+    problem = _key_problem()
+    return DependencyCheck(ok=problem is None, detail=problem)
 
 
 install_health(
@@ -1651,5 +1533,5 @@ install_health(
     check_ttl_s=0,
 )
 
-if not _key_set():
-    logger.warning("xai_api_key_unset", hint="set XAI_API_KEY; every synthesis request answers 503 until then")
+if _startup_problem := _key_problem():
+    logger.warning("xai_api_key_unusable", hint=f"{_startup_problem}; every synthesis request answers 503 until then")

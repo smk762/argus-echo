@@ -9,15 +9,11 @@ import re
 from contextlib import redirect_stderr
 from pathlib import Path
 
+from test_repo_rules import _instructions
+
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "engines"
 WEIGHTS = ("config.json", "model.pth", "vocab.json", "speakers_xtts.pth")
-
-
-def _instructions(dockerfile: str) -> list[str]:
-    lines = [line for line in dockerfile.replace("\r\n", "\n").splitlines() if not line.lstrip().startswith("#")]
-    joined = re.sub(r"\s*\\\n\s*", " ", "\n".join(lines))
-    return [line.strip() for line in joined.splitlines() if line.strip()]
 
 
 def _bake_checks_weights(run: str) -> bool:
@@ -26,11 +22,11 @@ def _bake_checks_weights(run: str) -> bool:
     verify = run.find("verify_xtts_weights.py")
     if download < 0 or verify < 0 or verify < download:
         return False
-    invoked = re.search(r"(?:^|&&|\|\||;)\s*python\s+\S*verify_xtts_weights\.py\b", run)
+    invoked = re.search(r"&&\s*python\s+\S*verify_xtts_weights\.py\b", run)
     if not invoked:
         return False
-    after = run[invoked.end() :]
-    if "||" in after:
+    # A `||` before the verifier can skip it when the download succeeds; one after it can hide its failure.
+    if "||" in run[download:] or ";" in run[invoked.end() :]:
         return False
     return "xtts_v2.sha256" in run and "XTTS_WEIGHTS_DIR" in run
 
@@ -79,8 +75,16 @@ def test_the_weight_pin_check_requires_the_verifier_to_run_and_fail_the_build() 
         good + " || exit 0",
         good + ' || echo "warning"',
         good + " || :;",
+        good + "; echo done",
+        good + "; cat /dev/null",
     ):
         assert not _bake_checks_weights(masked), masked
+    download, verifier = good.split(" && ")
+    for skipped in (
+        f"{download} || {verifier}",
+        f"{download} || (echo retrying && {verifier})",
+    ):
+        assert not _bake_checks_weights(skipped), skipped
     before = (
         'RUN python /tmp/verify_xtts_weights.py --manifest /tmp/xtts_v2.sha256 --root "${XTTS_WEIGHTS_DIR}" '
         '&& python -c "snapshot_download(repo, revision=rev, local_dir=dir)"'

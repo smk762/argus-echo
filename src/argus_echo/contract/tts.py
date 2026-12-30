@@ -22,7 +22,8 @@ with every route and status code, is ``docs/api.md``.
   with a named consumer's token from ``ARGUS_ECHO_CLONE_TOKENS`` (401 without one; 503 while none is configured, unless
   ``ARGUS_ECHO_CLONE_INSECURE=1`` on a loopback bind); the consumer is the clone's ``owner`` in its metadata.
   ``POST /clone-voice`` also takes optional ``consent_id`` (the consent record id); it is stored with the clone.
-  ``ARGUS_ECHO_REQUIRE_CONSENT=1`` refuses a clone that names none.
+  ``POST /clones/import`` keeps the one in the archive's ``meta.json``. ``ARGUS_ECHO_REQUIRE_CONSENT=1`` refuses a
+  clone, or an imported archive, that names none.
 - ``GET /health`` is argus-cortex's :class:`~argus_cortex.gpu_wire.ResidentHealth`, plus engine fields
   (``engine``, ``model``, ``device``), the languages and request fields the engine supports (:class:`EngineSupport`,
   as ``languages`` and ``honoured_fields``), the image identity (:class:`ImageIdentity`, as ``image``) and, on engines

@@ -21,6 +21,13 @@ Records 0001 to 0007 were backfilled by an agent from `CLAUDE.md`, `INVARIANTS.m
 is **proposed** until a person reads it against its sources and accepts it; accepting one changes its `status` here
 and in its front matter. Later records are written with the change that makes the decision.
 
+**Proposed** says nobody has signed the record off, not that its decision is waiting: `dev` already works as the
+proposed records below say. So 0008 is superseded although 0011 is still proposed. The engine follows 0011, which keeps
+0008's token requirement on Grok's synthesis and changes only the development opt-out.
+
+The date is the day the decision was made. The number only names the record, so read the order of decisions from the
+dates: 0013 is a day older than 0012, because both reached `dev` as 0012 and the older one was renumbered.
+
 | ADR | Title | Status | Date |
 |---|---|---|---|
 | [0001](0001-each-engine-is-its-own-server-environment-and-image.md) | Each engine is its own server, Python environment and image; engines never import `argus_echo` | proposed | 2026-11-17 |
@@ -36,6 +43,6 @@ and in its front matter. Later records are written with the change that makes th
 | [0011](0011-groks-synthesis-has-its-own-development-opt-out.md) | Grok's synthesis has its own development opt-out, `GROK_SYNTHESIS_INSECURE` | proposed | 2026-12-17 |
 | [0012](0012-stored-clones-are-safetensors-and-no-server-unpickles.md) | Stored clones are `prompt.safetensors`, and no engine server unpickles a clone | proposed | 2026-12-24 |
 | [0013](0013-optional-caller-bearer-required-off-loopback.md) | An optional caller bearer, required when the bind is not loopback | proposed | 2026-12-23 |
-| [0014](0014-wyoming-bridges-publish-on-wyoming-bind.md) | Publish Wyoming bridges on `WYOMING_BIND`, and do not inherit the operator bearer | proposed | 2026-12-25 |
+| [0014](0014-wyoming-bridges-publish-on-wyoming-bind.md) | Publish Wyoming bridges on `WYOMING_BIND`, and do not inherit the operator bearer in compose | proposed | 2026-12-25 |
 
 `0000-template.md` is cortex's template, not a decision; its link to ADR-0001 points at cortex's record.

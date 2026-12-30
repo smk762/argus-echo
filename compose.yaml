@@ -102,7 +102,7 @@ services:
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone or import without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
@@ -146,12 +146,19 @@ services:
       <<: *s3
       S3_BUCKET_NAME: ${XTTS_S3_BUCKET:-voice-xtts}
       S3_PUBLIC_URL: ${XTTS_S3_PUBLIC_URL:-}
-      XTTS_DEVICE: ${XTTS_DEVICE:-cuda:0}
-      XTTS_PRELOAD: ${XTTS_PRELOAD:-0}
-      XTTS_KEEP_ALIVE_GPU: ${XTTS_KEEP_ALIVE_GPU:-120}
-      XTTS_KEEP_ALIVE_CPU: ${XTTS_KEEP_ALIVE_CPU:-600}
-      XTTS_CPU_FALLBACK: ${XTTS_CPU_FALLBACK:-1}
-      XTTS_OOM_RETRY_AFTER_S: ${XTTS_OOM_RETRY_AFTER_S:-30}
+      # Each setting under its new name and its old one, for an image built before the rename.
+      ARGUS_ECHO_XTTS_DEVICE: ${ARGUS_ECHO_XTTS_DEVICE:-${XTTS_DEVICE:-cuda:0}}
+      XTTS_DEVICE: ${ARGUS_ECHO_XTTS_DEVICE:-${XTTS_DEVICE:-cuda:0}}
+      ARGUS_ECHO_XTTS_PRELOAD: ${ARGUS_ECHO_XTTS_PRELOAD:-${XTTS_PRELOAD:-0}}
+      XTTS_PRELOAD: ${ARGUS_ECHO_XTTS_PRELOAD:-${XTTS_PRELOAD:-0}}
+      ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU: ${ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU:-${XTTS_KEEP_ALIVE_GPU:-120}}
+      XTTS_KEEP_ALIVE_GPU: ${ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU:-${XTTS_KEEP_ALIVE_GPU:-120}}
+      ARGUS_ECHO_XTTS_KEEP_ALIVE_CPU: ${ARGUS_ECHO_XTTS_KEEP_ALIVE_CPU:-${XTTS_KEEP_ALIVE_CPU:-600}}
+      XTTS_KEEP_ALIVE_CPU: ${ARGUS_ECHO_XTTS_KEEP_ALIVE_CPU:-${XTTS_KEEP_ALIVE_CPU:-600}}
+      ARGUS_ECHO_XTTS_CPU_FALLBACK: ${ARGUS_ECHO_XTTS_CPU_FALLBACK:-${XTTS_CPU_FALLBACK:-1}}
+      XTTS_CPU_FALLBACK: ${ARGUS_ECHO_XTTS_CPU_FALLBACK:-${XTTS_CPU_FALLBACK:-1}}
+      ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S: ${ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S:-${XTTS_OOM_RETRY_AFTER_S:-30}}
+      XTTS_OOM_RETRY_AFTER_S: ${ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S:-${XTTS_OOM_RETRY_AFTER_S:-30}}
       # Fine-tuned checkpoints POST /admin/load reads (docs/xtts.md#fine-tuned-checkpoints), mounted read-only.
       XTTS_CHECKPOINT_ROOT: /checkpoints
       ARGUS_PEER: xtts  # the argus.peer label above, which a process cannot read; /health repeats it
@@ -161,7 +168,7 @@ services:
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone or import without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
@@ -201,12 +208,19 @@ services:
       S3_BUCKET_NAME: ${QWEN_S3_BUCKET:-voice-qwen}
       S3_PUBLIC_URL: ${QWEN_S3_PUBLIC_URL:-}
       TTS_MODEL_SIZE: ${QWEN_MODEL_SIZE:-0.6b}
-      TTS_DEVICE: ${QWEN_DEVICE:-cuda:0}
-      TTS_LOAD_MODELS: ${QWEN_LOAD_MODELS:-both}
-      TTS_DEFAULT_SPEAKER: ${QWEN_DEFAULT_SPEAKER:-}
-      TTS_PRELOAD: ${QWEN_PRELOAD:-0}
-      TTS_KEEP_ALIVE_GPU: ${QWEN_KEEP_ALIVE_GPU:-120}
-      TTS_KEEP_ALIVE_CPU: ${QWEN_KEEP_ALIVE_CPU:-600}
+      # Each setting under its new name and its old one, for an image built before the rename.
+      ARGUS_ECHO_QWEN_DEVICE: ${ARGUS_ECHO_QWEN_DEVICE:-${QWEN_DEVICE:-cuda:0}}
+      TTS_DEVICE: ${ARGUS_ECHO_QWEN_DEVICE:-${QWEN_DEVICE:-cuda:0}}
+      ARGUS_ECHO_QWEN_LOAD_MODELS: ${ARGUS_ECHO_QWEN_LOAD_MODELS:-${QWEN_LOAD_MODELS:-both}}
+      TTS_LOAD_MODELS: ${ARGUS_ECHO_QWEN_LOAD_MODELS:-${QWEN_LOAD_MODELS:-both}}
+      ARGUS_ECHO_QWEN_DEFAULT_SPEAKER: ${ARGUS_ECHO_QWEN_DEFAULT_SPEAKER:-${QWEN_DEFAULT_SPEAKER:-}}
+      TTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_QWEN_DEFAULT_SPEAKER:-${QWEN_DEFAULT_SPEAKER:-}}
+      ARGUS_ECHO_QWEN_PRELOAD: ${ARGUS_ECHO_QWEN_PRELOAD:-${QWEN_PRELOAD:-0}}
+      TTS_PRELOAD: ${ARGUS_ECHO_QWEN_PRELOAD:-${QWEN_PRELOAD:-0}}
+      ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU: ${ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU:-${QWEN_KEEP_ALIVE_GPU:-120}}
+      TTS_KEEP_ALIVE_GPU: ${ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU:-${QWEN_KEEP_ALIVE_GPU:-120}}
+      ARGUS_ECHO_QWEN_KEEP_ALIVE_CPU: ${ARGUS_ECHO_QWEN_KEEP_ALIVE_CPU:-${QWEN_KEEP_ALIVE_CPU:-600}}
+      TTS_KEEP_ALIVE_CPU: ${ARGUS_ECHO_QWEN_KEEP_ALIVE_CPU:-${QWEN_KEEP_ALIVE_CPU:-600}}
       # Fine-tuned checkpoints POST /admin/load reads (docs/qwen.md#fine-tuned-checkpoints), mounted read-only
       # from QWEN_CHECKPOINT_ROOT.
       TTS_CHECKPOINT_ROOT: /checkpoints
@@ -217,7 +231,7 @@ services:
       ARGUS_ADMIN_TOKEN:  # required here: the ARGUS_ADMIN_INSECURE opt-out never applies in a container
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for the clone routes (docs/api.md#security); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone or import without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
@@ -252,24 +266,40 @@ services:
     ports:
       - "${ECHO_BIND:-127.0.0.1}:${WHISPER_PORT:-8144}:8031"
     environment:
-      STT_DEVICE: ${WHISPER_DEVICE:-cuda}
-      STT_PRELOAD: ${WHISPER_PRELOAD:-0}
-      STT_KEEP_ALIVE_GPU: ${WHISPER_KEEP_ALIVE_GPU:-300}
-      STT_KEEP_ALIVE_CPU: ${WHISPER_KEEP_ALIVE_CPU:-600}
-      STT_BEAM_SIZE: ${WHISPER_BEAM_SIZE:-5}
-      STT_MAX_UPLOAD_MB: ${WHISPER_MAX_UPLOAD_MB:-50}
-      STT_MAX_SECONDS: ${WHISPER_MAX_SECONDS:-600}
-      STT_QUEUE_TIMEOUT_S: ${WHISPER_QUEUE_TIMEOUT_S:-30}
-      STT_STREAM_MAX_SESSIONS: ${WHISPER_STREAM_MAX_SESSIONS:-4}
+      # Each setting under its new name, and again as STT_*: an image built before the rename reads only that.
+      ARGUS_ECHO_WHISPER_DEVICE: ${ARGUS_ECHO_WHISPER_DEVICE:-${WHISPER_DEVICE:-cuda}}
+      STT_DEVICE: ${ARGUS_ECHO_WHISPER_DEVICE:-${WHISPER_DEVICE:-cuda}}  # old name
+      ARGUS_ECHO_WHISPER_PRELOAD: ${ARGUS_ECHO_WHISPER_PRELOAD:-${WHISPER_PRELOAD:-0}}
+      STT_PRELOAD: ${ARGUS_ECHO_WHISPER_PRELOAD:-${WHISPER_PRELOAD:-0}}  # old name
+      ARGUS_ECHO_WHISPER_KEEP_ALIVE_GPU: ${ARGUS_ECHO_WHISPER_KEEP_ALIVE_GPU:-${WHISPER_KEEP_ALIVE_GPU:-300}}
+      STT_KEEP_ALIVE_GPU: ${ARGUS_ECHO_WHISPER_KEEP_ALIVE_GPU:-${WHISPER_KEEP_ALIVE_GPU:-300}}  # old name
+      ARGUS_ECHO_WHISPER_KEEP_ALIVE_CPU: ${ARGUS_ECHO_WHISPER_KEEP_ALIVE_CPU:-${WHISPER_KEEP_ALIVE_CPU:-600}}
+      STT_KEEP_ALIVE_CPU: ${ARGUS_ECHO_WHISPER_KEEP_ALIVE_CPU:-${WHISPER_KEEP_ALIVE_CPU:-600}}  # old name
+      ARGUS_ECHO_WHISPER_BEAM_SIZE: ${ARGUS_ECHO_WHISPER_BEAM_SIZE:-${WHISPER_BEAM_SIZE:-5}}
+      STT_BEAM_SIZE: ${ARGUS_ECHO_WHISPER_BEAM_SIZE:-${WHISPER_BEAM_SIZE:-5}}  # old name
+      ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB: ${ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB:-${WHISPER_MAX_UPLOAD_MB:-50}}
+      STT_MAX_UPLOAD_MB: ${ARGUS_ECHO_WHISPER_MAX_UPLOAD_MB:-${WHISPER_MAX_UPLOAD_MB:-50}}  # old name
+      ARGUS_ECHO_WHISPER_MAX_SECONDS: ${ARGUS_ECHO_WHISPER_MAX_SECONDS:-${WHISPER_MAX_SECONDS:-600}}
+      STT_MAX_SECONDS: ${ARGUS_ECHO_WHISPER_MAX_SECONDS:-${WHISPER_MAX_SECONDS:-600}}  # old name
+      ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S: ${ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S:-${WHISPER_QUEUE_TIMEOUT_S:-30}}
+      STT_QUEUE_TIMEOUT_S: ${ARGUS_ECHO_WHISPER_QUEUE_TIMEOUT_S:-${WHISPER_QUEUE_TIMEOUT_S:-30}}  # old name
+      ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS: ${ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS:-${WHISPER_STREAM_MAX_SESSIONS:-4}}
+      STT_STREAM_MAX_SESSIONS: ${ARGUS_ECHO_WHISPER_STREAM_MAX_SESSIONS:-${WHISPER_STREAM_MAX_SESSIONS:-4}}  # old name
       # POST /transcriptions (from a URL or base64; imported from agent-composer); docs/api.md
-      STT_VAD_FILTER: ${WHISPER_VAD_FILTER:-1}
+      ARGUS_ECHO_WHISPER_VAD_FILTER: ${ARGUS_ECHO_WHISPER_VAD_FILTER:-${WHISPER_VAD_FILTER:-1}}
+      STT_VAD_FILTER: ${ARGUS_ECHO_WHISPER_VAD_FILTER:-${WHISPER_VAD_FILTER:-1}}  # old name
       # Empty allows no private address: an audio_url must resolve to public addresses only (no loopback, LAN,
       # compose network or metadata endpoint). An entry here lets that one host through, e.g. minio:9000.
-      STT_AUDIO_URL_ALLOWED_HOSTS: ${WHISPER_AUDIO_URL_ALLOWED_HOSTS:-}
-      STT_AUDIO_URL_MAX_REDIRECTS: ${WHISPER_AUDIO_URL_MAX_REDIRECTS:-0}
-      STT_DOWNLOAD_TIMEOUT: ${WHISPER_DOWNLOAD_TIMEOUT:-30}
-      STT_INPUT_FORMATS: ${WHISPER_INPUT_FORMATS:-wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au}
-      STT_DECODE_TIMEOUT: ${WHISPER_DECODE_TIMEOUT:-120}
+      ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS: ${ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS:-${WHISPER_AUDIO_URL_ALLOWED_HOSTS:-}}
+      STT_AUDIO_URL_ALLOWED_HOSTS: ${ARGUS_ECHO_WHISPER_AUDIO_URL_ALLOWED_HOSTS:-${WHISPER_AUDIO_URL_ALLOWED_HOSTS:-}}  # old name
+      ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS: ${ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS:-${WHISPER_AUDIO_URL_MAX_REDIRECTS:-0}}
+      STT_AUDIO_URL_MAX_REDIRECTS: ${ARGUS_ECHO_WHISPER_AUDIO_URL_MAX_REDIRECTS:-${WHISPER_AUDIO_URL_MAX_REDIRECTS:-0}}  # old name
+      ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT: ${ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT:-${WHISPER_DOWNLOAD_TIMEOUT:-30}}
+      STT_DOWNLOAD_TIMEOUT: ${ARGUS_ECHO_WHISPER_DOWNLOAD_TIMEOUT:-${WHISPER_DOWNLOAD_TIMEOUT:-30}}  # old name
+      ARGUS_ECHO_WHISPER_INPUT_FORMATS: ${ARGUS_ECHO_WHISPER_INPUT_FORMATS:-${WHISPER_INPUT_FORMATS:-wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au}}
+      STT_INPUT_FORMATS: ${ARGUS_ECHO_WHISPER_INPUT_FORMATS:-${WHISPER_INPUT_FORMATS:-wav,w64,mp3,ogg,flac,webm,matroska,mp4,m4a,aac,aiff,caf,amr,au}}  # old name
+      ARGUS_ECHO_WHISPER_DECODE_TIMEOUT: ${ARGUS_ECHO_WHISPER_DECODE_TIMEOUT:-${WHISPER_DECODE_TIMEOUT:-120}}
+      STT_DECODE_TIMEOUT: ${ARGUS_ECHO_WHISPER_DECODE_TIMEOUT:-${WHISPER_DECODE_TIMEOUT:-120}}  # old name
       ARGUS_PEER: whisper  # the argus.peer label above, which a process cannot read; /health repeats it
       # Pass a host value through only when that variable is set. ${VAR:-} would define a blank
       # on every start, and "unset" would no longer be unset. An omitted host value stays unset, so
@@ -313,22 +343,32 @@ services:
       # Neither opt-out (ARGUS_ECHO_CLONE_INSECURE, ARGUS_ECHO_GROK_SYNTHESIS_INSECURE) is passed: both need a loopback bind.
       ARGUS_ECHO_CLONE_TOKENS:  # consumer:token pairs for synthesis and the clone routes (docs/grok.md); none: closed
       ECHO_CLONE_TOKENS: ${ARGUS_ECHO_CLONE_TOKENS:-${ECHO_CLONE_TOKENS:-}}  # old name
-      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses /clone-voice without consent_id (docs/api.md#security); unset: off
+      ARGUS_ECHO_REQUIRE_CONSENT:  # 1 refuses a clone without consent_id (docs/api.md#security); unset: off
       ECHO_REQUIRE_CONSENT: ${ARGUS_ECHO_REQUIRE_CONSENT:-${ECHO_REQUIRE_CONSENT:-}}  # old name
       ARGUS_ECHO_API_TOKEN:  # optional caller bearer; required when ECHO_BIND is not loopback
       ECHO_API_TOKEN: ${ARGUS_ECHO_API_TOKEN:-${ECHO_API_TOKEN:-}}  # old name
       ARGUS_PUBLISHED_BIND: ${ECHO_BIND:-127.0.0.1}  # the engine's view of where compose published the port
-      GROK_API_BASE: ${GROK_API_BASE:-https://api.x.ai/v1}
-      GROK_DEFAULT_VOICE: ${GROK_DEFAULT_VOICE:-eve}
-      GROK_MAX_CHARS: ${GROK_MAX_CHARS:-5000}
-      GROK_DAILY_CHARS: ${GROK_DAILY_CHARS:-250000}
-      GROK_CONCURRENCY: ${GROK_CONCURRENCY:-8}
-      GROK_TEXT_NORMALIZATION: ${GROK_TEXT_NORMALIZATION:-0}
-      GROK_STREAM_LATENCY: ${GROK_STREAM_LATENCY:-1}
+      ARGUS_ECHO_GROK_API_BASE: ${ARGUS_ECHO_GROK_API_BASE:-${GROK_API_BASE:-https://api.x.ai/v1}}
+      GROK_API_BASE: ${ARGUS_ECHO_GROK_API_BASE:-${GROK_API_BASE:-https://api.x.ai/v1}}  # old name
+      ARGUS_ECHO_GROK_DEFAULT_VOICE: ${ARGUS_ECHO_GROK_DEFAULT_VOICE:-${GROK_DEFAULT_VOICE:-eve}}
+      GROK_DEFAULT_VOICE: ${ARGUS_ECHO_GROK_DEFAULT_VOICE:-${GROK_DEFAULT_VOICE:-eve}}  # old name
+      ARGUS_ECHO_GROK_MAX_CHARS: ${ARGUS_ECHO_GROK_MAX_CHARS:-${GROK_MAX_CHARS:-5000}}
+      GROK_MAX_CHARS: ${ARGUS_ECHO_GROK_MAX_CHARS:-${GROK_MAX_CHARS:-5000}}  # old name
+      ARGUS_ECHO_GROK_DAILY_CHARS: ${ARGUS_ECHO_GROK_DAILY_CHARS:-${GROK_DAILY_CHARS:-250000}}
+      GROK_DAILY_CHARS: ${ARGUS_ECHO_GROK_DAILY_CHARS:-${GROK_DAILY_CHARS:-250000}}  # old name
+      ARGUS_ECHO_GROK_CONCURRENCY: ${ARGUS_ECHO_GROK_CONCURRENCY:-${GROK_CONCURRENCY:-8}}
+      GROK_CONCURRENCY: ${ARGUS_ECHO_GROK_CONCURRENCY:-${GROK_CONCURRENCY:-8}}  # old name
+      ARGUS_ECHO_GROK_TEXT_NORMALIZATION: ${ARGUS_ECHO_GROK_TEXT_NORMALIZATION:-${GROK_TEXT_NORMALIZATION:-0}}
+      GROK_TEXT_NORMALIZATION: ${ARGUS_ECHO_GROK_TEXT_NORMALIZATION:-${GROK_TEXT_NORMALIZATION:-0}}  # old name
+      ARGUS_ECHO_GROK_STREAM_LATENCY: ${ARGUS_ECHO_GROK_STREAM_LATENCY:-${GROK_STREAM_LATENCY:-1}}
+      GROK_STREAM_LATENCY: ${ARGUS_ECHO_GROK_STREAM_LATENCY:-${GROK_STREAM_LATENCY:-1}}  # old name
       # The container cannot see its published address: set the URL clients fetch /synthesise's audio from.
-      GROK_PUBLIC_URL: ${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}
-      GROK_MEDIA_TTL_S: ${GROK_MEDIA_TTL_S:-86400}
-      GROK_MEDIA_MAX_FILES: ${GROK_MEDIA_MAX_FILES:-500}
+      ARGUS_ECHO_GROK_PUBLIC_URL: ${ARGUS_ECHO_GROK_PUBLIC_URL:-${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}}
+      GROK_PUBLIC_URL: ${ARGUS_ECHO_GROK_PUBLIC_URL:-${GROK_PUBLIC_URL:-http://localhost:${GROK_PORT:-8145}}}  # old name
+      ARGUS_ECHO_GROK_MEDIA_TTL_S: ${ARGUS_ECHO_GROK_MEDIA_TTL_S:-${GROK_MEDIA_TTL_S:-86400}}
+      GROK_MEDIA_TTL_S: ${ARGUS_ECHO_GROK_MEDIA_TTL_S:-${GROK_MEDIA_TTL_S:-86400}}  # old name
+      ARGUS_ECHO_GROK_MEDIA_MAX_FILES: ${ARGUS_ECHO_GROK_MEDIA_MAX_FILES:-${GROK_MEDIA_MAX_FILES:-500}}
+      GROK_MEDIA_MAX_FILES: ${ARGUS_ECHO_GROK_MEDIA_MAX_FILES:-${GROK_MEDIA_MAX_FILES:-500}}  # old name
       ARGUS_PEER: grok  # the argus.peer label above, which a process cannot read; /health repeats it
     group_add: ["8120"]  # gid argus: reads /etc/argus/suite.env (mode 640)
     volumes:
@@ -343,6 +383,7 @@ services:
   # *_ENGINE_URL elsewhere to bridge an engine on another host. Unset, the engine's suite-wide URL is used when
   # this shell or .env sets it (ARGUS_XTTS_URL, ARGUS_MISO_URL, ARGUS_TTS_URL for Qwen, ARGUS_GROK_URL, ARGUS_WHISPER_URL), else the
   # engine in this compose project. The bridges serve Wyoming, not HTTP, so they carry no argus.peer label.
+  # Each setting is passed under its new name and its old one, for an image built before the rename.
   wyoming-xtts:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-xtts]
     build:
@@ -353,9 +394,11 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
     environment:
-      TTS_URL: ${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}
-      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}  # e.g. xtts:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_XTTS_ENGINE_URL:-${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_XTTS_ENGINE_URL:-${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_XTTS_TOKEN:-${WYOMING_XTTS_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_XTTS_TOKEN:-${WYOMING_XTTS_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_XTTS_PLAIN_HTTP_HOSTS:-${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}}  # e.g. xtts:8031; empty: https or loopback only
 
   wyoming-miso:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-miso]
@@ -367,13 +410,20 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
     environment:
-      TTS_URL: ${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}
-      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}  # e.g. miso:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_MISO_ENGINE_URL:-${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_MISO_ENGINE_URL:-${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_MISO_TOKEN:-${WYOMING_MISO_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_MISO_TOKEN:-${WYOMING_MISO_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_MISO_PLAIN_HTTP_HOSTS:-${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}}  # e.g. miso:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_NAME: miso
       WYOMING_TTS_PROGRAM_NAME: miso
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
       WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
       WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/MisoLabs/MisoTTS
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/MisoLabs/MisoTTS
+      ARGUS_ECHO_WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGE: en
 
   # Qwen renders the whole clip before sending it, so first audio arrives only when
@@ -389,19 +439,27 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
     environment:
-      TTS_URL: ${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}
-      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}  # e.g. qwen:8031; empty: https or loopback only
-      XTTS_DEFAULT_SPEAKER: ${WYOMING_QWEN_SPEAKER:-ryan}
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_QWEN_ENGINE_URL:-${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_QWEN_ENGINE_URL:-${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_QWEN_TOKEN:-${WYOMING_QWEN_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_QWEN_TOKEN:-${WYOMING_QWEN_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_QWEN_PLAIN_HTTP_HOSTS:-${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}}  # e.g. qwen:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_QWEN_SPEAKER:-${WYOMING_QWEN_SPEAKER:-ryan}}
+      XTTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_QWEN_SPEAKER:-${WYOMING_QWEN_SPEAKER:-ryan}}
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_NAME: qwen
       WYOMING_TTS_PROGRAM_NAME: qwen
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_DESC: Qwen3-TTS (built-in speakers)
       WYOMING_TTS_PROGRAM_DESC: Qwen3-TTS (built-in speakers)
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_NAME: Qwen
       WYOMING_TTS_ATTRIBUTION_NAME: Qwen
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
+      ARGUS_ECHO_WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGE: en
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
   # Wyoming has no authentication, and this bridge holds a consumer's token: whoever reaches its port can spend xAI
-  # credit through it, up to GROK_DAILY_CHARS a day. Firewall the port before widening ECHO_BIND (docs/grok.md).
+  # credit through it, up to ARGUS_ECHO_GROK_DAILY_CHARS a day. Firewall the port before widening ECHO_BIND (docs/grok.md).
   wyoming-grok:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-grok]
     build:
@@ -412,20 +470,29 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
     environment:
-      TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_GROK_ENGINE_URL:-${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_GROK_ENGINE_URL:-${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}}
       # Grok's synthesis needs a consumer's token: give the bridge one of ARGUS_ECHO_CLONE_TOKENS' (e.g. the token of a
       # `wyoming:<token>` pair). It is not sent over plain http to a host this list doesn't name. The list is the
       # bridge's own (not the host's ARGUS_PLAIN_HTTP_KEY_HOSTS, which names other services' hosts and would
       # drop this one): empty by default so plain-http transmission is an explicit opt-in (e.g. grok:8031 on an
       # isolated Compose network).
-      TTS_TOKEN: ${WYOMING_GROK_TOKEN:-}
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}
-      XTTS_DEFAULT_SPEAKER: ${WYOMING_GROK_SPEAKER:-eve}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_GROK_TOKEN:-${WYOMING_GROK_TOKEN:-}}
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_GROK_TOKEN:-${WYOMING_GROK_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_GROK_PLAIN_HTTP_HOSTS:-${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}}
+      ARGUS_ECHO_WYOMING_TTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_GROK_SPEAKER:-${WYOMING_GROK_SPEAKER:-eve}}
+      XTTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_GROK_SPEAKER:-${WYOMING_GROK_SPEAKER:-eve}}
+      ARGUS_ECHO_WYOMING_TTS_LIST_SPEAKERS: "1"
       WYOMING_TTS_LIST_SPEAKERS: "1"
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_NAME: grok
       WYOMING_TTS_PROGRAM_NAME: grok
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_DESC: Grok Voice (xAI, hosted)
       WYOMING_TTS_PROGRAM_DESC: Grok Voice (xAI, hosted)
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_NAME: xAI
       WYOMING_TTS_ATTRIBUTION_NAME: xAI
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
       WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
+      ARGUS_ECHO_WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGE: en
 
   # Wyoming ASR bridge (CPU, same image): buffers each utterance and posts it to the
@@ -441,9 +508,13 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_WHISPER_PORT:-10243}:10300"
     environment:
-      STT_URL: ${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}
-      STT_TOKEN: ${WYOMING_WHISPER_TOKEN:-}  # never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-}  # e.g. whisper:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_ASR_URL: ${ARGUS_ECHO_WYOMING_WHISPER_ENGINE_URL:-${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}}
+      STT_URL: ${ARGUS_ECHO_WYOMING_WHISPER_ENGINE_URL:-${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}}
+      ARGUS_ECHO_WYOMING_ASR_TOKEN: ${ARGUS_ECHO_WYOMING_WHISPER_TOKEN:-${WYOMING_WHISPER_TOKEN:-}}  # never falls back to ARGUS_ECHO_API_TOKEN
+      STT_TOKEN: ${ARGUS_ECHO_WYOMING_WHISPER_TOKEN:-${WYOMING_WHISPER_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-${WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-}}  # e.g. whisper:8031; empty: https or loopback only
       # Blank: the language Home Assistant sends, else detect.
-      WYOMING_ASR_LANGUAGE: ${WYOMING_WHISPER_LANGUAGE:-}
-      WYOMING_ASR_TIMEOUT: ${WYOMING_WHISPER_TIMEOUT:-120}
+      ARGUS_ECHO_WYOMING_ASR_LANGUAGE: ${ARGUS_ECHO_WYOMING_WHISPER_LANGUAGE:-${WYOMING_WHISPER_LANGUAGE:-}}
+      WYOMING_ASR_LANGUAGE: ${ARGUS_ECHO_WYOMING_WHISPER_LANGUAGE:-${WYOMING_WHISPER_LANGUAGE:-}}
+      ARGUS_ECHO_WYOMING_ASR_TIMEOUT: ${ARGUS_ECHO_WYOMING_WHISPER_TIMEOUT:-${WYOMING_WHISPER_TIMEOUT:-120}}
+      WYOMING_ASR_TIMEOUT: ${ARGUS_ECHO_WYOMING_WHISPER_TIMEOUT:-${WYOMING_WHISPER_TIMEOUT:-120}}

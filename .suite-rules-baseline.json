@@ -14,13 +14,19 @@
   "cortex-copy",
   "cortex-fs-copy",
   "cortex-private-import",
+  "cortex-read-copy",
   "cortex-util-copy",
+  "credential-plain-http",
   "data-path-join",
   "dockerfile-user-copy",
   "entrypoints-on-top",
   "handler-scans-all",
   "handrolled-health",
+  "http-middleware",
+  "inline-atomic-write",
+  "insightface-import",
   "inter-path-join",
+  "jsonl-splitlines",
   "missing-timeout",
   "model-call-bypass",
   "peer-url-fallback",
@@ -36,60 +42,6 @@
   "urllib-scheme-allowlist"
  ],
  "entries": [
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/grok/grok_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/miso/miso_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/miso/miso_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/qwen/tts_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/qwen/tts_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/whisper/stt_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/xtts/xtts_server.py",
-   "text": "if not tokens:",
-   "count": 1
-  },
-  {
-   "rule": "admin-fail-open",
-   "path": "engines/xtts/xtts_server.py",
-   "text": "return os.environ.get(\"ARGUS_ADMIN_INSECURE\", \"\").strip().lower() in (\"1\", \"true\", \"yes\")",
-   "count": 1
-  },
-  {
-   "rule": "dockerfile-user-copy",
-   "path": "tests/test_repo_rules.py",
-   "text": "assert any(\"useradd --uid 1000\" in r for r in _runs(final)), f\"{engine}: no useradd\"",
-   "count": 1
-  },
   {
    "rule": "dockerfile-user-copy",
    "path": "tests/test_repo_rules.py",
@@ -110,21 +62,9 @@
   },
   {
    "rule": "inter-path-join",
-   "path": "engines/grok/grok_server.py",
-   "text": "tmp = DATA_DIR / f\".{name}.part\"",
-   "count": 1
-  },
-  {
-   "rule": "inter-path-join",
    "path": "engines/xtts/xtts_server.py",
    "text": "if os.path.isfile(os.path.join(checkpoint_dir, name)):",
    "count": 1
-  },
-  {
-   "rule": "peer-url-fallback",
-   "path": "engines/wyoming/tts_bridge.py",
-   "text": "XTTS_URL = (os.getenv(\"TTS_URL\") or os.getenv(\"XTTS_URL\") or \"http://xtts:8031\").rstrip(\"/\")",
-   "count": 2
   }
  ]
 }

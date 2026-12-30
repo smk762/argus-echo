@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # argus-echo's Miso TTS 8B engine (same :8031 HTTP contract as the other engines).
-# compose.yaml builds this; ./run_server.sh runs the same server in a uv venv on
-# the host instead. The model is NOT baked in (it is ~33 GB F32) —
+# compose.yaml builds this. The model is NOT baked in (it is ~33 GB F32) —
 # mount an HF cache volume so first run downloads once and later runs reuse it.
 FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 

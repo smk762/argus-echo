@@ -92,6 +92,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: >-
-          uv run --no-project --python 3.13 --with "argus-cortex[yaml]>=0.23.0,<0.24"
+          uv run --no-project --python 3.13 --with "argus-cortex[yaml]>=0.28.0,<0.29"
           python -c "from argus_cortex.gpu_wire import load_tenant_manifest as load;
           m = load('gpu-tenant.yaml'); print(m.tenant, [r.name for r in m.residents])"
