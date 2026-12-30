@@ -66,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import functools
+import hmac
 import json
 import math
 import os
@@ -287,16 +288,20 @@ def _key_was_rejected(status: int, body: bytes) -> bool:
         return status == 401
     try:
         error = json.loads(body).get("error")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return False
     # The start of the message, not anywhere in it: a 400 may quote the caller's text.
     return isinstance(error, str) and error.lower().startswith("incorrect api key")
 
 
+def _is_rejected(auth: str) -> bool:
+    return _rejected_auth is not None and hmac.compare_digest(auth.encode(), _rejected_auth.encode())
+
+
 async def _note_accepted_key(r: httpx.Response) -> None:
     """Forget a refusal once xAI takes the same key (a response hook on the client)."""
     global _rejected_auth
-    if r.is_success and r.request.headers.get("authorization") == _rejected_auth:
+    if r.is_success and _is_rejected(r.request.headers.get("authorization", "")):
         _rejected_auth = None
 
 
@@ -1468,7 +1473,7 @@ def _key_problem() -> str | None:
         return "XAI_API_KEY is not set"
     if refusal := _plain_http_refusal():
         return refusal
-    return "xAI rejected XAI_API_KEY" if _rejected_auth == f"Bearer {key}" else None
+    return "xAI rejected XAI_API_KEY" if _is_rejected(f"Bearer {key}") else None
 
 
 @functools.lru_cache(maxsize=1)
