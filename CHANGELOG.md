@@ -63,6 +63,8 @@
 - **`/clones/import` refuses an archive with no valid `consent_id` (`422`) while `ARGUS_ECHO_REQUIRE_CONSENT` is set**, as
   `/clone-voice` does. It was a way around the setting. **Migration:** to restore an older backup, add `consent_id` to the
   `meta.json` in its zip.
+- Grok answers `503` when xAI rejects its API key, and `/health` is `degraded` until a key works. It answered `422`, as if
+  the request were at fault (or `502` for a `401`), and `/health` stayed `ok`.
 - Grok gives back the daily-budget characters of a request whose `200` from xAI broke before any audio arrived. A client
   that leaves early still keeps its charge.
 - Grok counts the daily budget off the event loop. A slow disk, or another process holding the budget's lock, stalled
