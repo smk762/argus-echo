@@ -56,7 +56,7 @@ XTTS on `8141`, Qwen on `8142`, Whisper (speech to text) on `8144` and Grok on `
 | `voice_clone_id` | string | `null` | A stored clone. Wins over `speaker` and, on Qwen, `voice_description`: a request with both is spoken by the clone on the `base` slot (`model: base`, `X-Echo-Model: base`) |
 | `speaker` | string | `null` | A built-in speaker from `GET /speakers` |
 | `language` | string | `"en"` | ISO code. Miso: English only; any other language is `422` (`en-US`, `en_GB` are accepted). XTTS: 17 languages. Qwen: 10 (`en`, `zh`, `ja`, `ko`, `de`, `fr`, `ru`, `pt`, `es`, `it`) |
-| `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
+| `voice_description` | string | `null` | Qwen only: describe the voice, and a built-in speaker (`speaker`, else `ARGUS_ECHO_QWEN_DEFAULT_SPEAKER`, else the first listed) is steered by it as an instruction. Needs the 1.7b CustomVoice model: on 0.6b it is `422`, since that model ignores instructions. Ignored elsewhere |
 | `instruction` | string | `null` | Qwen only: delivery instruction for a built-in speaker. Applied by the 1.7b model only; the 0.6b one ignores it. Ignored elsewhere |
 | `emotion` | string | `"neutral"` | Qwen only: a preset `instruction`, with the same 1.7b-only limit. Ignored elsewhere |
 | `speed` | number | `null` | Every engine: speaking-rate multiplier, `0.7` to `1.5` (Grok's, i.e. xAI's, range). A value outside it is clamped, not refused; unset, not positive or not finite is `1.0`. XTTS passes it to inference, Grok to xAI, and Miso and Qwen time-stretch their output after synthesis (pitch kept; Miso per streamed chunk, so speed-adjusted stream audio differs from `/synthesise` for the same seed and speed—see [Reproducibility](#reproducibility)—and Qwen per sentence). `1.0` leaves the audio untouched |
@@ -69,7 +69,7 @@ An engine ignores fields it has no use for instead of refusing them, so one requ
 exception is a `language` the engine cannot speak: Miso refuses it rather than mispronounce it.
 
 `/synthesise` stores a WAV and returns `{"audio_url", "duration", "duration_seconds", "format", "seed"}` (`seed`
-is the seed applied, or `null` when unseeded or unsupported — Grok always returns `null`). XTTS adds `device`: where it ran (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen add
+is the seed applied, or `null` when unseeded or unsupported — Grok always returns `null`). XTTS adds `device`: where it ran (`cpu` or its `ARGUS_ECHO_XTTS_DEVICE`). XTTS and Qwen add
 the weights that generated this utterance: `checkpoint` (the name loaded with `/admin/load`, or `null` for stock)
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
@@ -93,7 +93,7 @@ mark needs the whole clip ([Security](#security)); so the stream route is unmark
 watermarked. A client that treats an engine as watermarked and plays its stream gets unmarked audio. Read
 `X-Echo-Watermark` on the stream itself and label the audio yourself unless it says the audio is marked.
 
-XTTS also sends `X-XTTS-Device`: where the stream runs (`cpu` or its `XTTS_DEVICE`). XTTS and Qwen send the
+XTTS also sends `X-XTTS-Device`: where the stream runs (`cpu` or its `ARGUS_ECHO_XTTS_DEVICE`). XTTS and Qwen send the
 weights generating the stream, with the other headers, before the first byte:
 
 | Header | Engines | Value |
@@ -125,7 +125,7 @@ disconnects, XTTS stops at the next chunk and Qwen starts no further sentence (t
 
 Busy, loading and out-of-memory answers are `503`, with `Retry-After` where the engine knows a good wait. XTTS
 answers a model it cannot move onto the GPU with `503`, the reason in `error` and `Retry-After:
-$XTTS_OOM_RETRY_AFTER_S`, unless `XTTS_CPU_FALLBACK` (the default) runs the request on the CPU instead. For that
+$ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S`, unless `ARGUS_ECHO_XTTS_CPU_FALLBACK` (the default) runs the request on the CPU instead. For that
 long after a promotion runs out of memory XTTS doesn't try another: requests run on the CPU (or get the `503`)
 without moving the weights. `POST /admin/wake` still tries at once.
 
@@ -136,18 +136,18 @@ RNG and `torch.manual_seed` (the CPU generator and every CUDA device's). Every e
 process-wide RNG, so no other generation may draw from it in between. Miso generates one request at a time anyway
 (its GPU lock). XTTS and Qwen let unseeded requests generate side by side, as before; a seeded generation waits
 for those, runs alone, and holds new ones back until it ends. A seeded XTTS stream therefore blocks every other
-XTTS generation for as long as it runs. Generations wait on their own threads (`XTTS_GENERATION_THREADS`,
-`TTS_GENERATION_THREADS`, default 8), never in the pool the engine's other work shares, and a wait longer than
-`XTTS_RNG_WAIT_S` / `TTS_RNG_WAIT_S` (default 60 s; `0` waits for ever) is a `503` with `Retry-After: 5`. A
+XTTS generation for as long as it runs. Generations wait on their own threads (`ARGUS_ECHO_XTTS_GENERATION_THREADS`,
+`ARGUS_ECHO_QWEN_GENERATION_THREADS`, default 8), never in the pool the engine's other work shares, and a wait longer than
+`ARGUS_ECHO_XTTS_RNG_WAIT_S` / `ARGUS_ECHO_QWEN_RNG_WAIT_S` (default 60 s; `0` waits for ever) is a `503` with `Retry-After: 5`. A
 seeded XTTS stream waits before its `200`, so that `503` comes instead of an empty stream, and one whose client
-takes nothing for `XTTS_RNG_WAIT_S` ends early, so a stalled client can't hold the others back for longer.
+takes nothing for `ARGUS_ECHO_XTTS_RNG_WAIT_S` ends early, so a stalled client can't hold the others back for longer.
 
 Same seed means same audio only when everything else is the same too:
 
 - the text, `language`, voice (`voice_clone_id` or `speaker`; Qwen's `voice_description`, `instruction`,
   `emotion`; Miso's `temperature`, `topk`, `context`) and `speed`;
 - the weights: compare `/health` `weights` (file hashes), since `/admin/load` can change them;
-- the engine's sampling settings (`XTTS_TEMPERATURE`, `XTTS_STREAM_CHUNK_SIZE`, `TTS_MAX_NEW_TOKENS`, ...);
+- the engine's sampling settings (`ARGUS_ECHO_XTTS_TEMPERATURE`, `ARGUS_ECHO_XTTS_STREAM_CHUNK_SIZE`, `ARGUS_ECHO_QWEN_MAX_NEW_TOKENS`, ...);
 - the device: a CPU run and a GPU run draw different random numbers and compute in different precision. **XTTS can
   run a request on the CPU** (`device: "cpu"`, or the CPU fallback when the GPU has no room), so check `device` in
   the response (`X-XTTS-Device` on a stream) and compare only runs on the same one. Qwen and Miso always generate
@@ -188,7 +188,7 @@ With everything above fixed, the table says what to expect for each engine; the 
 | Engine | `/synthesise`, same seed twice | `/synthesise/stream`, same seed twice | Stream vs `/synthesise` |
 | --- | --- | --- | --- |
 | Miso | Expected identical | Expected identical | Different audio: the stream decodes incrementally and is not watermarked; `/synthesise` decodes once and watermarks |
-| XTTS-v2 | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere (one seed; the text's sentences sample in order) | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere if `XTTS_STREAM_CHUNK_SIZE` is the same: tokens sample in the same order, under one seed, for the whole stream | Different audio: `inference_stream` decodes chunk by chunk with a cross-fade and takes latents from the sampler, while `inference` runs a second GPT pass and decodes once |
+| XTTS-v2 | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere (one seed; the text's sentences sample in order) | **Measured identical** (built-in speaker and clone, setup above); expected elsewhere if `ARGUS_ECHO_XTTS_STREAM_CHUNK_SIZE` is the same: tokens sample in the same order, under one seed, for the whole stream | Different audio: `inference_stream` decodes chunk by chunk with a cross-fade and takes latents from the sampler, while `inference` runs a second GPT pass and decodes once |
 | Qwen3-TTS | **Measured identical** (0.6B, built-in speaker and clone, setup above); expected elsewhere (one seed, one generation over the whole text) | **Measured identical** (0.6B, built-in speaker and clone, setup above); expected elsewhere: sentence *i* (from 0) is generated alone with seed + *i* | Different audio for more than one sentence (each sentence is generated alone); the first sentence equals `/synthesise` of that sentence alone with the same seed |
 
 **Why "expected", not "guaranteed".** The engines run without `torch.use_deterministic_algorithms(True)` (some
@@ -325,7 +325,7 @@ Two blocks identify what is running, so a client (argus-proof's run manifest) ca
   loaded, so nothing is reported.
 
 Each engine loads its model on first use and leaves the GPU after an idle period (`MISO_KEEP_ALIVE_GPU`,
-`XTTS_KEEP_ALIVE_GPU`, `TTS_KEEP_ALIVE_GPU`). The admin routes move it on demand:
+`ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU`, `ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU`). The admin routes move it on demand:
 
 | Route | Effect |
 | --- | --- |
@@ -399,7 +399,7 @@ The name is resolved with argus-cortex's `safe_join`, and the directory is check
 
 A load waits for a load or move already in progress, frees the old weights, and loads the new ones as a task that
 a disconnecting client cannot cancel half-way. Synthesis that arrives meanwhile gets `503 Model(s) still loading`.
-XTTS loads onto the CPU (the next request promotes it, as after any load); Qwen loads straight onto `TTS_DEVICE`.
+XTTS loads onto the CPU (the next request promotes it, as after any load); Qwen loads straight onto `ARGUS_ECHO_QWEN_DEVICE`.
 
 The checkpoint stays selected until the next `/admin/load` or `/admin/unload`: the idle eviction and unload keep
 it, so the next request reloads the same weights. If that reload fails (the directory was removed or a file in it

@@ -9,13 +9,15 @@ it reads in its own ``engines/<engine>/declared.py``, and the same test holds th
 
 Echo's own variables are being renamed ``ARGUS_ECHO_<NAME>``, with the old names still read. Done so far: who may call
 an engine, clone consent (the "Access" section), Whisper's settings, whose old name is ``WHISPER_*`` here and
-``STT_*`` in the engine, and Grok's. ``MISO_*``, ``XTTS_*``, ``QWEN_*`` and ``WYOMING_*`` still have their old names.
+``STT_*`` in the engine, Grok's, XTTS's, and Qwen's, whose old name is ``QWEN_*`` here and ``TTS_*`` in the engine.
+``MISO_*`` and ``WYOMING_*`` still have their old names.
 What keeps its name for good:
 
 * third-party names (``HF_*``, ``S3_*``, ``XAI_API_KEY``, ``NVIDIA_VISIBLE_DEVICES``, ``COMPOSE_*``);
 * cortex's (``ARGUS_ADMIN_TOKEN``, ``ARGUS_GPU_*``, ``ARGUS_PLAIN_HTTP_KEY_HOSTS``);
 * what only compose reads (``ECHO_BIND``, ``WYOMING_BIND``, ``ECHO_TAG``, ``ECHO_GPU_TENANT``, the ports, ``GROK_DATA_DIR``,
-  ``ARGUS_SUITE_DIR``).
+  ``XTTS_CHECKPOINT_ROOT``, ``QWEN_CHECKPOINT_ROOT``, ``QWEN_TAG``, ``ARGUS_SUITE_DIR``), and ``QWEN_MODEL_SIZE``, which
+  names what the image was built with.
 """
 
 from __future__ import annotations
@@ -37,6 +39,14 @@ _GROK = "Grok Voice (hosted by xAI; docs/grok.md)"
 
 def _own(name: str, help: str, old: str, *, secret: bool = False) -> Setting:  # noqa: A002 - Setting's own field name
     return Setting(service_env("echo", name), help, aliases=(old,), secret=secret, section=_ACCESS)
+
+
+def _xtts(name: str, help: str, default: str) -> Setting:  # noqa: A002 - Setting's own field name
+    return Setting(service_env("echo", f"XTTS_{name}"), help, default=default, aliases=(f"XTTS_{name}",), section=_XTTS)
+
+
+def _qwen(name: str, help: str, default: str) -> Setting:  # noqa: A002 - Setting's own field name
+    return Setting(service_env("echo", f"QWEN_{name}"), help, default=default, aliases=(f"QWEN_{name}",), section=_QWEN)
 
 
 def _whisper(name: str, help: str, default: str) -> Setting:  # noqa: A002 - Setting's own field name
@@ -313,18 +323,17 @@ _MISO_SETTINGS = (
 
 # ── XTTS-v2 ──────────────────────────────────────────────────────────
 _XTTS_SETTINGS = (
-    Setting("XTTS_DEVICE", "Torch device.", default="cuda:0", section=_XTTS),
-    Setting("XTTS_PRELOAD", "1 loads the model at startup.", default="0", section=_XTTS),
-    Setting("XTTS_KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="120", section=_XTTS),
-    Setting("XTTS_KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="600", section=_XTTS),
-    Setting(
-        "XTTS_CPU_FALLBACK",
+    _xtts("DEVICE", "Torch device.", default="cuda:0"),
+    _xtts("PRELOAD", "1 loads the model at startup.", default="0"),
+    _xtts("KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="120"),
+    _xtts("KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="600"),
+    _xtts(
+        "CPU_FALLBACK",
         "No room on the GPU (CUDA OOM moving the model there): 1 runs the request on the CPU, 0 answers 503 with\n"
-        "Retry-After: XTTS_OOM_RETRY_AFTER_S.",
+        "Retry-After: ARGUS_ECHO_XTTS_OOM_RETRY_AFTER_S.",
         default="1",
-        section=_XTTS,
     ),
-    Setting("XTTS_OOM_RETRY_AFTER_S", "Seconds that Retry-After names.", default="30", section=_XTTS),
+    _xtts("OOM_RETRY_AFTER_S", "Seconds that Retry-After names.", default="30"),
     Setting(
         "XTTS_CHECKPOINT_ROOT",
         "Host directory of fine-tuned checkpoints (one coqui fine-tune directory each), mounted read-only at\n"
@@ -349,22 +358,20 @@ _QWEN_SETTINGS = (
         "the other engines. Empty: ECHO_TAG.",
         section=_QWEN,
     ),
-    Setting("QWEN_DEVICE", "Torch device.", default="cuda:0", section=_QWEN),
-    Setting(
-        "QWEN_LOAD_MODELS",
+    _qwen("DEVICE", "Torch device.", default="cuda:0"),
+    _qwen(
+        "LOAD_MODELS",
         "both, custom_voice (built-in speakers only: about half the VRAM, no cloning) or base (cloning only).",
         default="both",
-        section=_QWEN,
     ),
-    Setting(
-        "QWEN_DEFAULT_SPEAKER",
+    _qwen(
+        "DEFAULT_SPEAKER",
         "Speaker for a request that names none (e.g. vivian, ryan); empty leaves it to the request.",
         default="",
-        section=_QWEN,
     ),
-    Setting("QWEN_PRELOAD", "1 loads the model at startup.", default="0", section=_QWEN),
-    Setting("QWEN_KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="120", section=_QWEN),
-    Setting("QWEN_KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="600", section=_QWEN),
+    _qwen("PRELOAD", "1 loads the model at startup.", default="0"),
+    _qwen("KEEP_ALIVE_GPU", "Idle seconds before the model moves off the GPU.", default="120"),
+    _qwen("KEEP_ALIVE_CPU", "Idle seconds it then stays in RAM.", default="600"),
     Setting(
         "QWEN_CHECKPOINT_ROOT",
         "Host directory of fine-tuned checkpoints (one Hugging Face model directory each), mounted read-only at\n"

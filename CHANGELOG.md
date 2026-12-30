@@ -11,6 +11,15 @@
 - **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
   `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
   isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
+- XTTS's settings are named `ARGUS_ECHO_XTTS_<NAME>` and Qwen's `ARGUS_ECHO_QWEN_<NAME>` (smk762/argus-cortex#409). The
+  old names still work and log a warning: `XTTS_<NAME>`, and for Qwen `QWEN_<NAME>` in `.env` and `TTS_<NAME>` in the
+  engine's environment or the suite file. The new name wins when both are set. Compose passes both, so an older image
+  still gets its settings; a new one logs that it ignores each old one. The ports, `XTTS_MODEL`, `XTTS_WEIGHTS_DIR`,
+  `XTTS_CHECKPOINT_ROOT`, `QWEN_TAG`, `QWEN_MODEL_SIZE` / `TTS_MODEL_SIZE`, `TTS_MODEL_REVISION_*` and
+  `QWEN_CHECKPOINT_ROOT` / `TTS_CHECKPOINT_ROOT` keep their names.
+- XTTS and Qwen start with the default, and log a warning, when a number setting isn't a number; they used to stop at
+  startup. A blank setting now means the default: a blank `XTTS_PREPROCESS`, `XTTS_PREPROCESS_VAD` or
+  `XTTS_PREPROCESS_DENOISE` used to turn that step off; use `0`.
 - Grok's settings are named `ARGUS_ECHO_GROK_<NAME>` (smk762/argus-cortex#409). The old `GROK_<NAME>` still works and logs
   a warning; the new name wins when both are set. Compose passes both, so an older image still gets its settings; a new
   one logs that it ignores each `GROK_*`. `GROK_PORT` and `GROK_DATA_DIR` keep their names. A blank `GROK_API_BASE` or

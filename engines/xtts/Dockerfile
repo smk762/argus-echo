@@ -92,8 +92,6 @@ ENV ECHO_VERSION=${ECHO_VERSION} \
 
 EXPOSE 8031
 
-ENV XTTS_DEVICE=cuda:0
-
 # uvicorn takes its listen address from UVICORN_HOST, which the admin gate reads too (admin_bearer's listen_host):
 # one value, so the gate can't believe in a loopback listener the server doesn't have.
 ENV UVICORN_HOST=0.0.0.0

@@ -13,31 +13,31 @@ Loads two model variants:
 GPU memory lifecycle (three-state, like ModernBERT):
   unloaded → gpu → cpu
 
-  The first request loads with device_map set to TTS_DEVICE. Loading onto
+  The first request loads with device_map set to ARGUS_ECHO_QWEN_DEVICE. Loading onto
   CPU and then calling Module.to("cuda") leaves Accelerate dispatch hooks
   in place: weights report cuda but generation runs tens of times slower
   than real time. The CPU copy is only produced later, by .to("cpu") of a
   model that was loaded on CUDA, which stays on the fast path when promoted
-  again. After TTS_KEEP_ALIVE_GPU seconds of idle the models demote to CPU,
-  freeing VRAM for other services. After a further TTS_KEEP_ALIVE_CPU
+  again. After ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU seconds of idle the models demote to CPU,
+  freeing VRAM for other services. After a further ARGUS_ECHO_QWEN_KEEP_ALIVE_CPU
   seconds on CPU they are fully unloaded.
 
 Env vars:
   TTS_MODEL_SIZE       — "0.6b" (default) or "1.7b"
-  TTS_DEVICE           — "cuda:0" (default) or "cpu"
-  TTS_LOAD_MODELS      — "both" (default), "custom_voice", or "base"
-  TTS_PRELOAD          — "0" (default) lazy-load on first request;
+  ARGUS_ECHO_QWEN_DEVICE           — "cuda:0" (default) or "cpu"
+  ARGUS_ECHO_QWEN_LOAD_MODELS      — "both" (default), "custom_voice", or "base"
+  ARGUS_ECHO_QWEN_PRELOAD          — "0" (default) lazy-load on first request;
                           "1" to load into GPU at startup
-  TTS_KEEP_ALIVE_GPU   — seconds on GPU after last request before demoting
+  ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU   — seconds on GPU after last request before demoting
                           to CPU.  -1 = forever, 0 = immediate.  Default 120.
-  TTS_KEEP_ALIVE_CPU   — seconds on CPU after GPU eviction before full
+  ARGUS_ECHO_QWEN_KEEP_ALIVE_CPU   — seconds on CPU after GPU eviction before full
                           unload.  -1 = forever, 0 = immediate.  Default 600.
   TTS_CHECKPOINT_ROOT  — directory of fine-tuned checkpoints POST /admin/load may
                           load (unset: the route answers 503). See docs/qwen.md.
-  TTS_RNG_WAIT_S       — seconds a generation waits for the sampler while a seeded
+  ARGUS_ECHO_QWEN_RNG_WAIT_S       — seconds a generation waits for the sampler while a seeded
                           one holds it before it is answered 503 (default 60; 0
                           waits for ever)
-  TTS_GENERATION_THREADS — threads that run generations (default 8). Generations
+  ARGUS_ECHO_QWEN_GENERATION_THREADS — threads that run generations (default 8). Generations
                           wait for the sampler there, never in the pool every
                           other to_thread call shares
   ECHO_VERSION / ECHO_REVISION — the image's release and git revision (build
@@ -72,6 +72,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+import declared
 import structlog
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
@@ -120,18 +121,18 @@ def _normalise_model_size(raw_size: str) -> str:
 
 
 MODEL_SIZE = _normalise_model_size(os.getenv("TTS_MODEL_SIZE", "0.6b"))
-DEVICE = os.getenv("TTS_DEVICE", "cuda:0")
-LOAD_MODELS = os.getenv("TTS_LOAD_MODELS", "both")
+DEVICE = declared.DEVICE.get() or "cuda:0"
+LOAD_MODELS = declared.LOAD_MODELS.get() or "both"
 # Used when a request names no speaker, clone, or voice description.
 # A request `speaker` always wins.
-DEFAULT_SPEAKER = os.getenv("TTS_DEFAULT_SPEAKER", "").strip()
-PRELOAD = os.getenv("TTS_PRELOAD", "0") == "1"
-KEEP_ALIVE_GPU: float = float(os.getenv("TTS_KEEP_ALIVE_GPU", "120"))
-KEEP_ALIVE_CPU: float = float(os.getenv("TTS_KEEP_ALIVE_CPU", "600"))
+DEFAULT_SPEAKER = declared.DEFAULT_SPEAKER.get() or ""
+PRELOAD = declared.PRELOAD.get() == "1"
+KEEP_ALIVE_GPU: float = suite_settings.get_float(declared.KEEP_ALIVE_GPU, 120)
+KEEP_ALIVE_CPU: float = suite_settings.get_float(declared.KEEP_ALIVE_CPU, 600)
 # Fine-tuned checkpoints POST /admin/load may load, one directory each (see _resolve_checkpoint).
 CHECKPOINT_ROOT: str = os.getenv("TTS_CHECKPOINT_ROOT", "").strip()
-RNG_WAIT_S: float = float(os.getenv("TTS_RNG_WAIT_S", "60"))
-GENERATION_THREADS: int = max(1, int(os.getenv("TTS_GENERATION_THREADS", "8")))
+RNG_WAIT_S: float = suite_settings.get_float(declared.RNG_WAIT_S, 60)
+GENERATION_THREADS: int = max(1, suite_settings.get_int(declared.GENERATION_THREADS, 8))
 # The image's identity, baked in at build time (release.yml); None for a local build.
 ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
 ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
@@ -148,20 +149,20 @@ S3_PUBLIC_URL = os.getenv("S3_PUBLIC_URL", "").strip()
 # (max_new_tokens=4096 ≈ 340s @12Hz) with do_sample=True can occasionally fail
 # to emit EOS and run away, producing minute-long synthesis for a short clip.
 # 0 = auto-size from text length; >0 = fixed cap.
-TTS_MAX_NEW_TOKENS = int(os.getenv("TTS_MAX_NEW_TOKENS", "0"))
-TTS_MAX_NEW_TOKENS_CEILING = int(os.getenv("TTS_MAX_NEW_TOKENS_CEILING", "1024"))
+TTS_MAX_NEW_TOKENS = suite_settings.get_int(declared.MAX_NEW_TOKENS, 0)
+TTS_MAX_NEW_TOKENS_CEILING = suite_settings.get_int(declared.MAX_NEW_TOKENS_CEILING, 1024)
 
 # Upload bounds for /clone-voice and /analyze-clips (413 past either), read
 # through argus-cortex's read_upload so an oversized clip costs no more than the cap.
-MAX_CLIPS: int = int(os.getenv("TTS_MAX_CLIPS", "16"))
-CLIP_MAX_BYTES: int = int(os.getenv("TTS_CLIP_MAX_BYTES", str(16 * 1024 * 1024)))
+MAX_CLIPS: int = suite_settings.get_int(declared.MAX_CLIPS, 16)
+CLIP_MAX_BYTES: int = suite_settings.get_int(declared.CLIP_MAX_BYTES, 16 * 1024 * 1024)
 # Each clip is decoded through argus-cortex's open_audio: WAV or FLAC (sniffed from the magic bytes), 1 or 2
 # channels, 8 to 96 kHz and at most this long (400 or 413 otherwise), checked from the header before any sample is
 # decoded and with decoding stopped at the cap, so a small FLAC of hours of silence costs no more than the cap.
-CLIP_MAX_SECONDS: float = float(os.getenv("TTS_CLIP_MAX_SECONDS", "60"))
+CLIP_MAX_SECONDS: float = suite_settings.get_float(declared.CLIP_MAX_SECONDS, 60)
 CLIP_RATES = tuple(sorted({*DEFAULT_SAMPLE_RATES, 88200, 96000}))
 # /analyze-clips score (0-100) below which a clip is not recommended.
-ANALYZE_SCORE_THRESHOLD: float = float(os.getenv("TTS_ANALYZE_THRESHOLD", "60"))
+ANALYZE_SCORE_THRESHOLD: float = suite_settings.get_float(declared.ANALYZE_THRESHOLD, 60)
 
 MODEL_IDS = {
     "1.7b": {
@@ -437,7 +438,7 @@ SEED_MAX = 2**32 - 1  # numpy's legacy seed range, and every engine's contract b
 
 
 class RngBusy(Exception):
-    """A generation waited ``TTS_RNG_WAIT_S`` for the sampler while a seeded one held it: answered 503."""
+    """A generation waited ``ARGUS_ECHO_QWEN_RNG_WAIT_S`` for the sampler while a seeded one held it: answered 503."""
 
 
 class _RngGate:
@@ -620,7 +621,7 @@ def _clear_traceback_frames(exc: BaseException) -> None:
 class TTSModelManager:
     """Three-state lifecycle: unloaded → gpu → cpu.
 
-    The first load uses device_map=<TTS_DEVICE>. A later idle demotes with
+    The first load uses device_map=<ARGUS_ECHO_QWEN_DEVICE>. A later idle demotes with
     .to("cpu"); the next request moves that same module back. Do not reload
     with device_map="cpu" and then .to("cuda") — Accelerate hooks survive
     that move and generation becomes ~50× real time.
@@ -653,7 +654,8 @@ class TTSModelManager:
         self._idle = asyncio.Event()
         self._idle.set()
         # The checkpoint /admin/load selected, as (name, directory, slot), or None for the stock models. It replaces
-        # the model of its slot (base or custom_voice); the other slot loads stock per TTS_LOAD_MODELS. /admin/load
+        # the model of its slot (base or custom_voice); the other slot loads stock per
+        # ARGUS_ECHO_QWEN_LOAD_MODELS. /admin/load
         # and /admin/unload change it, and so does a load of it that fails (stock is selected again, so a broken
         # checkpoint isn't retried by every request); an idle unload keeps it, so the next load reads the same weights.
         self._checkpoint: tuple[str, Path, str] | None = None
@@ -742,8 +744,8 @@ class TTSModelManager:
                     **extra,
                 )
 
-        # Each slot loads the selected checkpoint if it is that slot's, else the stock model if TTS_LOAD_MODELS
-        # asks for it.
+        # Each slot loads the selected checkpoint if it is that slot's, else the stock model if
+        # ARGUS_ECHO_QWEN_LOAD_MODELS asks for it.
         checkpoint = self._checkpoint
         self._set_weights(None)  # until this load hashes what it read
         sources: dict[str, tuple[str, Path | None]] = {}  # slot -> (what to load, its directory if local)
@@ -1026,7 +1028,7 @@ class TTSModelManager:
 
     async def load_weights(self, checkpoint: tuple[str, Path, str] | None) -> bool:
         """``/admin/load``: replace the loaded models by *checkpoint* (``(name, directory, slot)``; None = stock),
-        loaded onto ``TTS_DEVICE`` now and hashed. False while a lease is held (busy): nothing changes.
+        loaded onto ``ARGUS_ECHO_QWEN_DEVICE`` now and hashed. False while a lease is held (busy): nothing changes.
 
         It waits for a load or move in progress, frees the old models, then loads the new ones as a shielded task
         (a cancelled caller can't strand it half-way). A load that fails frees whatever it loaded and leaves the
@@ -1582,7 +1584,7 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str, consumer: st
         base = _mgr.base_model
         if base is None:
             return JSONResponse(
-                status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"}
+                status_code=503, content={"error": "Base model not loaded (ARGUS_ECHO_QWEN_LOAD_MODELS=custom_voice)"}
             )
         try:
             clone_prompt = await _thread(_load_clone_for, req.voice_clone_id, consumer)
@@ -1612,7 +1614,7 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str, consumer: st
         if custom is None:
             return JSONResponse(
                 status_code=503,
-                content={"error": "voice_description needs the CustomVoice model (TTS_LOAD_MODELS=base)"},
+                content={"error": "voice_description needs the CustomVoice model (ARGUS_ECHO_QWEN_LOAD_MODELS=base)"},
             )
         if _instruct_ignored(custom):
             return JSONResponse(
@@ -1652,7 +1654,9 @@ async def _plan_generation(req: SynthesiseRequest, request_id: str, consumer: st
 
     custom = _mgr.custom_model
     if custom is None:
-        return JSONResponse(status_code=503, content={"error": "CustomVoice model not loaded (TTS_LOAD_MODELS=base)"})
+        return JSONResponse(
+            status_code=503, content={"error": "CustomVoice model not loaded (ARGUS_ECHO_QWEN_LOAD_MODELS=base)"}
+        )
     speaker = (req.speaker or "").strip() or DEFAULT_SPEAKER
     if not speaker:
         try:
@@ -2057,9 +2061,9 @@ async def clone_voice(
     existing clone is only overwritten when ``replace`` is true (409 otherwise), and never when another consumer
     owns it (404, whatever ``replace`` says).
     The clip is read through argus-cortex's ``read_upload``: over
-    ``TTS_CLIP_MAX_BYTES`` is a 413. It is decoded before the model is touched
+    ``ARGUS_ECHO_QWEN_CLIP_MAX_BYTES`` is a 413. It is decoded before the model is touched
     (``_decode_clip``): not WAV or FLAC, or unreadable, is a 400; longer than
-    ``TTS_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.safetensors`` and a ``meta.json``.
+    ``ARGUS_ECHO_QWEN_CLIP_MAX_SECONDS`` a 413. Writes ``prompt.safetensors`` and a ``meta.json``.
     """
     consent_id, consent_error = _consent_from_form(consent_id)
     if consent_error:
@@ -2127,7 +2131,9 @@ async def _clone_voice_leased(
     """Body of ``clone_voice``; the caller holds a ``_mgr.use()`` lease. ``clip`` is ``_decode_clip``'s
     ``(mono float32 samples, sample_rate)``."""
     if _mgr.base_model is None:
-        return JSONResponse(status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"})
+        return JSONResponse(
+            status_code=503, content={"error": "Base model not loaded (ARGUS_ECHO_QWEN_LOAD_MODELS=custom_voice)"}
+        )
 
     wav, sr = clip
     duration = len(wav) / sr
@@ -3013,7 +3019,7 @@ def _analyze_clips(blobs: list[bytes], names: list[str], base) -> dict:
 async def analyze_clips(audio: list[UploadFile] = File(...)):
     """Score candidate reference clips and rank them, best first (no clone made).
 
-    At most ``TTS_MAX_CLIPS`` clips of ``TTS_CLIP_MAX_BYTES`` each (413), read
+    At most ``ARGUS_ECHO_QWEN_MAX_CLIPS`` clips of ``ARGUS_ECHO_QWEN_CLIP_MAX_BYTES`` each (413), read
     through argus-cortex's ``read_upload``. Needs the Base model (503 without it)."""
     if _mgr.state == ModelState.LOADING:
         return JSONResponse(status_code=503, content={"error": "Models still loading"})
@@ -3036,7 +3042,7 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
         base = _mgr.base_model
         if base is None:
             return JSONResponse(
-                status_code=503, content={"error": "Base model not loaded (TTS_LOAD_MODELS=custom_voice)"}
+                status_code=503, content={"error": "Base model not loaded (ARGUS_ECHO_QWEN_LOAD_MODELS=custom_voice)"}
             )
         try:
             return await _thread(_analyze_clips, blobs, names, base)
@@ -3274,7 +3280,7 @@ def _runtime() -> dict:
 @app.post("/admin/load", dependencies=[Depends(_require_admin)])
 async def admin_load(req: LoadRequest):
     """Load a fine-tuned checkpoint from ``TTS_CHECKPOINT_ROOT`` into the slot its ``tts_model_type`` names (or the
-    stock models, for ``null``) onto ``TTS_DEVICE``, replacing what is loaded, and hash its files.
+    stock models, for ``null``) onto ``ARGUS_ECHO_QWEN_DEVICE``, replacing what is loaded, and hash its files.
 
     400 a name that escapes the root, 404 no such checkpoint, 422 not a Qwen3-TTS base/custom_voice model
     directory, 409 busy (a request holds the models; nothing changes), 503 no checkpoint root configured, 500 the
