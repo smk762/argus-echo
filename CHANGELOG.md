@@ -4,6 +4,13 @@
 
 ### Changed
 
+- argus-cortex 0.28. The engines use its `consumer_bearer`, `api_token` and `consent_id_from` in place of their own copies
+  of the clone route guard, the caller token gate and the consent check (#401). Who gets in is the same. Refusing a clone
+  with no consent id now says "a consent_id is required while ARGUS_ECHO_REQUIRE_CONSENT is set". The development
+  opt-outs also read `ARGUS_PUBLISHED_BIND` from the suite file while the server runs, not only from its environment.
+- **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
+  `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
+  isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
 - Whisper's settings are named `ARGUS_ECHO_WHISPER_<NAME>` (smk762/argus-cortex#409). The old names still work and log a
   warning: `WHISPER_<NAME>` in `.env`, `STT_<NAME>` in the engine's environment or the suite file. The new name wins when
   both are set. Compose passes both, so an older image still gets its settings; a new one logs that it ignores each

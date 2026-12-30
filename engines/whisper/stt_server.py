@@ -82,7 +82,7 @@ import numpy as np
 import structlog
 from argus_cortex import ModelState
 from argus_cortex import settings as suite_settings
-from argus_cortex.auth import admin_bearer, admin_insecure_refusal, check_bearer
+from argus_cortex.auth import admin_bearer, admin_insecure_refusal, published_on_loopback
 from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.limits import (
     DEFAULT_SAMPLE_RATES,
@@ -93,15 +93,14 @@ from argus_cortex.limits import (
     read_body,
     read_upload,
 )
-from argus_cortex.net import UrlRefused, afetch, is_loopback_host
-from argus_cortex.server import BodyCap, UnreadyHealth
+from argus_cortex.net import UrlRefused, afetch
+from argus_cortex.server import BodyCap, UnreadyHealth, api_token
 from argus_cortex.service import DependencyCheck, install_health
 from declared import API_TOKEN
 from fastapi import Depends, FastAPI, File, Form, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
-from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import HTTPConnection, Request
+from starlette.requests import Request
 
 logger = structlog.get_logger()
 
@@ -558,77 +557,21 @@ _CALLER_EXEMPT = frozenset(
     }
 )
 
-# ── Caller bearer: optional on loopback, required off it ─────────────────────
-# Non-admin writes that do not already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS take
-# `Authorization: Bearer <ARGUS_ECHO_API_TOKEN>` (argus-cortex's check_bearer). GET, HEAD and OPTIONS pass, so /health
-# and GET /clones stay reachable. With the token unset the gated routes stay open on a loopback bind (local use
-# and compose's default ECHO_BIND) and answer 503 when the published bind is not loopback. A set token is
-# required on loopback too. Read per request. The same block is in every argus-echo engine
-# (tests/test_repo_rules.py checks they match).
-_CALLER_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_caller_token_open_logged = False
+
+def _listen_host() -> str:
+    """The address this server listens on. Unset is every interface, as in the image."""
+    return os.environ.get("UVICORN_HOST", "0.0.0.0").strip()
 
 
-def _caller_token() -> str:
-    return (API_TOKEN.get() or "").strip()
+# ── Caller bearer: optional on loopback, required off it (argus-cortex's api_token) ──
+# Every other write takes ARGUS_ECHO_API_TOKEN. Unset, those routes stay open while the port is
+# published on loopback (compose passes that address as ARGUS_PUBLISHED_BIND; the image listens on 0.0.0.0), else 503.
+_require_caller = api_token(
+    API_TOKEN,
+    open_without_token=lambda: published_on_loopback(_listen_host()),
+    exempt_paths=_CALLER_EXEMPT,
+)
 
-
-def _caller_bind_is_loopback() -> bool:
-    # Compose publishes on ECHO_BIND and passes that address as ARGUS_PUBLISHED_BIND. The image listens on
-    # 0.0.0.0, so the published bind is what says whether anyone off this host can reach the port. A hand-run
-    # server with no published bind uses UVICORN_HOST (unset counts as every interface).
-    published = (suite_settings.get("ARGUS_PUBLISHED_BIND") or "").strip()
-    if published:
-        return is_loopback_host(published)
-    listen = os.environ.get("UVICORN_HOST", "0.0.0.0").strip() or "0.0.0.0"
-    return is_loopback_host(listen)
-
-
-def _caller_token_required() -> bool:
-    return bool(_caller_token()) or not _caller_bind_is_loopback()
-
-
-def _caller_consumer_tokens_configured() -> bool:
-    clone_tokens = globals().get("_clone_tokens")
-    bearer_consumer = globals().get("_bearer_consumer")
-    return bool(clone_tokens()) if callable(clone_tokens) and callable(bearer_consumer) else False
-
-
-def _caller_matches_consumer(header: str | None) -> bool:
-    bearer_consumer = globals().get("_bearer_consumer")
-    return bool(bearer_consumer(header)) if callable(bearer_consumer) else False
-
-
-async def _require_caller(conn: HTTPConnection) -> None:
-    """Hold a write that is not already authenticated to ARGUS_ECHO_API_TOKEN (or a consumer's ARGUS_ECHO_CLONE_TOKENS bearer
-    on engines that define one) when it is required."""
-    global _caller_token_open_logged
-    if conn.scope.get("type") == "http" and conn.scope.get("method") in _CALLER_READ_METHODS:
-        return
-    path = getattr(conn.scope.get("route"), "path", None)
-    if path in _CALLER_EXEMPT:
-        return
-    if not _caller_token_required():
-        if not _caller_token_open_logged:
-            _caller_token_open_logged = True
-            logger.info("caller_token_unset", routes="open because the bind is loopback")
-        return
-    token = _caller_token()
-    if not token and not _caller_consumer_tokens_configured():
-        raise StarletteHTTPException(
-            status_code=503,
-            detail=f"{API_TOKEN.name} is not configured, so this route is closed off a loopback bind",
-        )
-    header = conn.headers.get("authorization")
-    ok_api = bool(token) and check_bearer(header, token)
-    ok_consumer = _caller_matches_consumer(header)
-    if not (ok_api or ok_consumer):
-        raise StarletteHTTPException(
-            status_code=401, detail="bearer token required", headers={"WWW-Authenticate": "Bearer"}
-        )
-
-
-# ── end of the caller bearer ─────────────────────────────────────────────────
 
 app = FastAPI(
     title="argus-echo — Whisper STT", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)]
@@ -1259,10 +1202,6 @@ install_health(
 # listens on loopback (UVICORN_HOST; unset counts as every interface, which is what the image sets) and
 # ARGUS_PUBLISHED_BIND is set and loopback. It never applies in a container. A set token always wins. All of it is
 # read per request, so rotating the token needs no restart. The same rule holds on every argus-echo engine.
-def _listen_host() -> str:
-    return os.environ.get("UVICORN_HOST", "0.0.0.0")
-
-
 _require_admin = admin_bearer(listen_host=_listen_host)
 
 

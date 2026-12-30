@@ -102,7 +102,7 @@ def test_the_consumer_is_logged_and_the_token_never_is(monkeypatch, client):
 
 
 def test_malformed_and_duplicate_entries_are_skipped_without_echoing_them(monkeypatch, client):
-    monkeypatch.setattr(SERVER, "_clone_tokens_warned", set())
+    monkeypatch.setattr(SERVER._CONSUMERS, "_told", set())
     monkeypatch.setenv(
         "ECHO_CLONE_TOKENS",
         f"Upper:{MASK}x nocolon short:abc argus-mask:{MASK} copycat:{MASK}",
