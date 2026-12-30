@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Miso's settings are named `ARGUS_ECHO_MISO_<NAME>` (smk762/argus-cortex#409), the last of echo's to move. The old
+  `MISO_<NAME>` still works and logs a warning; the new name wins when both are set. Compose passes both, so an older image
+  still gets its settings; a new one logs that it ignores each old one. `off` in `ARGUS_ECHO_MISO_STT_URL` or
+  `MISO_STT_URL` still refuses to send reference clips anywhere, even while `MISO_WHISPER_URL` is set. `stt_source` in
+  `/health` names the variable that opted in, so it can now be the new name. `MISO_PORT`, `MISO_DATA_DIR`,
+  `MISO_NO_CUDA_GRAPH`, `MISO_S3_*` and `MISO_TTS_TOKENIZER*` keep their names.
+- Miso starts with the default, and logs a warning, when a number setting isn't a number; it used to stop at startup, and
+  still does for `ARGUS_ECHO_MISO_NUM_SPEAKERS`. A blank setting now means the default: a blank `MISO_PREPROCESS` or
+  `MISO_STUCK_EXIT` used to turn it off; use `0`.
+
 ## [0.6.0] - 2026-12-30
 
 **Before upgrading** (each item is explained below; coming from 0.4.0 or older, follow the 0.5.0 list first):
@@ -27,15 +39,6 @@ The old setting names still work; rename them when it suits.
 - **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
   `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
   isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
-- Miso's settings are named `ARGUS_ECHO_MISO_<NAME>` (smk762/argus-cortex#409), the last of echo's to move. The old
-  `MISO_<NAME>` still works and logs a warning; the new name wins when both are set. Compose passes both, so an older image
-  still gets its settings; a new one logs that it ignores each old one. `off` in `ARGUS_ECHO_MISO_STT_URL` or
-  `MISO_STT_URL` still refuses to send reference clips anywhere, even while `MISO_WHISPER_URL` is set. `stt_source` in
-  `/health` names the variable that opted in, so it can now be the new name. `MISO_PORT`, `MISO_DATA_DIR`,
-  `MISO_NO_CUDA_GRAPH`, `MISO_S3_*` and `MISO_TTS_TOKENIZER*` keep their names.
-- Miso starts with the default, and logs a warning, when a number setting isn't a number; it used to stop at startup, and
-  still does for `ARGUS_ECHO_MISO_NUM_SPEAKERS`. A blank setting now means the default: a blank `MISO_PREPROCESS` or
-  `MISO_STUCK_EXIT` used to turn it off; use `0`.
 - The Wyoming bridges' settings are named `ARGUS_ECHO_WYOMING_<NAME>` (smk762/argus-cortex#409). The old names still work
   and log a warning. In `.env` that is the prefix: `WYOMING_XTTS_TOKEN` is `ARGUS_ECHO_WYOMING_XTTS_TOKEN`. For a bridge
   run by hand, `TTS_URL` (or `XTTS_URL`), `TTS_TOKEN` and `XTTS_DEFAULT_SPEAKER` are `ARGUS_ECHO_WYOMING_TTS_URL`,
