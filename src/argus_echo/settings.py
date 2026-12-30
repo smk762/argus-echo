@@ -10,7 +10,8 @@ it reads in its own ``engines/<engine>/declared.py``, and the same test holds th
 Echo's own variables are being renamed ``ARGUS_ECHO_<NAME>``, with the old names still read. Done so far: who may call
 an engine, clone consent (the "Access" section), Whisper's settings, whose old name is ``WHISPER_*`` here and
 ``STT_*`` in the engine, Grok's, XTTS's, and Qwen's, whose old name is ``QWEN_*`` here and ``TTS_*`` in the engine.
-``MISO_*`` and ``WYOMING_*`` still have their old names.
+The Wyoming bridges' are done too: one name per bridge here, and one per kind of bridge in the container
+(``..._WYOMING_TTS_*``, ``..._WYOMING_ASR_*``). ``MISO_*`` still have their old names.
 What keeps its name for good:
 
 * third-party names (``HF_*``, ``S3_*``, ``XAI_API_KEY``, ``NVIDIA_VISIBLE_DEVICES``, ``COMPOSE_*``);
@@ -21,6 +22,8 @@ What keeps its name for good:
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 from argus_cortex.settings import Setting, service_env
 
@@ -59,27 +62,36 @@ def _port(name: str, default: str, what: str) -> Setting:
     return Setting(name, f"Host port of {what}.", default=default, section=_COMPOSE)
 
 
-def _engine_url(name: str, default: str, suite: str) -> Setting:
+def _wyoming(name: str, help: str, default: str | None = None, **more: Any) -> Setting:  # noqa: A002
     return Setting(
-        name,
+        service_env("echo", f"WYOMING_{name}"),
+        help,
+        default=default,
+        aliases=(f"WYOMING_{name}",),
+        section=_WYOMING,
+        **more,
+    )
+
+
+def _engine_url(engine: str, default: str, suite: str) -> Setting:
+    return _wyoming(
+        f"{engine}_ENGINE_URL",
         f"The engine this bridge forwards to. Unset: {suite} when this file or the shell sets it, else the engine in\n"
         "this compose project.",
         example=default,
-        section=_WYOMING,
     )
 
 
 def _bridge_token(engine: str, help: str) -> Setting:  # noqa: A002
-    return Setting(f"WYOMING_{engine}_TOKEN", help, secret=True, section=_WYOMING)
+    return _wyoming(f"{engine}_TOKEN", help, secret=True)
 
 
 def _bridge_plain_http(engine: str, host: str) -> Setting:
-    return Setting(
-        f"WYOMING_{engine}_PLAIN_HTTP_HOSTS",
+    return _wyoming(
+        f"{engine}_PLAIN_HTTP_HOSTS",
         f"Hosts this bridge may send its token to over plain http (host or host:port, comma-separated), e.g. {host} on\n"
         "an isolated compose network. Empty: https or loopback only.",
         default="",
-        section=_WYOMING,
     )
 
 
@@ -388,42 +400,27 @@ _OWNED = (
     "authentication: whoever reaches a bridge that holds a token can speak in that consumer's clones."
 )
 _WYOMING_SETTINGS = (
-    _engine_url("WYOMING_XTTS_ENGINE_URL", "http://xtts:8031", "ARGUS_XTTS_URL"),
+    _engine_url("XTTS", "http://xtts:8031", "ARGUS_XTTS_URL"),
     _bridge_token("XTTS", _OWNED),
     _bridge_plain_http("XTTS", "xtts:8031"),
-    _engine_url("WYOMING_MISO_ENGINE_URL", "http://miso:8031", "ARGUS_MISO_URL"),
+    _engine_url("MISO", "http://miso:8031", "ARGUS_MISO_URL"),
     _bridge_token("MISO", _OWNED),
     _bridge_plain_http("MISO", "miso:8031"),
-    _engine_url("WYOMING_QWEN_ENGINE_URL", "http://qwen:8031", "ARGUS_TTS_URL"),
+    _engine_url("QWEN", "http://qwen:8031", "ARGUS_TTS_URL"),
     _bridge_token("QWEN", _OWNED),
     _bridge_plain_http("QWEN", "qwen:8031"),
-    Setting(
-        "WYOMING_QWEN_SPEAKER",
-        "Qwen built-in speaker the bridge uses when Home Assistant names none.",
-        default="ryan",
-        section=_WYOMING,
-    ),
-    _engine_url("WYOMING_GROK_ENGINE_URL", "http://grok:8031", "ARGUS_GROK_URL"),
+    _wyoming("QWEN_SPEAKER", "Qwen built-in speaker the bridge uses when Home Assistant names none.", default="ryan"),
+    _engine_url("GROK", "http://grok:8031", "ARGUS_GROK_URL"),
     _bridge_token(
         "GROK",
         "Grok's synthesis needs a consumer's token: add a pair such as wyoming:<token> to ARGUS_ECHO_CLONE_TOKENS and give\n"
         "the bridge that token here. Unset: every utterance is refused.",
     ),
     _bridge_plain_http("GROK", "grok:8031"),
-    Setting(
-        "WYOMING_GROK_SPEAKER",
-        "Grok voice the bridge uses when Home Assistant names none.",
-        default="eve",
-        section=_WYOMING,
-    ),
-    _engine_url("WYOMING_WHISPER_ENGINE_URL", "http://whisper:8031", "ARGUS_WHISPER_URL"),
-    Setting(
-        "WYOMING_WHISPER_LANGUAGE",
-        "Blank: the language Home Assistant sends, else detect.",
-        default="",
-        section=_WYOMING,
-    ),
-    Setting("WYOMING_WHISPER_TIMEOUT", "Seconds to wait for a transcript.", default="120", section=_WYOMING),
+    _wyoming("GROK_SPEAKER", "Grok voice the bridge uses when Home Assistant names none.", default="eve"),
+    _engine_url("WHISPER", "http://whisper:8031", "ARGUS_WHISPER_URL"),
+    _wyoming("WHISPER_LANGUAGE", "Blank: the language Home Assistant sends, else detect.", default=""),
+    _wyoming("WHISPER_TIMEOUT", "Seconds to wait for a transcript.", default="120"),
     _bridge_token(
         "WHISPER",
         "Optional bearer the ASR bridge sends to whisper. Unset: no token is sent. Compose does not fall back to\n"

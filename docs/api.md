@@ -258,7 +258,7 @@ Beside `capabilities`, two lists say what the engine supports, so a client needn
 | `honoured_fields` | TTS engines | The optional request fields it applies; it accepts and ignores the contract's others. Miso `voice_clone_id`, `speaker`, `language`, `speed`, `seed`, `temperature`, `topk`, `context`. XTTS `voice_clone_id`, `speaker`, `language`, `speed`, `device`, `seed`. Qwen `voice_clone_id`, `speaker`, `language`, `voice_description`, `instruction`, `emotion`, `speed`, `seed`, less the three instruction fields on the 0.6b CustomVoice model (read from the loaded model, else `QWEN_MODEL_SIZE`). Grok `voice_clone_id`, `speaker`, `language`, `speed`, `text_normalization`, `replace`, `optimize_streaming_latency` (not `seed`) |
 
 An engine from before these fields were added sends neither: treat that as unknown, not as empty. The Wyoming TTS bridge advertises
-`languages` to Home Assistant (unless `WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine
+`languages` to Home Assistant (unless `ARGUS_ECHO_WYOMING_TTS_LANGUAGES` is set), and falls back to XTTS's list for an engine
 without it.
 
 The same `200` body is argus-cortex's `ServiceHealth`, the shape every Argus service answers `/health` with:
@@ -462,11 +462,11 @@ deprecation warning, and the new one wins when both are set. A caller that reads
   With `ARGUS_ECHO_API_TOKEN` unset those routes stay open on a loopback bind (compose's default `ECHO_BIND=127.0.0.1`)
   and close off loopback (`503` while no token is configured; `401` once `ARGUS_ECHO_API_TOKEN` or, on Miso/XTTS/Qwen,
   `ARGUS_ECHO_CLONE_TOKENS` is set). Compose passes `ECHO_BIND` into the container as `ARGUS_PUBLISHED_BIND`, because
-  the image listens on `0.0.0.0`. In compose, the Wyoming TTS bridges send `WYOMING_<ENGINE>_TOKEN` when set
-  and `wyoming-whisper` sends `WYOMING_WHISPER_TOKEN`; none falls back to `ARGUS_ECHO_API_TOKEN`. A bridge run by hand
-  does fall back to it (from its environment or the suite file) when `TTS_TOKEN` / `STT_TOKEN` is unset or empty
+  the image listens on `0.0.0.0`. In compose, the Wyoming TTS bridges send `ARGUS_ECHO_WYOMING_<ENGINE>_TOKEN` when set
+  and `wyoming-whisper` sends `ARGUS_ECHO_WYOMING_WHISPER_TOKEN`; none falls back to `ARGUS_ECHO_API_TOKEN`. A bridge run by hand
+  does fall back to it (from its environment or the suite file) when `ARGUS_ECHO_WYOMING_TTS_TOKEN` / `ARGUS_ECHO_WYOMING_ASR_TOKEN` is unset or empty
   (a whitespace-only value sends no token and does not fall back), but only while it listens on loopback or a
-  Unix socket: Wyoming has no authentication, so on any other address (`WYOMING_URI`'s default, `0.0.0.0`, included)
+  Unix socket: Wyoming has no authentication, so on any other address (`ARGUS_ECHO_WYOMING_URI`'s default, `0.0.0.0`, included)
   it sends no token and logs why.
   `compose.yaml` publishes engine ports on `ECHO_BIND` and Wyoming ports on `WYOMING_BIND`; both default to
   `127.0.0.1`, so by default only the host itself reaches them. Widen `ECHO_BIND` only with `ARGUS_ECHO_API_TOKEN`
@@ -516,7 +516,7 @@ importing it records the caller as its owner. That is deliberate: such a clone h
 consumer to re-create it adopts it. The check runs under the clone's write lock, so it holds for the
 write it guards. Synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs
 the owner's bearer too; anyone else gets the `422` of a missing clone. A Wyoming bridge that offers an owned clone needs
-its owner's token (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN` in compose). Grok keeps no clone archive, so it records the
+its owner's token (`ARGUS_ECHO_WYOMING_XTTS_TOKEN`, `ARGUS_ECHO_WYOMING_MISO_TOKEN` or `ARGUS_ECHO_WYOMING_QWEN_TOKEN` in compose). Grok keeps no clone archive, so it records the
 consumer that made each voice through `/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}`
 answers `404` to every other caller under the same rule. Unlike the other engines' clones, a Grok voice with no
 recorded owner (one made in the xAI console) is not open: no consumer's token deletes it, because xAI's delete

@@ -65,12 +65,6 @@
    "path": "engines/xtts/xtts_server.py",
    "text": "if os.path.isfile(os.path.join(checkpoint_dir, name)):",
    "count": 1
-  },
-  {
-   "rule": "peer-url-fallback",
-   "path": "engines/wyoming/tts_bridge.py",
-   "text": "XTTS_URL = (os.getenv(\"TTS_URL\") or os.getenv(\"XTTS_URL\") or \"http://xtts:8031\").rstrip(\"/\")",
-   "count": 2
   }
  ]
 }

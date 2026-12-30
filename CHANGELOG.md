@@ -11,6 +11,14 @@
 - **Logs:** cortex reports two things the engines logged as events, as plain text: that writes are open because no
   `ARGUS_ECHO_API_TOKEN` is set on a loopback bind (was `caller_token_unset`), and, on whisper and Grok, a setting that
   isn't a number (was `setting_not_a_number`). The clone route events are unchanged.
+- The Wyoming bridges' settings are named `ARGUS_ECHO_WYOMING_<NAME>` (smk762/argus-cortex#409). The old names still work
+  and log a warning. In `.env` that is the prefix: `WYOMING_XTTS_TOKEN` is `ARGUS_ECHO_WYOMING_XTTS_TOKEN`. For a bridge
+  run by hand, `TTS_URL` (or `XTTS_URL`), `TTS_TOKEN` and `XTTS_DEFAULT_SPEAKER` are `ARGUS_ECHO_WYOMING_TTS_URL`,
+  `..._TTS_TOKEN` and `..._TTS_DEFAULT_SPEAKER`; `STT_URL` and `STT_TOKEN` are `ARGUS_ECHO_WYOMING_ASR_URL` and
+  `..._ASR_TOKEN`; `WYOMING_*` gains the prefix. The new name wins when both are set, and is also read from the suite file.
+  The old names without `WYOMING_` are still read from the environment only. Compose passes both names, so an
+  older image still gets its settings; a new one logs that it ignores each old one. `WYOMING_BIND` and the ports keep
+  their names. A timeout that isn't a number now logs a warning and means the default, and so does a blank setting.
 - XTTS's settings are named `ARGUS_ECHO_XTTS_<NAME>` and Qwen's `ARGUS_ECHO_QWEN_<NAME>` (smk762/argus-cortex#409). The
   old names still work and log a warning: `XTTS_<NAME>`, and for Qwen `QWEN_<NAME>` in `.env` and `TTS_<NAME>` in the
   engine's environment or the suite file. The new name wins when both are set. Compose passes both, so an older image

@@ -28,6 +28,8 @@ GROK = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_
 # XTTS's had one, XTTS_*; Qwen's had two, as Whisper's did: QWEN_* in .env and TTS_* in the container.
 XTTS = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_XTTS_")}
 QWEN = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_QWEN_")}
+# The Wyoming bridges' had one per bridge, WYOMING_*. Compose hands them over under the container's own names.
+WYOMING = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_WYOMING_")}
 # What compose calls a setting in the container, where that isn't its old name in .env.
 IN_CONTAINER = {"WHISPER_": "STT_", "QWEN_": "TTS_"}
 # Read by whisper's server only: compose has never passed them, so .env.example doesn't list them.
@@ -159,7 +161,7 @@ def test_env_example_is_the_one_the_settings_render() -> None:
 
 
 def test_every_host_variable_of_compose_is_declared() -> None:
-    assert set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK | XTTS | QWEN).values()) == PEER_URLS
+    assert set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK | XTTS | QWEN | WYOMING).values()) == PEER_URLS
     assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
 
 
@@ -216,9 +218,9 @@ def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
 
 def test_the_renamed_settings_keep_their_old_names() -> None:
     assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {
-        new: (old,) for new, old in (RENAMED | WHISPER | GROK | XTTS | QWEN).items()
+        new: (old,) for new, old in (RENAMED | WHISPER | GROK | XTTS | QWEN | WYOMING).items()
     }
-    for engine in (WHISPER, GROK, XTTS, QWEN):
+    for engine in (WHISPER, GROK, XTTS, QWEN, WYOMING):
         assert engine and all(new == f"ARGUS_ECHO_{old}" for new, old in engine.items())
 
 
@@ -226,7 +228,7 @@ def test_the_renamed_settings_keep_their_old_names() -> None:
 def test_an_engines_own_copy_matches(path: Path) -> None:
     # Engines don't share code, so each declares what it reads: a name, alias or default changed in one must reach all.
     for setting in _load(path):
-        if setting.name in ENGINE_ONLY:
+        if setting.name in ENGINE_ONLY or setting.name.startswith("ARGUS_ECHO_WYOMING_"):
             assert setting.name not in BY_NAME
             continue
         ours = BY_NAME[setting.name]
@@ -242,13 +244,15 @@ def test_an_engines_own_copy_matches(path: Path) -> None:
 def test_every_engine_declares_its_access_settings() -> None:
     clone = {"ARGUS_ECHO_CLONE_TOKENS", "ARGUS_ECHO_CLONE_INSECURE", "ARGUS_ECHO_REQUIRE_CONSENT"}
     caller = {"ARGUS_ECHO_API_TOKEN"}
+    bridge = {s.name for s in _load(ROOT / "engines/wyoming/declared.py") if "_WYOMING_" in s.name}
+    assert bridge
     assert {path.parent.name: {s.name for s in _load(path)} for path in DECLARED} == {
         "miso": caller | clone,
         "xtts": caller | clone | set(XTTS) | XTTS_ENGINE_ONLY,
         "qwen": caller | clone | set(QWEN) | QWEN_ENGINE_ONLY,
         "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"} | set(GROK) | GROK_ENGINE_ONLY,
         "whisper": caller | set(WHISPER) | WHISPER_ENGINE_ONLY,
-        "wyoming": caller,
+        "wyoming": caller | bridge,
     }
 
 
@@ -284,6 +288,23 @@ def test_compose_hands_grok_each_setting_under_both_names() -> None:
             assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
 
 
+def test_compose_hands_a_bridge_each_setting_under_both_names() -> None:
+    # An older image that missed TTS_URL would send Home Assistant's text, and the bridge's token, to another engine.
+    compose = (ROOT / "compose.yaml").read_text()
+    aliases = {s.name: s.aliases[0] for s in _load(ROOT / "engines/wyoming/declared.py") if "_WYOMING_" in s.name}
+    blocks = re.findall(r"^  (wyoming-[a-z0-9-]+):.*\n((?:(?:    .*)?\n)+)", compose, re.M)
+    assert len(blocks) == 5
+    for bridge, block in blocks:
+        passed = dict(re.findall(r"^      ([A-Z_]+): (.*?)(?:\s+#.*)?$", block, re.M))
+        new = {name for name in passed if name in aliases}
+        assert {aliases[name]: passed[name] for name in new} == {
+            name: value for name, value in passed.items() if name in aliases.values()
+        }, bridge
+        kind = "ASR" if bridge == "wyoming-whisper" else "TTS"
+        assert {f"ARGUS_ECHO_WYOMING_{kind}_URL", f"ARGUS_ECHO_WYOMING_{kind}_TOKEN"} <= new, bridge
+        assert set(passed) == new | {aliases[name] for name in new} | {"ARGUS_PLAIN_HTTP_KEY_HOSTS"}, bridge
+
+
 @pytest.mark.parametrize(
     ("engine", "module"),
     [
@@ -291,6 +312,8 @@ def test_compose_hands_grok_each_setting_under_both_names() -> None:
         ("grok", "grok_server.py"),
         ("xtts", "xtts_server.py"),
         ("qwen", "tts_server.py"),
+        ("wyoming", "tts_bridge.py"),
+        ("wyoming", "asr_bridge.py"),
     ],
 )
 def test_a_server_reads_no_renamed_setting_by_its_name(engine: str, module: str) -> None:

@@ -36,10 +36,10 @@ default, because every character is billed. Leave `ARGUS_MASK_TTS_URL` on a loca
 the Voices page's make-a-voice target, and a hosted engine is refused there.
 
 Home Assistant: `docker compose --profile wyoming-grok up -d` starts a Wyoming bridge on `10244` that lists every
-built-in voice and custom voice. Give it a consumer's token as `WYOMING_GROK_TOKEN` (add a `wyoming:<token>` pair to
+built-in voice and custom voice. Give it a consumer's token as `ARGUS_ECHO_WYOMING_GROK_TOKEN` (add a `wyoming:<token>` pair to
 `ARGUS_ECHO_CLONE_TOKENS`); without one every utterance is an empty clip, since the engine answers `401`. The bridge
 sends the token over https, to loopback, or over plain http only to a host explicitly listed in
-`WYOMING_GROK_PLAIN_HTTP_HOSTS` (empty by default; set `grok:8031` to opt in on an isolated compose network). Compose
+`ARGUS_ECHO_WYOMING_GROK_PLAIN_HTTP_HOSTS` (empty by default; set `grok:8031` to opt in on an isolated compose network). Compose
 passes that list to this bridge as its `ARGUS_PLAIN_HTTP_KEY_HOSTS`, the name the bridge itself reads and its log
 gives; the host's own `ARGUS_PLAIN_HTTP_KEY_HOSTS` does not reach it.
 
@@ -148,9 +148,9 @@ so three things bound who can spend it and how much:
   [api.md](api.md#security)). `ARGUS_ECHO_CLONE_INSECURE=1` opens only `/clone-voice` and `DELETE /clones/{voice_id}`,
   never synthesis. The engine logs the consumer's name on each
   call, never the token. `/health` reports `synthesis_token_required`. A client that switches engines by URL has
-  to send the token to this one: the Wyoming bridge takes it as `TTS_TOKEN` (`WYOMING_GROK_TOKEN` in compose),
+  to send the token to this one: the Wyoming bridge takes it as `ARGUS_ECHO_WYOMING_TTS_TOKEN` (`ARGUS_ECHO_WYOMING_GROK_TOKEN` in compose),
   `argus-echo check --speak` as `ARGUS_ECHO_TOKEN` or `--token`. Neither sends it over plain http to a host that
-  is not loopback or in its `ARGUS_PLAIN_HTTP_KEY_HOSTS` (for the compose bridge, set `WYOMING_GROK_PLAIN_HTTP_HOSTS`).
+  is not loopback or in its `ARGUS_PLAIN_HTTP_KEY_HOSTS` (for the compose bridge, set `ARGUS_ECHO_WYOMING_GROK_PLAIN_HTTP_HOSTS`).
 - **The bind.** Compose publishes the port on `ECHO_BIND`, `127.0.0.1` by default. From another machine, reach
   it over https so the token never crosses the network in cleartext.
 - **The daily budget.** The engine counts the characters it sends to xAI each UTC day and refuses synthesis with
