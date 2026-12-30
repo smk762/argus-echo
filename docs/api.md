@@ -300,7 +300,7 @@ Two blocks identify what is running, so a client (argus-proof's run manifest) ca
   library versions that shape the output, read once from the running process: `python`, and on the torch engines
   `torch`, `cuda` and `cudnn` (torch's own build), then each engine's libraries: `coqui-tts`, `transformers`,
   `torchaudio`, `numpy` (XTTS); `qwen-tts`, `transformers`, `accelerate`, `torchaudio`, `numpy` (Qwen); `moshi`,
-  `transformers`, `torchaudio`, `numpy` (Miso); `faster-whisper`, `ctranslate2`, `nvidia-cublas-cu12`,
+  `tokenizers`, `torchaudio`, `numpy` (Miso); `faster-whisper`, `ctranslate2`, `nvidia-cublas-cu12`,
   `nvidia-cudnn-cu12`, `numpy` (Whisper). A library that isn't installed is `null`. Two builds of one revision can
   install different versions, which is why `runtime` is there. The image **digest** is not there: it only exists
   once the image is built, and a running container cannot read it (nor the OCI labels the release sets). Take it

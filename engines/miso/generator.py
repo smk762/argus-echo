@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import json
 import os
 from typing import Iterator, List, Optional, Tuple
 
@@ -11,8 +12,8 @@ from huggingface_hub import hf_hub_download
 from models import MISO_TTS_8B_CONFIG, Model, ModelArgs
 from moshi_compat import patch_bitsandbytes_import_for_unquantized_layers
 from moshi.models import loaders
+from tokenizers import Tokenizer
 from tokenizers.processors import TemplateProcessing
-from transformers import AutoTokenizer
 from watermarking import MISO_TTS_WATERMARK, load_watermarker, watermark
 
 DEFAULT_MISO_TTS_REPO_ID = "MisoLabs/MisoTTS"
@@ -27,29 +28,50 @@ class Segment:
     audio: torch.Tensor
 
 
-def load_llama3_tokenizer():
-    """
-    https://github.com/huggingface/transformers/issues/22794#issuecomment-2092623992
+class TextTokenizer:
+    """The Llama 3.2 text tokenizer, on the ``tokenizers`` library alone. ``encode`` gives the ids transformers'
+    ``AutoTokenizer`` gave (BOS and EOS included) without that package, whose only use here was loading this."""
 
+    def __init__(self, tokenizer: Tokenizer, bos: str, eos: str):
+        ids = {token: tokenizer.token_to_id(token) for token in (bos, eos)}
+        if missing := [token for token, token_id in ids.items() if token_id is None]:
+            raise ValueError(f"the text tokenizer has no {' or '.join(missing)} token")
+        # https://github.com/huggingface/transformers/issues/22794#issuecomment-2092623992
+        tokenizer.post_processor = TemplateProcessing(
+            single=f"{bos}:0 $A:0 {eos}:0",
+            pair=f"{bos}:0 $A:0 {eos}:0 {bos}:1 $B:1 {eos}:1",
+            special_tokens=list(ids.items()),
+        )
+        self._tokenizer = tokenizer
+
+    def encode(self, text: str) -> List[int]:
+        return self._tokenizer.encode(text).ids
+
+
+def load_llama3_tokenizer() -> TextTokenizer:
+    """
     ``meta-llama/Llama-3.2-1B`` is gated (manual approval). We default to an
     ungated mirror that ships the identical Llama 3.2 tokenizer (same 128,256
-    vocab). Override with MISO_TTS_TOKENIZER if you have Meta access.
+    vocab). Override with MISO_TTS_TOKENIZER (a Hub repo or a local directory
+    holding tokenizer.json and tokenizer_config.json) if you have Meta access.
     """
-    tokenizer_name = os.environ.get("MISO_TTS_TOKENIZER", "unsloth/Llama-3.2-1B")
+    name = os.environ.get("MISO_TTS_TOKENIZER", "unsloth/Llama-3.2-1B")
     revision = os.environ.get("MISO_TTS_TOKENIZER_REVISION", "").strip()
-    if not revision and tokenizer_name == "unsloth/Llama-3.2-1B":
+    if not revision and name == "unsloth/Llama-3.2-1B":
         # Pin the default mirror to a Hub commit so a later upload cannot change the tokenizer under a running image.
         revision = "9535bd9b1d1dea6acafbdc4813b728796aeb28da"
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **({"revision": revision} if revision else {}))
-    bos = tokenizer.bos_token
-    eos = tokenizer.eos_token
-    tokenizer._tokenizer.post_processor = TemplateProcessing(
-        single=f"{bos}:0 $A:0 {eos}:0",
-        pair=f"{bos}:0 $A:0 {eos}:0 {bos}:1 $B:1 {eos}:1",
-        special_tokens=[(f"{bos}", tokenizer.bos_token_id), (f"{eos}", tokenizer.eos_token_id)],
-    )
 
-    return tokenizer
+    if os.path.isdir(name):
+        tokenizer_path = os.path.join(name, "tokenizer.json")
+        config_path = os.path.join(name, "tokenizer_config.json")
+    else:
+        tokenizer_path = hf_hub_download(name, "tokenizer.json", revision=revision or None)
+        config_path = hf_hub_download(name, "tokenizer_config.json", revision=revision or None)
+    with open(config_path, encoding="utf-8") as f:
+        config = json.load(f)
+    # A special token is its text, or an object with the text in "content".
+    bos, eos = (t["content"] if isinstance(t, dict) else t for t in (config["bos_token"], config["eos_token"]))
+    return TextTokenizer(Tokenizer.from_file(tokenizer_path), bos, eos)
 
 
 class Generator:
