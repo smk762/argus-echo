@@ -349,44 +349,63 @@ class CloneVoiceTest(_LocalStorageCase):
         self.assertFalse(r.json()["has_transcript"])
         self.assertIsNone(r.json()["reference_text_source"])
 
-    def test_stt_request_sends_caller_token_with_plain_http_guard(self):
+    def test_stt_request_sends_only_its_own_token_with_plain_http_guard(self):
         self._preprocess(torch.full((3 * SR,), 0.25))
         seen = self._stt(lambda req, i: httpx.Response(200, json={"text": "hello"}))
         files = [("audio", ("a.wav", b"clip-0", "audio/wav"))]
         token = "caller-token-0123456789abcdef"
         override = "stt-override-0123456789abcdef"
+        own = {"ECHO_API_TOKEN": token, "MISO_STT_TOKEN": override}
 
         # Plain http to an unlisted host withholds the token.
         with (
             mock.patch.object(srv, "STT_URL", "http://stt:8000"),
             mock.patch.object(srv, "_stt_token_refusal_logged", False),
-            mock.patch.dict(os.environ, {"ECHO_API_TOKEN": token, "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""}, clear=False),
+            mock.patch.dict(os.environ, {**own, "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""}, clear=False),
         ):
             r = self._post(files=files)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIsNone(seen[-1].headers.get("authorization"))
 
-        # Allowing the host in ARGUS_PLAIN_HTTP_KEY_HOSTS sends ECHO_API_TOKEN.
+        # Allowing the host in ARGUS_PLAIN_HTTP_KEY_HOSTS sends MISO_STT_TOKEN.
         with (
             mock.patch.object(srv, "STT_URL", "http://stt:8000"),
-            mock.patch.dict(os.environ, {"ECHO_API_TOKEN": token, "ARGUS_PLAIN_HTTP_KEY_HOSTS": "stt:8000"}, clear=False),
+            mock.patch.dict(os.environ, {**own, "ARGUS_PLAIN_HTTP_KEY_HOSTS": "stt:8000"}, clear=False),
         ):
             r = self._post(files=files)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(seen[-1].headers.get("authorization"), f"Bearer {token}")
+        self.assertEqual(seen[-1].headers.get("authorization"), f"Bearer {override}")
 
-        # HTTPS sends the token without an allowlist; MISO_STT_TOKEN wins over ECHO_API_TOKEN.
+        # HTTPS sends the token without an allowlist.
         with (
             mock.patch.object(srv, "STT_URL", "https://stt.test"),
             mock.patch.dict(
                 os.environ,
-                {"ECHO_API_TOKEN": token, "MISO_STT_TOKEN": override, "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""},
+                {**own, "ARGUS_PLAIN_HTTP_KEY_HOSTS": ""},
                 clear=False,
             ),
         ):
             r = self._post(files=files)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(seen[-1].headers.get("authorization"), f"Bearer {override}")
+
+    def test_stt_request_never_sends_the_caller_token(self):
+        """ARGUS_ECHO_API_TOKEN opens echo's own writes: the STT engine, on whatever host, must not get it."""
+        self._preprocess(torch.full((3 * SR,), 0.25))
+        seen = self._stt(lambda req, i: httpx.Response(200, json={"text": "hello"}))
+        files = [("audio", ("a.wav", b"clip-0", "audio/wav"))]
+        env = {
+            "ARGUS_ECHO_API_TOKEN": "caller-token-0123456789abcdef",
+            "ARGUS_ECHO_MISO_STT_TOKEN": "",
+            "MISO_STT_TOKEN": "",
+            "ARGUS_PLAIN_HTTP_KEY_HOSTS": "stt:8000",
+        }
+        for url in ("https://stt.test", "http://stt:8000", "http://127.0.0.1:8031"):
+            with self.subTest(url), mock.patch.object(srv, "STT_URL", url), mock.patch.dict(os.environ, env):
+                r = self._post(files=files)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertNotIn("authorization", seen[-1].headers)
+        self.assertEqual(len(seen), 3)
 
     def test_stt_failures_refuse_the_clone(self):
         def timeout(req, i):

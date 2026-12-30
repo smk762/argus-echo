@@ -71,6 +71,8 @@ Env vars:
                           an explicit opt-in). MISO_WHISPER_URL is the old name and
                           still counts. `off` keeps transcription off. A value that is
                           not an http(s) URL stops the server at startup.
+  ARGUS_ECHO_MISO_STT_TOKEN        — bearer for that engine; unset, none is sent
+                          (ARGUS_ECHO_API_TOKEN is not used in its place).
   ARGUS_ECHO_MISO_STT_TIMEOUT_S    — per-clip timeout for that call (default 60)
   Idle lifecycle (unloaded → cpu → gpu, like the XTTS and ModernBERT sidecars):
   ARGUS_ECHO_MISO_KEEP_ALIVE_GPU   — idle s on GPU before leaving it (default 300).
@@ -1879,10 +1881,11 @@ _stt_token_refusal_logged = False
 
 
 def _stt_auth_headers() -> dict[str, str]:
-    """Bearer header for ARGUS_ECHO_MISO_STT_URL when ARGUS_ECHO_MISO_STT_TOKEN or ARGUS_ECHO_API_TOKEN is set. Never crosses plain http
-    to a host that is neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (argus-cortex's rule)."""
+    """Bearer header for ARGUS_ECHO_MISO_STT_URL when ARGUS_ECHO_MISO_STT_TOKEN is set. ARGUS_ECHO_API_TOKEN is
+    never sent in its place: it opens echo's own write routes. The bearer never crosses plain http to a host that is
+    neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (argus-cortex's rule)."""
     global _stt_token_refusal_logged
-    token = declared.STT_TOKEN.get() or API_TOKEN.get() or ""
+    token = declared.STT_TOKEN.get() or ""
     if not token:
         return {}
     if host := plaintext_credential_host(STT_URL):

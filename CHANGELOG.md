@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Security
+
+- Miso no longer sends `ARGUS_ECHO_API_TOKEN` to the speech-to-text engine in `ARGUS_ECHO_MISO_STT_URL`. That token opens
+  echo's own write routes, and the engine can be on any host. Only `ARGUS_ECHO_MISO_STT_TOKEN` is sent; unset, no token is.
+  **Migration:** if that engine needs a token, as whisper does when `ARGUS_ECHO_API_TOKEN` is set, set
+  `ARGUS_ECHO_MISO_STT_TOKEN`. Until then `/clone-voice` without a `reference_text` answers `502`.
+
 ## [0.7.0] - 2026-12-30
 
 Only Miso changes; the other engines are as in 0.6.0.

@@ -50,7 +50,7 @@ PUBLIC_URL = _miso("PUBLIC_URL", "Base of the audio_url the local backend return
 PUBLIC_HOST = _miso("PUBLIC_HOST", "Host of that URL when PUBLIC_URL is unset.")
 # MISO_WHISPER_URL, older still, is not an alias: `off` here must beat it wherever each is set (stt_opt_in.py).
 STT_URL = _miso("STT_URL", "Speech-to-text engine reference clips may be sent to. Unset or off: none (stt_opt_in.py).")
-STT_TOKEN = _miso("STT_TOKEN", "Bearer for it. Unset: the caller token.", secret=True)
+STT_TOKEN = _miso("STT_TOKEN", "Bearer for it. Unset: none is sent.", secret=True)
 STT_TIMEOUT_S = _miso("STT_TIMEOUT_S", "Seconds to wait for each transcript.", "60")
 TEMPERATURE = _miso("TEMPERATURE", "Default sampling temperature.", "0.9")
 TOPK = _miso("TOPK", "Default top-k.", "50")
