@@ -58,6 +58,7 @@ def xai(monkeypatch, tmp_path):
     monkeypatch.setattr(gs, "transport", httpx.MockTransport(fake))
     monkeypatch.setattr(gs, "DATA_DIR", tmp_path)
     monkeypatch.setattr(gs, "_voices_cache", (None, []))
+    monkeypatch.setattr(gs, "_rejected_auth", None)
     monkeypatch.setenv("XAI_API_KEY", KEY)
     yield fake
     asyncio.run(gs._close_client())
@@ -735,7 +736,8 @@ def test_a_zero_budget_is_no_limit(xai, client, monkeypatch):
 @pytest.mark.parametrize(
     ("status", "headers", "expected", "retry"),
     [
-        (401, {}, 502, None),
+        (401, {}, 503, None),
+        (403, {}, 502, None),
         (404, {}, 422, None),
         (400, {}, 422, None),
         (429, {"retry-after": "7"}, 503, "7"),
@@ -750,6 +752,48 @@ def test_upstream_errors_map_to_contract_answers(xai, client, status, headers, e
         assert r.headers.get("retry-after") == retry
         assert "API key" not in r.text
         assert "nope" not in r.text
+
+
+# What xAI answers for a key it doesn't know (2026-12-30): a 400, not a 401.
+BAD_KEY = {"code": "Client specified an invalid argument", "error": "Incorrect API key provided. You can obtain ..."}
+
+
+@pytest.mark.parametrize("answer", [(400, BAD_KEY), (401, {"error": "nope"})])
+@pytest.mark.parametrize("path", ["/synthesise", "/synthesise/stream", "/speakers", "/clone-voice"])
+def test_a_rejected_key_is_the_operators_503_and_degrades_health(xai, client, monkeypatch, path, answer):
+    status, body = answer
+    for route in (("POST", "/v1/tts"), ("GET", "/v1/tts/voices"), ("POST", "/v1/custom-voices")):
+        xai.routes[route] = httpx.Response(status, json=body)
+    if path == "/speakers":
+        r = client.get(path)
+    elif path == "/clone-voice":
+        r = client.post(path, data={"companion_id": "n"}, files={"audio": ("a.wav", b"RIFF", "audio/wav")})
+    else:
+        r = client.post(path, json={"text": "hi"})
+    assert r.status_code == 503 and "XAI_API_KEY" in r.json()["error"]
+    health = client.get("/health")
+    assert health.status_code == 200
+    body = health.json()
+    assert (body["status"], body["model_state"], body["error"]) == ("degraded", "error", "xAI rejected XAI_API_KEY")
+    assert KEY not in r.text + health.text
+    monkeypatch.setenv("XAI_API_KEY", "rotated-key")  # a refusal says nothing about another key
+    assert client.get("/health").json()["status"] == "ok"
+
+
+def test_a_rejected_key_that_works_again_clears_health(xai, client):
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(400, json=BAD_KEY)
+    assert client.post("/synthesise", json={"text": "hi"}).status_code == 503
+    assert client.get("/health").json()["status"] == "degraded"
+    xai.routes[("POST", "/v1/tts")] = _tts_ok()
+    assert client.post("/synthesise", json={"text": "hi"}).status_code == 200  # still sent to xAI while degraded
+    assert client.get("/health").json()["status"] == "ok"
+
+
+@pytest.mark.parametrize("error", ["bad text: 'Incorrect API key provided'", {"message": "x"}, None])
+def test_any_other_400_is_still_the_callers(xai, client, error):
+    xai.routes[("POST", "/v1/tts")] = httpx.Response(400, json={"error": error})
+    assert client.post("/synthesise", json={"text": "hi"}).status_code == 422
+    assert client.get("/health").json()["status"] == "ok"
 
 
 def test_the_key_is_never_logged_or_returned(xai, client, capsys):

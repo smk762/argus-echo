@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+**Before upgrading** (each item is explained below; coming from 0.4.0 or older, follow the 0.5.0 list first):
+
+1. A Wyoming bridge run by hand that listens beyond loopback needs its own token, `ARGUS_ECHO_WYOMING_TTS_TOKEN` or
+   `ARGUS_ECHO_WYOMING_ASR_TOKEN`. It no longer sends `ARGUS_ECHO_API_TOKEN`. Bridges run by compose are unchanged.
+2. If Grok reaches xAI through a plain-http proxy on another host, use https or name the host in
+   `ARGUS_PLAIN_HTTP_KEY_HOSTS`. Synthesis answers `503` until then.
+3. If you turned off an XTTS preprocessing step, `STT_VAD_FILTER` or `STT_INPUT_FORMATS` by leaving it blank, set `0`
+   (`none` for the formats). Blank now means the default.
+4. If `MISO_PUBLIC_HOST` holds a port or a URL, move it to `MISO_PUBLIC_URL`. Miso won't start with it.
+5. With `ARGUS_ECHO_REQUIRE_CONSENT` set, add a `consent_id` to the `meta.json` of any older clone backup before
+   importing it.
+
+The old setting names still work; rename them when it suits.
+
 ### Changed
 
 - argus-cortex 0.28. The engines use its `consumer_bearer`, `api_token` and `consent_id_from` in place of their own copies
@@ -51,6 +67,8 @@
   three `422` errors from `/clones/import`: an oversized archive member is now "larger than N bytes", one that isn't
   stored or deflated "uses an unsupported zip compression method", and a corrupt or encrypted one says "cannot read ...
   from archive".
+- Miso refuses to start when `MISO_PUBLIC_HOST` holds a port or a URL. It built an `audio_url` nobody could fetch.
+  **Migration:** put the full URL in `MISO_PUBLIC_URL`.
 - `argus-echo check --speak` adds `unverified` where a stream's `X-Echo-Watermark` is `unknown`.
 - `migrate_clones.py` (Miso, XTTS, Qwen) prints both dates, and the file it takes as the clone, for each clone stored in
   both formats. `--dry-run` does too.
@@ -65,13 +83,12 @@
   while reading a good, newer one replaced it with the old pickle. The clone is now reported and both files are left.
 - `migrate_clones.py` reports a clone whose two files have the same date, and leaves both. It kept
   `prompt.safetensors` and deleted the pickle.
-
-### Fixed
-
 - `/clones/import` on Miso, XTTS and Qwen keeps the `consent_id` in the archive. Restoring a backup lost it.
 - **`/clones/import` refuses an archive with no valid `consent_id` (`422`) while `ARGUS_ECHO_REQUIRE_CONSENT` is set**, as
   `/clone-voice` does. It was a way around the setting. **Migration:** to restore an older backup, add `consent_id` to the
   `meta.json` in its zip.
+- Grok answers `503` when xAI rejects its API key, and `/health` is `degraded` until a key works. It answered `422`, as if
+  the request were at fault (or `502` for a `401`), and `/health` stayed `ok`.
 - Grok gives back the daily-budget characters of a request whose `200` from xAI broke before any audio arrived. A client
   that leaves early still keeps its charge.
 - Grok counts the daily budget off the event loop. A slow disk, or another process holding the budget's lock, stalled
@@ -92,6 +109,9 @@
 - Miso answers `500` when its clone storage can't be read. It answered `422`, "Voice clone not found", as if the voice
   were gone.
 - Miso, XTTS, Qwen and Grok close the connection after refusing a duplicate or malformed `Content-Length`.
+- Qwen checks again for an existing clone when it stores a new one. Two `/clone-voice` calls for one id without
+  `replace` could both succeed, the second overwriting the first; the later one is now `409`.
+- Grok deletes the voice it just made at xAI when recording it fails for any reason, not only a disk error.
 - Qwen frees a partly loaded model when a load fails. It could stay in GPU memory until the next load.
 
 ## [0.5.0] - 2026-12-27

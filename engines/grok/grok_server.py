@@ -66,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import functools
+import hmac
 import json
 import math
 import os
@@ -276,6 +277,34 @@ def _auth() -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"}
 
 
+#: The Authorization header xAI last refused, or None. Only /health reads it: requests still go to xAI, so a key that
+#: starts working again (re-enabled in the console) clears it. A new key is a different header, so it starts clean.
+_rejected_auth: str | None = None
+
+
+def _key_was_rejected(status: int, body: bytes) -> bool:
+    """Whether xAI refused the key itself: a 401, or the 400 it answers for a key it doesn't know."""
+    if status != 400:
+        return status == 401
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError, RecursionError):
+        return False
+    # The start of the message, not anywhere in it: a 400 may quote the caller's text.
+    return isinstance(error, str) and error.lower().startswith("incorrect api key")
+
+
+def _is_rejected(auth: str) -> bool:
+    return _rejected_auth is not None and hmac.compare_digest(auth.encode(), _rejected_auth.encode())
+
+
+async def _note_accepted_key(r: httpx.Response) -> None:
+    """Forget a refusal once xAI takes the same key (a response hook on the client)."""
+    global _rejected_auth
+    if r.is_success and _is_rejected(r.request.headers.get("authorization", "")):
+        _rejected_auth = None
+
+
 _http: httpx.AsyncClient | None = None
 _http_loop: asyncio.AbstractEventLoop | None = None
 _http_transport: Any = None
@@ -306,6 +335,7 @@ def _client() -> httpx.AsyncClient:
             timeout=httpx.Timeout(TIMEOUT_S, connect=10),
             transport=transport,
             follow_redirects=False,  # the key must not follow a redirect to another host
+            event_hooks={"response": [_note_accepted_key]},
             limits=httpx.Limits(
                 max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY, keepalive_expiry=KEEPALIVE_S
             ),
@@ -463,10 +493,14 @@ def _upstream_message(body: bytes) -> str:
 
 def _upstream_error(r: httpx.Response, body: bytes, *, what: str) -> ApiError:
     """Map an xAI error status to the caller's answer."""
+    global _rejected_auth
     detail = _upstream_message(body)
     status = r.status_code
     logger.warning("grok_upstream_error", what=what, status=status, detail=detail)
-    if status in (401, 403) and what != "clone":
+    if _key_was_rejected(status, body):  # the operator's to fix, so never a 4xx that blames the caller
+        _rejected_auth = r.request.headers.get("authorization")
+        return ApiError(503, "xAI rejected this engine's XAI_API_KEY: its operator must set a working one")
+    if status == 403 and what != "clone":
         return ApiError(502, "upstream authentication failed")
     if status == 404:
         return ApiError(404 if what == "delete" else 422, "xAI does not know that voice")
@@ -1433,10 +1467,13 @@ async def delete_clone(voice_id: str, consumer: str | None = Depends(_clone_cons
 
 
 def _key_problem() -> str | None:
-    """Why this engine can't call xAI (``_auth`` would answer 503), or None."""
-    if not os.environ.get("XAI_API_KEY", "").strip():
+    """Why this engine can't call xAI (``_auth`` would answer 503, or xAI refused this key when last used), or None."""
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if not key:
         return "XAI_API_KEY is not set"
-    return _plain_http_refusal()
+    if refusal := _plain_http_refusal():
+        return refusal
+    return "xAI rejected XAI_API_KEY" if _is_rejected(f"Bearer {key}") else None
 
 
 @functools.lru_cache(maxsize=1)

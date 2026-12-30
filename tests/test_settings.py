@@ -358,6 +358,14 @@ def test_compose_hands_a_bridge_each_setting_under_both_names() -> None:
         assert set(passed) == new | {aliases[name] for name in new} | {"ARGUS_PLAIN_HTTP_KEY_HOSTS"}, bridge
 
 
+def _quoted_setting_names(source: str, names: set[str]) -> set[str]:
+    return {name for name in names if re.search(rf"""["']{re.escape(name)}["']""", source)}
+
+
+def _dockerfile_setting_names(dockerfile: str, names: set[str]) -> set[str]:
+    return {name for name in names if re.search(rf"^(?:ENV|ARG) {re.escape(name)}=", dockerfile, re.M)}
+
+
 @pytest.mark.parametrize(
     ("engine", "module"),
     [
@@ -374,9 +382,17 @@ def test_compose_hands_a_bridge_each_setting_under_both_names() -> None:
 def test_a_server_reads_no_renamed_setting_by_its_name(engine: str, module: str) -> None:
     server = (ROOT / "engines" / engine / module).read_text()
     names = {n for s in _load(ROOT / "engines" / engine / "declared.py") for n in (s.name, *s.aliases)}
-    assert not {name for name in names if f'"{name}"' in server}
+    assert not _quoted_setting_names(server, names)
     dockerfile = (ROOT / "engines" / engine / "Dockerfile").read_text()
-    assert not {name for name in names if re.search(rf"^(?:ENV|ARG) {name}=", dockerfile, re.M)}
+    assert not _dockerfile_setting_names(dockerfile, names)
+
+
+def test_setting_name_scans_catch_single_quotes_and_escape_metacharacters() -> None:
+    assert _quoted_setting_names("os.getenv('STT_MODEL')", {"STT_MODEL"}) == {"STT_MODEL"}
+    assert _quoted_setting_names('os.getenv("STT_MODEL")', {"STT_MODEL"}) == {"STT_MODEL"}
+    assert _quoted_setting_names("os.getenv('STTXMODEL')", {"STT.MODEL"}) == set()
+    assert _dockerfile_setting_names("ENV STT.MODEL=1\n", {"STT.MODEL"}) == {"STT.MODEL"}
+    assert _dockerfile_setting_names("ENV STTXMODEL=1\n", {"STT.MODEL"}) == set()
 
 
 def test_no_engine_reads_an_access_setting_past_its_declaration() -> None:
