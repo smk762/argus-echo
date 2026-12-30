@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import sys
 from pathlib import Path
 
 import pytest
 from argus_cortex.peers import PeerRefused
 
 ROOT = Path(__file__).resolve().parents[1]
-_NAMES = ("MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
+_NAMES = ("ARGUS_ECHO_MISO_STT_URL", "MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
 
 
 def _opt_in():
@@ -22,13 +23,29 @@ def _opt_in():
     spec = importlib.util.spec_from_file_location("miso_stt_opt_in", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # It imports its engine's `declared`, a name every engine uses: found for this import only.
+    before = sys.modules.pop("declared", None)
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(path.parent))
+        sys.modules.pop("declared", None)
+        if before is not None:
+            sys.modules["declared"] = before
     return module
 
 
 def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _NAMES:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ARGUS_ENV_FILE", "off")
+
+
+def _suite_file(monkeypatch: pytest.MonkeyPatch, path: Path, **values: str) -> None:
+    path.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+    path.chmod(0o600)
+    monkeypatch.setenv("ARGUS_ENV_FILE", str(path))
 
 
 def test_empty_miso_stt_url_does_not_send_clips_to_the_suite_whisper(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,6 +83,37 @@ def test_an_explicit_miso_url_still_opts_in(monkeypatch: pytest.MonkeyPatch) -> 
     assert mod.stt_opt_in() == "MISO_WHISPER_URL"
 
 
+@pytest.mark.parametrize("name", ["ARGUS_ECHO_MISO_STT_URL", "MISO_STT_URL"])
+def test_off_under_either_name_beats_the_oldest_one_wherever_it_is_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    # As an alias, MISO_WHISPER_URL in the environment would beat `off` in the suite file, and clips would be uploaded.
+    mod = _opt_in()
+    _clear(monkeypatch)
+    monkeypatch.setenv("MISO_WHISPER_URL", "http://old:2")
+    assert mod.stt_url() == "http://old:2"
+    _suite_file(monkeypatch, tmp_path / "suite.env", **{name: "off"})
+    assert (mod.stt_opt_in(), mod.stt_url()) == (None, "")
+    monkeypatch.setenv("ARGUS_ENV_FILE", "off")
+    monkeypatch.setenv(name, "OFF")
+    assert (mod.stt_opt_in(), mod.stt_url()) == (None, "")
+
+
+def test_the_url_comes_from_the_variable_that_opted_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mod = _opt_in()
+    _clear(monkeypatch)
+    monkeypatch.setenv("MISO_STT_URL", "http://env-old:1")
+    _suite_file(monkeypatch, tmp_path / "suite.env", ARGUS_ECHO_MISO_STT_URL="http://file-new:2")
+    assert (mod.stt_opt_in(), mod.stt_url()) == ("MISO_STT_URL", "http://env-old:1")  # the environment wins
+    monkeypatch.setenv("ARGUS_ECHO_MISO_STT_URL", "off")
+    assert (mod.stt_opt_in(), mod.stt_url()) == (None, "")
+    monkeypatch.setenv("ARGUS_ECHO_MISO_STT_URL", "http://env-new:3")
+    assert (mod.stt_opt_in(), mod.stt_url()) == ("ARGUS_ECHO_MISO_STT_URL", "http://env-new:3")
+    monkeypatch.delenv("ARGUS_ECHO_MISO_STT_URL")
+    monkeypatch.delenv("MISO_STT_URL")
+    assert (mod.stt_opt_in(), mod.stt_url()) == ("ARGUS_ECHO_MISO_STT_URL", "http://file-new:2")
+
+
 def test_a_malformed_explicit_url_is_still_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _opt_in()
     _clear(monkeypatch)
@@ -79,7 +127,7 @@ def test_a_malformed_explicit_url_is_still_refused(monkeypatch: pytest.MonkeyPat
 # line or a block scalar) or a list item (`- KEY=value`, quoted or not). Searching for the literal
 # `MISO_STT_URL:` skips the list form, and a same-line check never sees a value that is not on the
 # key's line, so both can copy ARGUS_WHISPER_URL and still pass.
-_MISO_STT_KEY = re.compile(r"(?<![A-Za-z0-9_])MISO_STT_URL\s*([:=])\s*")
+_MISO_STT_KEY = re.compile(r"(?<![A-Za-z0-9_])(?:ARGUS_ECHO_)?MISO_STT_URL\s*([:=])\s*")
 _BLOCK_HEADER = re.compile(r"[|>][+-]?\d*[+-]?")
 _SUITE_WHISPER = "ARGUS_WHISPER_URL"
 
@@ -183,6 +231,15 @@ _BAD_MISO_STT_COMPOSE = (
     pytest.param(
         "services:\n  miso:\n    environment:\n      MISO_STT_URL: ${ARGUS_WHISPER_URL}\n",
         id="mapping",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n      ARGUS_ECHO_MISO_STT_URL: ${ARGUS_WHISPER_URL}\n",
+        id="new-name",
+    ),
+    pytest.param(
+        "services:\n  miso:\n    environment:\n"
+        "      MISO_STT_URL: ${ARGUS_ECHO_MISO_STT_URL:-${MISO_STT_URL:-${ARGUS_WHISPER_URL:-}}}\n",
+        id="nested-fallback",
     ),
     pytest.param(
         "services:\n  miso:\n    environment:\n      MISO_STT_URL : ${ARGUS_WHISPER_URL}\n",

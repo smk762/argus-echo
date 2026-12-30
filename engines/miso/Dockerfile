@@ -42,7 +42,6 @@ RUN groupadd --gid 1000 echo \
 # Meta access. HF cache + model dir are mounted at runtime (see compose).
 ENV MISO_TTS_TOKENIZER=unsloth/Llama-3.2-1B \
     MISO_TTS_TOKENIZER_REVISION=9535bd9b1d1dea6acafbdc4813b728796aeb28da \
-    MISO_DEVICE=cuda \
     MISO_PORT=8031 \
     HF_HOME=/hf-cache \
     MISO_DATA_DIR=/data \

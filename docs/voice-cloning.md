@@ -16,7 +16,7 @@ and consent in depth; this page is what each engine does with what you send.
 | Strategy | Averages a speaker embedding across clips | One-shot: conditions on one reference | One-shot (Base model) |
 | Ideal input | 3–8 clips of 3–10 s, 6–60 s in total | **One** clean, expressive 6–15 s clip | One clean clip |
 | More clips help? | Yes, up to the conditioning window | No: the best-scoring clip is used | Takes one clip |
-| Transcript (`reference_text`) | Optional | **Needed**: a wrong or missing one degrades the clone. Without one, Miso transcribes the clips if `MISO_STT_URL` is set | Recommended |
+| Transcript (`reference_text`) | Optional | **Needed**: a wrong or missing one degrades the clone. Without one, Miso transcribes the clips if `ARGUS_ECHO_MISO_STT_URL` is set | Recommended |
 | Strength | Robust, noise-averaged timbre | Expressive prosody and emotion | Voice design and delivery instructions on the built-in speakers |
 
 ## Recording, for every engine
@@ -49,7 +49,7 @@ and consent in depth; this page is what each engine does with what you send.
 - Send its transcript as `reference_text`. Miso aligns the clone to it.
 - Pick a clip with the prosody you want (warmth, energy, pace); Miso copies emotion well.
 - You can still send several clips: they are scored and the best one is used.
-- Trim long silences at the start and end. Miso keeps the first 20 s (`MISO_REF_MAX_SECONDS`).
+- Trim long silences at the start and end. Miso keeps the first 20 s (`ARGUS_ECHO_MISO_REF_MAX_SECONDS`).
 - Miso has no tone or emotion setting; `voice_description`, `instruction` and `emotion` are ignored.
 
 ## Qwen3-TTS

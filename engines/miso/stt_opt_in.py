@@ -1,35 +1,34 @@
 """Whether Miso may send /clone-voice reference clips to a speech-to-text engine.
 
-Voice clips are personal data. An empty ``MISO_STT_URL`` means they stay on the Miso
+Voice clips are personal data. An empty ``ARGUS_ECHO_MISO_STT_URL`` means they stay on the Miso
 host: it does not fall through to the suite-wide ``ARGUS_WHISPER_URL``, which is often
 set for the whisper engine or the Wyoming bridge and is not consent to upload them.
 """
 
 from __future__ import annotations
 
-import os
-
 from argus_cortex.peers import peer_url
+from argus_cortex.settings import get
+from declared import STT_URL
 
 _OFF = "off"
-
-
-def _set(name: str) -> str:
-    return (os.environ.get(name) or "").strip()
+_OLDEST = "MISO_WHISPER_URL"
 
 
 def stt_opt_in() -> str | None:
     """The Miso variable that names an STT engine, or None when clips must not be sent.
 
-    ``MISO_STT_URL=off`` refuses even if ``MISO_WHISPER_URL`` is set. A blank
-    ``MISO_STT_URL`` falls through only to that old name, never to ``ARGUS_WHISPER_URL``.
+    ``ARGUS_ECHO_MISO_STT_URL`` (or its old name ``MISO_STT_URL``) decides when it is set anywhere, the suite file
+    included: ``off`` refuses even if the environment still has the oldest name, ``MISO_WHISPER_URL``. Only when it is
+    blank everywhere does that name count, and never ``ARGUS_WHISPER_URL``.
     """
-    own = _set("MISO_STT_URL")
+    own = STT_URL.get()
     if own:
-        return None if own.lower() == _OFF else "MISO_STT_URL"
-    legacy = _set("MISO_WHISPER_URL")
-    if legacy and legacy.lower() != _OFF:
-        return "MISO_WHISPER_URL"
+        return None if own.lower() == _OFF else (STT_URL.source() or "").partition(":")[2]
+    # nosemgrep: peer-url-fallback -- no suite-wide fallback on purpose: ARGUS_WHISPER_URL is not consent to upload clips
+    oldest = get(_OLDEST)
+    if oldest and oldest.lower() != _OFF:
+        return _OLDEST
     return None
 
 
@@ -39,14 +38,14 @@ def stt_url() -> str:
     A value that is not an absolute http(s) URL raises ``PeerRefused`` (the variable
     is named, never the value), the same as argus-cortex's peer resolver.
     """
-    if stt_opt_in() is None:
-        return ""
-    return peer_url("whisper", "MISO_STT_URL", "MISO_WHISPER_URL") or ""
+    name = stt_opt_in()
+    # Only the variable that opted in: given every name, the resolver would order them its own way.
+    return (peer_url("whisper", name) or "") if name else ""
 
 
 def suite_whisper_ignored() -> bool:
     """True when ``ARGUS_WHISPER_URL`` is set and reference clips will not be sent there."""
     if stt_opt_in() is not None:
         return False
-    raw = _set("ARGUS_WHISPER_URL")
+    raw = get("ARGUS_WHISPER_URL")
     return bool(raw) and raw.lower() != _OFF

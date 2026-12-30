@@ -844,7 +844,7 @@ class SttPeerTest(unittest.TestCase):
     """Where Miso finds the speech-to-text engine: its own variables only. The suite-wide ARGUS_WHISPER_URL
     is not an opt-in. The suite file is off in tests (conftest.py), so only these variables are read."""
 
-    NAMES = ("MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
+    NAMES = ("ARGUS_ECHO_MISO_STT_URL", "MISO_STT_URL", "MISO_WHISPER_URL", "ARGUS_WHISPER_URL")
 
     def _resolve(self, **env: str) -> str:
         with mock.patch.dict(os.environ, {**dict.fromkeys(self.NAMES, ""), **env}):
