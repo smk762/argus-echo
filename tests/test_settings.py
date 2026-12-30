@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -363,7 +364,20 @@ def _quoted_setting_names(source: str, names: set[str]) -> set[str]:
 
 
 def _dockerfile_setting_names(dockerfile: str, names: set[str]) -> set[str]:
-    return {name for name in names if re.search(rf"^(?:ENV|ARG) {re.escape(name)}=", dockerfile, re.M)}
+    found = set()
+    logical = re.sub(r"\\\s*\n", " ", dockerfile)
+    for line in logical.splitlines():
+        match = re.match(r"\s*(ENV|ARG)\s+(.+)$", line)
+        if not match:
+            continue
+        instruction, tokens = match.groups()
+        for token in shlex.split(tokens):
+            key = token.split("=", 1)[0]
+            if key in names:
+                found.add(key)
+            if instruction == "ENV" and "=" not in token:
+                break
+    return found
 
 
 @pytest.mark.parametrize(
@@ -392,6 +406,9 @@ def test_setting_name_scans_catch_single_quotes_and_escape_metacharacters() -> N
     assert _quoted_setting_names('os.getenv("STT_MODEL")', {"STT_MODEL"}) == {"STT_MODEL"}
     assert _quoted_setting_names("os.getenv('STTXMODEL')", {"STT.MODEL"}) == set()
     assert _dockerfile_setting_names("ENV STT.MODEL=1\n", {"STT.MODEL"}) == {"STT.MODEL"}
+    assert _dockerfile_setting_names("ENV STT.MODEL 1\n", {"STT.MODEL"}) == {"STT.MODEL"}
+    assert _dockerfile_setting_names("ENV A=1 STT.MODEL=2\n", {"STT.MODEL"}) == {"STT.MODEL"}
+    assert _dockerfile_setting_names("ARG STT.MODEL\n", {"STT.MODEL"}) == {"STT.MODEL"}
     assert _dockerfile_setting_names("ENV STTXMODEL=1\n", {"STT.MODEL"}) == set()
 
 
