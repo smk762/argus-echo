@@ -30,39 +30,39 @@ Native sample rate: 24 kHz (Mimi) — identical to XTTS, so no resample needed i
 the Wyoming bridge or browser PCM path.
 
 Env vars:
-  MISO_MODEL            — HF repo id or local path (default MisoLabs/MisoTTS)
-  MISO_DEVICE           — "cuda" (default) or "cpu"
+  ARGUS_ECHO_MISO_MODEL            — HF repo id or local path (default MisoLabs/MisoTTS)
+  ARGUS_ECHO_MISO_DEVICE           — "cuda" (default) or "cpu"
   MISO_PORT             — listen port (default 8034)
-  MISO_PRELOAD          — "1" to load at startup, "0" (default) lazy on first use
-  MISO_MAX_AUDIO_MS     — per-utterance ceiling (default 30000)
-  MISO_MIN_WORDS_PER_S  — slowest reading rate the length budget allows for
+  ARGUS_ECHO_MISO_PRELOAD          — "1" to load at startup, "0" (default) lazy on first use
+  ARGUS_ECHO_MISO_MAX_AUDIO_MS     — per-utterance ceiling (default 30000)
+  ARGUS_ECHO_MISO_MIN_WORDS_PER_S  — slowest reading rate the length budget allows for
                           (default 1.6). Each utterance may run for
-                          MISO_LENGTH_PAD_S + words / this, capped by
-                          MISO_MAX_AUDIO_MS. Lower it if slow voices get cut off.
-  MISO_LENGTH_PAD_S     — fixed seconds added to that budget (default 1.5)
-  MISO_FADE_IN_MS       — fade-in at the start of an utterance (default 5, 0 = off)
-  MISO_FADE_OUT_MS      — fade-out at the end of an utterance (default 30, 0 = off).
+                          ARGUS_ECHO_MISO_LENGTH_PAD_S + words / this, capped by
+                          ARGUS_ECHO_MISO_MAX_AUDIO_MS. Lower it if slow voices get cut off.
+  ARGUS_ECHO_MISO_LENGTH_PAD_S     — fixed seconds added to that budget (default 1.5)
+  ARGUS_ECHO_MISO_FADE_IN_MS       — fade-in at the start of an utterance (default 5, 0 = off)
+  ARGUS_ECHO_MISO_FADE_OUT_MS      — fade-out at the end of an utterance (default 30, 0 = off).
                           /synthesise/stream holds this much back from each chunk
                           until the next chunk or the end of the stream.
-  MISO_CONTEXT_MAX_SEGMENTS — max request `context` segments (default 2)
-  MISO_CONTEXT_MAX_SECONDS  — max total request context audio (default 20)
-  MISO_TEMPERATURE      — default sampling temperature (default 0.9).
+  ARGUS_ECHO_MISO_CONTEXT_MAX_SEGMENTS — max request `context` segments (default 2)
+  ARGUS_ECHO_MISO_CONTEXT_MAX_SECONDS  — max total request context audio (default 20)
+  ARGUS_ECHO_MISO_TEMPERATURE      — default sampling temperature (default 0.9).
                           A request `temperature`, then a clone meta.json
                           `temperature`, override this. Clamped to 0.1–1.5.
-  MISO_TOPK             — default top-k (default 50). Same override order
+  ARGUS_ECHO_MISO_TOPK             — default top-k (default 50). Same override order
                           (`topk` on the request, then meta.json). A request
                           below 1 is rejected; other overrides are clamped to 1–200.
-  MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
-  MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
-  MISO_MAX_CLIP_MB      — largest reference clip /clone-voice and /analyze-clips
+  ARGUS_ECHO_MISO_DEFAULT_SPEAKER  — integer speaker id for non-clone synth (default 0)
+  ARGUS_ECHO_MISO_REF_MAX_SECONDS  — cap on stored reference audio (default 20)
+  ARGUS_ECHO_MISO_MAX_CLIP_MB      — largest reference clip /clone-voice and /analyze-clips
                           accept, per clip (default 50); larger is 413
-  MISO_MAX_ARCHIVE_MB   — largest zip /clones/import accepts (default 64); larger is 413
-  MISO_MAX_CLIPS        — most clips one /clone-voice or /analyze-clips takes (default
-                          10). With MISO_MAX_CLIP_MB it caps the whole upload body,
+  ARGUS_ECHO_MISO_MAX_ARCHIVE_MB   — largest zip /clones/import accepts (default 64); larger is 413
+  ARGUS_ECHO_MISO_MAX_CLIPS        — most clips one /clone-voice or /analyze-clips takes (default
+                          10). With ARGUS_ECHO_MISO_MAX_CLIP_MB it caps the whole upload body,
                           which is refused before Starlette spools it to disk.
   ARGUS_ADMIN_TOKEN     — /admin/* needs `Authorization: Bearer <token>`; unset = closed (503)
                           unless the dev opt-out applies (ARGUS_ADMIN_INSECURE=1 on a loopback listener).
-  MISO_STT_URL          — echo's speech-to-text engine (whisper, `POST /transcribe`).
+  ARGUS_ECHO_MISO_STT_URL          — echo's speech-to-text engine (whisper, `POST /transcribe`).
                           When set, /clone-voice with an empty `reference_text`
                           transcribes each clip there; a failure is a 502/503/504,
                           never a silent empty transcript. An empty value means no
@@ -71,37 +71,37 @@ Env vars:
                           an explicit opt-in). MISO_WHISPER_URL is the old name and
                           still counts. `off` keeps transcription off. A value that is
                           not an http(s) URL stops the server at startup.
-  MISO_STT_TIMEOUT_S    — per-clip timeout for that call (default 60)
+  ARGUS_ECHO_MISO_STT_TIMEOUT_S    — per-clip timeout for that call (default 60)
   Idle lifecycle (unloaded → cpu → gpu, like the XTTS and ModernBERT sidecars):
-  MISO_KEEP_ALIVE_GPU   — idle s on GPU before leaving it (default 300).
+  ARGUS_ECHO_MISO_KEEP_ALIVE_GPU   — idle s on GPU before leaving it (default 300).
                           -1 = stay on GPU for ever, 0 = leave right after each request.
-  MISO_KEEP_ALIVE_CPU   — idle s parked on CPU before a full unload (default 0).
+  ARGUS_ECHO_MISO_KEEP_ALIVE_CPU   — idle s parked on CPU before a full unload (default 0).
                           0 = skip the CPU stage: drop straight from GPU to
                           unloaded, freeing system RAM (the 8B model holds ~17 GB
                           of RSS on CPU). -1 = keep it on CPU for ever.
-                          With MISO_DEVICE=cpu the model is always on CPU. If either
+                          With ARGUS_ECHO_MISO_DEVICE=cpu the model is always on CPU. If either
                           keep-alive is -1 it never unloads; otherwise the two values
                           add up to its idle time before unloading.
-  MISO_OOM_RETRY_AFTER_S — Retry-After on a 503 for a CUDA OOM (default 30).
+  ARGUS_ECHO_MISO_OOM_RETRY_AFTER_S — Retry-After on a 503 for a CUDA OOM (default 30).
                           A failed load keeps no partial copy in RAM.
 
   GPU lock watchdog (one generation at a time):
-  MISO_GEN_TIMEOUT_PAD_S, MISO_GEN_TIMEOUT_FACTOR — a generation is abandoned
+  ARGUS_ECHO_MISO_GEN_TIMEOUT_PAD_S, ARGUS_ECHO_MISO_GEN_TIMEOUT_FACTOR — a generation is abandoned
                           after PAD + FACTOR × its audio budget in s (30, 6)
-  MISO_LOCK_WAIT_S      — wait for the GPU before 503 busy (default 120, 0 = for ever)
-  MISO_STREAM_STALL_S   — stop a stream whose client stops reading (default 30)
-  MISO_STREAM_CHUNK_TIMEOUT_S — end a stream when no chunk comes for this long (60)
-  MISO_STUCK_AFTER_S    — lock held this long → /health 503 "stuck"
+  ARGUS_ECHO_MISO_LOCK_WAIT_S      — wait for the GPU before 503 busy (default 120, 0 = for ever)
+  ARGUS_ECHO_MISO_STREAM_STALL_S   — stop a stream whose client stops reading (default 30)
+  ARGUS_ECHO_MISO_STREAM_CHUNK_TIMEOUT_S — end a stream when no chunk comes for this long (60)
+  ARGUS_ECHO_MISO_STUCK_AFTER_S    — lock held this long → /health 503 "stuck"
                           (default: longest possible generation + stall + 60)
-  MISO_STUCK_EXIT       — "1" (default) exits the process when stuck, so the
+  ARGUS_ECHO_MISO_STUCK_EXIT       — "1" (default) exits the process when stuck, so the
                           container's restart policy brings it back
 
   Storage (audio_url + clone persistence):
-  MISO_STORAGE_BACKEND  — "local" (default) or "s3"
+  ARGUS_ECHO_MISO_STORAGE_BACKEND  — "local" (default) or "s3"
   MISO_DATA_DIR         — local backend root (default ./miso-data)
-  MISO_PUBLIC_URL       — public base for local audio_url (default http://<host>:<port>)
+  ARGUS_ECHO_MISO_PUBLIC_URL       — public base for local audio_url (default http://<host>:<port>)
   S3_ENDPOINT_URL / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY /
-  S3_BUCKET_NAME / S3_PUBLIC_URL  — used when MISO_STORAGE_BACKEND=s3
+  S3_BUCKET_NAME / S3_PUBLIC_URL  — used when ARGUS_ECHO_MISO_STORAGE_BACKEND=s3
 """
 
 from __future__ import annotations
@@ -233,6 +233,7 @@ from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex.store import s3_public_url
 from argus_cortex import ModelState, clamp01
 from argus_cortex import settings as suite_settings
+import declared
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from argus_cortex.limits import (
@@ -271,31 +272,31 @@ SEED_MAX = 2**32 - 1  # numpy's legacy seed range, and every engine's contract b
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-MODEL_SOURCE = os.getenv("MISO_MODEL", "MisoLabs/MisoTTS")
-DEVICE = os.getenv("MISO_DEVICE", "cuda")
+MODEL_SOURCE = declared.MODEL.get() or "MisoLabs/MisoTTS"
+DEVICE = declared.DEVICE.get() or "cuda"
 PORT = int(os.getenv("MISO_PORT", "8034"))
-PRELOAD = os.getenv("MISO_PRELOAD", "0") == "1"
-MAX_AUDIO_MS = float(os.getenv("MISO_MAX_AUDIO_MS", "30000"))
-TEMPERATURE = float(os.getenv("MISO_TEMPERATURE", "0.9"))
-TOPK = int(os.getenv("MISO_TOPK", "50"))
+PRELOAD = declared.PRELOAD.get() == "1"
+MAX_AUDIO_MS = suite_settings.get_float(declared.MAX_AUDIO_MS, 30000)
+TEMPERATURE = suite_settings.get_float(declared.TEMPERATURE, 0.9)
+TOPK = suite_settings.get_int(declared.TOPK, 50)
 # Per-request and per-clone overrides are clamped into these ranges so a typo
 # cannot push sampling into a regime that clips, rambles, or collapses.
 TEMPERATURE_MIN = 0.1
 TEMPERATURE_MAX = 1.5
 TOPK_MIN = 1
 TOPK_MAX = 200
-DEFAULT_SPEAKER = int(os.getenv("MISO_DEFAULT_SPEAKER", "0"))
+DEFAULT_SPEAKER = suite_settings.get_int(declared.DEFAULT_SPEAKER, 0)
 
 
 def _num_speakers_from_env() -> int:
-    """MISO_NUM_SPEAKERS is read once at import: a bad value stops startup rather than failing /speakers per request."""
-    raw = os.getenv("MISO_NUM_SPEAKERS", "2")
+    """ARGUS_ECHO_MISO_NUM_SPEAKERS is read once at import: a bad value stops startup rather than failing /speakers per request."""
+    raw = declared.NUM_SPEAKERS.get() or "2"
     try:
         n = int(raw)
     except ValueError:
         n = -1
     if n < 0:
-        raise ValueError(f"MISO_NUM_SPEAKERS must be a non-negative integer, got {raw!r}")
+        raise ValueError(f"{declared.NUM_SPEAKERS.name} must be a non-negative integer, got {raw!r}")
     return n
 
 
@@ -303,16 +304,16 @@ NUM_SPEAKERS = _num_speakers_from_env()
 # Incremental decode granularity for /synthesise/stream. Each Miso frame is 80 ms
 # of audio; we decode the first few frames quickly for low first-byte latency,
 # then larger batches to amortise the per-decode overhead.
-STREAM_FIRST_FRAMES = int(os.getenv("MISO_STREAM_FIRST_FRAMES", "5"))
-STREAM_DECODE_FRAMES = int(os.getenv("MISO_STREAM_DECODE_FRAMES", "12"))
-REF_MAX_SECONDS = float(os.getenv("MISO_REF_MAX_SECONDS", "20"))
+STREAM_FIRST_FRAMES = suite_settings.get_int(declared.STREAM_FIRST_FRAMES, 5)
+STREAM_DECODE_FRAMES = suite_settings.get_int(declared.STREAM_DECODE_FRAMES, 12)
+REF_MAX_SECONDS = suite_settings.get_float(declared.REF_MAX_SECONDS, 20)
 # Upload caps. A clip is cut to REF_MAX_SECONDS after decoding, but callers send
 # whole recordings to pick from: 50 MB is ~4 min of 48 kHz 16-bit stereo WAV and
 # far longer in mp3/ogg. A clone archive holds prompt.safetensors (at most
 # _MAX_PROMPT_BYTES, ~2 MB for 20 s of 24 kHz float32) and meta.json.
-MAX_CLIP_BYTES = int(float(os.getenv("MISO_MAX_CLIP_MB", "50")) * 1024 * 1024)
-MAX_ARCHIVE_BYTES = int(float(os.getenv("MISO_MAX_ARCHIVE_MB", "64")) * 1024 * 1024)
-MAX_CLIPS = int(os.getenv("MISO_MAX_CLIPS", "10"))
+MAX_CLIP_BYTES = int(suite_settings.get_float(declared.MAX_CLIP_MB, 50) * 1024 * 1024)
+MAX_ARCHIVE_BYTES = int(suite_settings.get_float(declared.MAX_ARCHIVE_MB, 64) * 1024 * 1024)
+MAX_CLIPS = suite_settings.get_int(declared.MAX_CLIPS, 10)
 # Starlette spools every multipart file to a temp file before a handler runs,
 # so read_upload's caps bound memory, not disk (smk762/voluptas#30). BodyCap
 # caps the whole body of each upload route first: its files plus form fields
@@ -327,19 +328,19 @@ _UPLOAD_BODY_CAPS = {
 # Length budget (#3): a generation may run for LENGTH_PAD_S plus the time a slow
 # reader (MIN_WORDS_PER_S) needs for the text, never more than MAX_AUDIO_MS. This
 # stops a short sentence that misses its end-of-speech frame running on for 30 s.
-MIN_WORDS_PER_S = float(os.getenv("MISO_MIN_WORDS_PER_S", "1.6"))
-LENGTH_PAD_S = float(os.getenv("MISO_LENGTH_PAD_S", "1.5"))
+MIN_WORDS_PER_S = suite_settings.get_float(declared.MIN_WORDS_PER_S, 1.6)
+LENGTH_PAD_S = suite_settings.get_float(declared.LENGTH_PAD_S, 1.5)
 # Edge fades (#5), in ms. 0 disables a fade.
-FADE_IN_MS = float(os.getenv("MISO_FADE_IN_MS", "5"))
-FADE_OUT_MS = float(os.getenv("MISO_FADE_OUT_MS", "30"))
+FADE_IN_MS = suite_settings.get_float(declared.FADE_IN_MS, 5)
+FADE_OUT_MS = suite_settings.get_float(declared.FADE_OUT_MS, 30)
 # Request context (#4): previous utterances a client sends back for continuity.
-CONTEXT_MAX_SEGMENTS = int(os.getenv("MISO_CONTEXT_MAX_SEGMENTS", "2"))
-CONTEXT_MAX_SECONDS = float(os.getenv("MISO_CONTEXT_MAX_SECONDS", "20"))
+CONTEXT_MAX_SEGMENTS = suite_settings.get_int(declared.CONTEXT_MAX_SEGMENTS, 2)
+CONTEXT_MAX_SECONDS = suite_settings.get_float(declared.CONTEXT_MAX_SECONDS, 20)
 FRAME_MS = 80  # one Miso/Mimi frame
 # Head-room on the prompt-length estimate (Mimi frame rounding, tokenizer drift).
 CONTEXT_TOKEN_MARGIN = 8
 # Fills an empty /clone-voice reference_text. Env only: a request can't point Miso at a URL.
-# An empty MISO_STT_URL does not fall through to ARGUS_WHISPER_URL. MISO_WHISPER_URL (the old name) still
+# An empty ARGUS_ECHO_MISO_STT_URL does not fall through to ARGUS_WHISPER_URL. MISO_WHISPER_URL (the old name) still
 # counts as opt-in. `off` stops there. A value that is not an http(s) URL stops the server at startup
 # (PeerRefused names the variable, never the value).
 def _stt_url() -> str:
@@ -351,28 +352,28 @@ STT_URL = _stt_url()
 STT_SOURCE = stt_opt_in() if STT_URL else None
 # ARGUS_WHISPER_URL is set, but reference clips are not uploaded there.
 STT_SUITE_WHISPER_IGNORED = suite_whisper_ignored() and not STT_URL
-STT_TIMEOUT_S = float(os.getenv("MISO_STT_TIMEOUT_S", "60"))
+STT_TIMEOUT_S = suite_settings.get_float(declared.STT_TIMEOUT_S, 60)
 # Tests swap in an httpx.MockTransport; None is a real network transport.
 _STT_TRANSPORT = None
 # Idle lifecycle: gpu → cpu → unloaded. -1 keeps the
 # model in that stage for ever, 0 leaves it at once. CPU defaults to 0 because an
 # 8B model parked on CPU holds ~17 GB of RSS, which starves a shared host.
-KEEP_ALIVE_GPU = float(os.getenv("MISO_KEEP_ALIVE_GPU", "300"))
-KEEP_ALIVE_CPU = float(os.getenv("MISO_KEEP_ALIVE_CPU", "0"))
+KEEP_ALIVE_GPU = suite_settings.get_float(declared.KEEP_ALIVE_GPU, 300)
+KEEP_ALIVE_CPU = suite_settings.get_float(declared.KEEP_ALIVE_CPU, 0)
 # Retry-After (s) on a 503 for a GPU OOM while loading or generating.
-OOM_RETRY_AFTER_S = int(os.getenv("MISO_OOM_RETRY_AFTER_S", "30"))
+OOM_RETRY_AFTER_S = suite_settings.get_int(declared.OOM_RETRY_AFTER_S, 30)
 # GPU-lock watchdog (#9). Generation runs at about a quarter of real time, so a
-# generation may take MISO_GEN_TIMEOUT_PAD_S + MISO_GEN_TIMEOUT_FACTOR × its
+# generation may take ARGUS_ECHO_MISO_GEN_TIMEOUT_PAD_S + ARGUS_ECHO_MISO_GEN_TIMEOUT_FACTOR × its
 # audio budget before it is abandoned.
-GEN_TIMEOUT_PAD_S = float(os.getenv("MISO_GEN_TIMEOUT_PAD_S", "30"))
-GEN_TIMEOUT_FACTOR = float(os.getenv("MISO_GEN_TIMEOUT_FACTOR", "6"))
+GEN_TIMEOUT_PAD_S = suite_settings.get_float(declared.GEN_TIMEOUT_PAD_S, 30)
+GEN_TIMEOUT_FACTOR = suite_settings.get_float(declared.GEN_TIMEOUT_FACTOR, 6)
 # How long a request waits for the GPU before answering 503 busy (0 = for ever).
-LOCK_WAIT_S = float(os.getenv("MISO_LOCK_WAIT_S", "120"))
+LOCK_WAIT_S = suite_settings.get_float(declared.LOCK_WAIT_S, 120)
 # A stream stops generating when its client takes no chunk for this long.
-STREAM_STALL_S = float(os.getenv("MISO_STREAM_STALL_S", "30"))
+STREAM_STALL_S = suite_settings.get_float(declared.STREAM_STALL_S, 30)
 # A stream gives up when the model produces no chunk for this long.
-STREAM_CHUNK_TIMEOUT_S = float(os.getenv("MISO_STREAM_CHUNK_TIMEOUT_S", "60"))
-STUCK_EXIT = os.getenv("MISO_STUCK_EXIT", "1") == "1"
+STREAM_CHUNK_TIMEOUT_S = suite_settings.get_float(declared.STREAM_CHUNK_TIMEOUT_S, 60)
+STUCK_EXIT = declared.STUCK_EXIT.get() == "1"
 STUCK_CHECK_S = 15.0
 
 
@@ -382,13 +383,13 @@ def _generation_deadline_s(max_audio_ms: float) -> float:
 
 
 # Past any legitimate hold: the longest generation, then a stalled hand-off.
-STUCK_AFTER_S = float(os.getenv("MISO_STUCK_AFTER_S", "0")) or (
+STUCK_AFTER_S = suite_settings.get_float(declared.STUCK_AFTER_S, 0) or (
     _generation_deadline_s(MAX_AUDIO_MS) + STREAM_STALL_S + 60.0
 )
 
 SAMPLE_RATE = 24000  # Mimi codec output; confirmed from generator.sample_rate at load
-ANALYZE_SCORE_THRESHOLD = float(os.getenv("MISO_ANALYZE_THRESHOLD", "60"))
-REF_PREPROCESS = os.getenv("MISO_PREPROCESS", "1") == "1"
+ANALYZE_SCORE_THRESHOLD = suite_settings.get_float(declared.ANALYZE_THRESHOLD, 60)
+REF_PREPROCESS = declared.PREPROCESS.get() == "1"
 
 # Miso supports English only.
 SUPPORTED_LANGS = ["en"]
@@ -422,9 +423,9 @@ _CLONE_CACHE_MAX = 50
 # The XTTS contract uploads WAVs and clone artifacts to MinIO and returns public
 # URLs. The default is a local filesystem backend that this service serves at
 # GET /media/<key>, so no object store is needed. Switch to S3 (same layout)
-# with MISO_STORAGE_BACKEND=s3.
+# with ARGUS_ECHO_MISO_STORAGE_BACKEND=s3.
 
-STORAGE_BACKEND = os.getenv("MISO_STORAGE_BACKEND", "local").strip().lower()
+STORAGE_BACKEND = (declared.STORAGE_BACKEND.get() or "local").lower()
 DATA_DIR = os.path.abspath(os.getenv("MISO_DATA_DIR", os.path.join(os.getcwd(), "miso-data")))
 
 
@@ -448,14 +449,14 @@ def _detect_outbound_ip() -> str:
 
 
 def _default_public_url() -> str:
-    explicit = os.getenv("MISO_PUBLIC_URL", "").strip().rstrip("/")
+    explicit = (declared.PUBLIC_URL.get() or "").rstrip("/")
     if explicit:
         return explicit
-    host = os.getenv("MISO_PUBLIC_HOST", "").strip()
+    host = declared.PUBLIC_HOST.get() or ""
     if host:
         if "/" in host or any(ch.isspace() for ch in host):
             raise ValueError(
-                f"MISO_PUBLIC_HOST must be a host only, not a URL (got {host!r}); use MISO_PUBLIC_URL for a full URL"
+                f"ARGUS_ECHO_MISO_PUBLIC_HOST must be a host only, not a URL (got {host!r}); use ARGUS_ECHO_MISO_PUBLIC_URL for a full URL"
             )
         candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
         if ":" in candidate or host.startswith("[") or host.endswith("]"):
@@ -463,8 +464,8 @@ def _default_public_url() -> str:
                 ipaddress.ip_address(candidate)
             except ValueError as exc:
                 raise ValueError(
-                    f"MISO_PUBLIC_HOST takes a host only, not host:port (got {host!r}); "
-                    "use MISO_PUBLIC_URL for a full URL"
+                    f"ARGUS_ECHO_MISO_PUBLIC_HOST takes a host only, not host:port (got {host!r}); "
+                    "use ARGUS_ECHO_MISO_PUBLIC_URL for a full URL"
                 ) from exc
     bind = _bind_host().strip()
     if bind.startswith("[") and bind.endswith("]"):
@@ -621,7 +622,7 @@ class S3Storage(Storage):
         self.secret_key = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
         if not (self.access_key and self.secret_key):
             raise RuntimeError(
-                "MISO_STORAGE_BACKEND=s3 needs S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY; there are no defaults"
+                "ARGUS_ECHO_MISO_STORAGE_BACKEND=s3 needs S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY; there are no defaults"
             )
         # Refuse an endpoint or bucket boto3 can't use here, at startup, rather than on the first put_object after
         # a clip has been rendered (XTTS and Qwen do the same; INVARIANTS.md).
@@ -788,8 +789,8 @@ class MisoModelManager:
     """Lazy three-state lifecycle (unloaded → cpu → gpu), mirroring the XTTS
     sidecar. Miso is a single graph, so device moves are plain .to().
 
-    Idle: MISO_KEEP_ALIVE_GPU s after the last request the model leaves the GPU,
-    either parked on CPU for MISO_KEEP_ALIVE_CPU s or (CPU = 0) unloaded at once.
+    Idle: ARGUS_ECHO_MISO_KEEP_ALIVE_GPU s after the last request the model leaves the GPU,
+    either parked on CPU for ARGUS_ECHO_MISO_KEEP_ALIVE_CPU s or (CPU = 0) unloaded at once.
     A request is "in flight" from hold() until it releases the GPU lock; the
     evict loop never demotes or unloads under one."""
 
@@ -857,7 +858,7 @@ class MisoModelManager:
         }
 
     async def acquire_gen(self, request_id: str, endpoint: str, **log_fields) -> bool:
-        """Wait up to MISO_LOCK_WAIT_S for the GPU lock. False → caller answers 503.
+        """Wait up to ARGUS_ECHO_MISO_LOCK_WAIT_S for the GPU lock. False → caller answers 503.
 
         On True the caller must hand the lock to run_locked() without awaiting
         anything in between; run_locked() releases it when the work returns."""
@@ -966,7 +967,7 @@ class MisoModelManager:
             _empty_cuda_cache()
 
     async def ensure_ready(self) -> None:
-        """Load or promote the model to MISO_DEVICE. Raises MisoLoadError.
+        """Load or promote the model to ARGUS_ECHO_MISO_DEVICE. Raises MisoLoadError.
 
         A failed load or promotion keeps nothing: no partial copy stays in RAM
         or VRAM, so a GPU OOM can simply be retried later.
@@ -1282,8 +1283,8 @@ _DEFAULT_TOPK = _coerce_topk(TOPK) or 50
 def _sampling_params(req, meta: dict | None) -> tuple[float, int]:
     """Resolve temperature and top-k.
 
-    Request fields win, then the clone's meta.json, then MISO_TEMPERATURE /
-    MISO_TOPK. Out-of-range numbers are clamped; junk in meta.json is ignored
+    Request fields win, then the clone's meta.json, then ARGUS_ECHO_MISO_TEMPERATURE /
+    ARGUS_ECHO_MISO_TOPK. Out-of-range numbers are clamped; junk in meta.json is ignored
     so a hand-edited sidecar cannot fail synthesis.
     """
     if not isinstance(meta, dict):
@@ -1415,7 +1416,7 @@ def _word_count(text: str) -> int:
 
 def _max_audio_ms_for(text: str) -> float:
     """Longest audio this text may produce: a slow reading plus a pad, at most
-    MISO_MAX_AUDIO_MS. Words, not characters, so numbers written out as words
+    ARGUS_ECHO_MISO_MAX_AUDIO_MS. Words, not characters, so numbers written out as words
     stay proportionate; digit strings count roughly one word per digit."""
     if MIN_WORDS_PER_S <= 0:
         return MAX_AUDIO_MS
@@ -1878,10 +1879,10 @@ _stt_token_refusal_logged = False
 
 
 def _stt_auth_headers() -> dict[str, str]:
-    """Bearer header for MISO_STT_URL when MISO_STT_TOKEN or ARGUS_ECHO_API_TOKEN is set. Never crosses plain http
+    """Bearer header for ARGUS_ECHO_MISO_STT_URL when ARGUS_ECHO_MISO_STT_TOKEN or ARGUS_ECHO_API_TOKEN is set. Never crosses plain http
     to a host that is neither loopback nor listed in ARGUS_PLAIN_HTTP_KEY_HOSTS (argus-cortex's rule)."""
     global _stt_token_refusal_logged
-    token = (suite_settings.get("MISO_STT_TOKEN") or API_TOKEN.get() or "").strip()
+    token = declared.STT_TOKEN.get() or API_TOKEN.get() or ""
     if not token:
         return {}
     if host := plaintext_credential_host(STT_URL):
@@ -1897,7 +1898,7 @@ def _stt_auth_headers() -> dict[str, str]:
 
 
 def _transcribe_clips(pieces: list, language: str) -> tuple[str, dict]:
-    """Transcribe each clip's stored audio on MISO_STT_URL, in clip order.
+    """Transcribe each clip's stored audio on ARGUS_ECHO_MISO_STT_URL, in clip order.
 
     Returns the joined transcript and what to record about it in meta.json.
     Raises STTError on any failure, and when every clip comes back empty: a
@@ -1935,7 +1936,7 @@ def _transcribe_clips(pieces: list, language: str) -> tuple[str, dict]:
                         info[key] = body[key]
     except httpx.TimeoutException as exc:
         raise STTError(
-            f"Speech-to-text engine timed out after {STT_TIMEOUT_S:g} s (MISO_STT_TIMEOUT_S)", status=504
+            f"Speech-to-text engine timed out after {STT_TIMEOUT_S:g} s (ARGUS_ECHO_MISO_STT_TIMEOUT_S)", status=504
         ) from exc
     except httpx.HTTPError as exc:
         raise STTError(f"Speech-to-text engine unreachable: {exc}", status=503, retry_after="5") from exc
@@ -2077,7 +2078,7 @@ class SynthesiseRequest(BaseModel):
     # Speaking rate, time-stretched after synthesis: 0.7 to 1.5, clamped (see _effective_speed).
     speed: Optional[float] = None
     device: Optional[str] = None             # XTTS-only ("cpu"); unused by Miso, accepted for compat
-    # None → clone meta.json (when present) → MISO_TEMPERATURE / MISO_TOPK.
+    # None → clone meta.json (when present) → ARGUS_ECHO_MISO_TEMPERATURE / ARGUS_ECHO_MISO_TOPK.
     temperature: Optional[float] = Field(default=None, allow_inf_nan=False)
     # 0 and negative crash or disable top-k. Larger than the codebook is clamped in sample_topk.
     topk: Optional[int] = Field(default=None, ge=1)
@@ -2338,12 +2339,12 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
 
     Instead of decoding the whole clip up front, Mimi frames are decoded
     incrementally (see ``Generator.generate_stream``) and emitted as soon as they
-    are produced, so first-byte latency is ~``MISO_STREAM_FIRST_FRAMES`` × 80 ms
+    are produced, so first-byte latency is ~``ARGUS_ECHO_MISO_STREAM_FIRST_FRAMES`` × 80 ms
     of generation rather than the full clip. Byte layout (pcm_f32le, mono, 24 kHz)
     is identical to the XTTS sidecar, so the Wyoming bridge and browser live
     playback path are unchanged.
 
-    The utterance is faded in and out. The last MISO_FADE_OUT_MS of each chunk
+    The utterance is faded in and out. The last ARGUS_ECHO_MISO_FADE_OUT_MS of each chunk
     is held back until the next chunk arrives or the stream ends, so the
     concatenated stream equals the faded /synthesise audio.
 
@@ -2351,7 +2352,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
     the base64 of the bytes this endpoint returned for them.
 
     A stream that fails after the 200 headers (a generation error, the
-    generation deadline, or no chunk within MISO_STREAM_CHUNK_TIMEOUT_S) is
+    generation deadline, or no chunk within ARGUS_ECHO_MISO_STREAM_CHUNK_TIMEOUT_S) is
     aborted: the connection closes without the chunked body's terminator, so a
     client sees an incomplete response, never a clean EOF on truncated audio
     (which it might otherwise send back as ``context``).
@@ -2392,7 +2393,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         # lock for good (#9). Between chunks the producer checks `stop` and a
         # deadline, and it gives up on a client that stops reading. A step that hangs
         # inside the model reaches no check and keeps the lock: _stuck_watchdog()
-        # exits the process for that (MISO_STUCK_EXIT).
+        # exits the process for that (ARGUS_ECHO_MISO_STUCK_EXIT).
         request_id = str(uuid.uuid4())
         if not await _mgr.acquire_gen(request_id, "stream", voice_clone_id=req.voice_clone_id):
             return _busy_response()
@@ -2410,7 +2411,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
 
             Blocks while the queue is full (backpressure), but never for ever: it
             gives up once the stream is stopped or the client takes nothing for
-            MISO_STREAM_STALL_S."""
+            ARGUS_ECHO_MISO_STREAM_STALL_S."""
             put = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
             since = time.monotonic()
             while True:
@@ -2452,7 +2453,7 @@ async def synthesise_stream(req: SynthesiseRequest, request: Request = None):
         async def _next_item():
             """The next queued item. When the producer gave up on a stalled client it
             queues nothing more, so the stream ends as soon as the queue is drained,
-            not after MISO_STREAM_CHUNK_TIMEOUT_S. Otherwise that timeout still applies."""
+            not after ARGUS_ECHO_MISO_STREAM_CHUNK_TIMEOUT_S. Otherwise that timeout still applies."""
             end = time.monotonic() + STREAM_CHUNK_TIMEOUT_S
             while True:
                 try:
@@ -2632,10 +2633,10 @@ async def analyze_clips(request: Request):
 
     Reads the ``audio`` multipart parts directly (robust to the lone-file-list
     body-parsing quirk in some Starlette versions)."""
-    too_many = JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
+    too_many = JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (ARGUS_ECHO_MISO_MAX_CLIPS)"})
     try:
         # BodyCap bounds the bytes; these bound how many parts get spooled within them.
-        # nosemgrep: unbounded-read -- BodyCap (added to the app above) refuses a body over MISO_MAX_CLIPS clips
+        # nosemgrep: unbounded-read -- BodyCap (added to the app above) refuses a body over ARGUS_ECHO_MISO_MAX_CLIPS clips
         form = await request.form(max_files=MAX_CLIPS, max_fields=_MAX_FORM_FIELDS)
     except StarletteHTTPException as exc:
         if "Too many files" in str(exc.detail):
@@ -2710,15 +2711,15 @@ async def clone_voice(
     """Create a one-shot Miso clone from one or more reference clips.
 
     Clips are standardised (mono → 24 kHz → high-pass → VAD trim → loudness),
-    concatenated (capped at MISO_REF_MAX_SECONDS) and stored with their
+    concatenated (capped at ARGUS_ECHO_MISO_REF_MAX_SECONDS) and stored with their
     transcript + speaker as `voice_clones/{companion_id}/prompt.safetensors`, plus a
     `meta.json` sidecar — the same layout the XTTS sidecar uses, so /clones,
     download and import are unchanged. `reference_text` is the transcript of the
-    reference audio; if empty and MISO_STT_URL is set, each stored clip is
+    reference audio; if empty and ARGUS_ECHO_MISO_STT_URL is set, each stored clip is
     transcribed there (in `language`) and meta.json records
     `reference_text_source: "stt"`. A `reference_text` that no longer matches the
     stored audio (a clip failed preprocessing, or the cap cut the reference) is
-    replaced the same way, or refused with 422 when MISO_STT_URL is unset.
+    replaced the same way, or refused with 422 when ARGUS_ECHO_MISO_STT_URL is unset.
     """
     consent_id, consent_error = _consent_from_form(consent_id)
     if consent_error:
@@ -2737,7 +2738,7 @@ async def clone_voice(
     if not clips:
         return JSONResponse(status_code=422, content={"error": "At least one reference clip is required"})
     if len(clips) > MAX_CLIPS:
-        return JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (MISO_MAX_CLIPS)"})
+        return JSONResponse(status_code=422, content={"error": f"At most {MAX_CLIPS} clips (ARGUS_ECHO_MISO_MAX_CLIPS)"})
 
     import torch
 
@@ -2806,7 +2807,7 @@ async def clone_voice(
         ref_text_discarded = (
             f"{len(clips) - len(segments)} clip(s) failed preprocessing"
             if len(segments) < len(clips)
-            else f"the reference was cut to MISO_REF_MAX_SECONDS ({REF_MAX_SECONDS:g} s)"
+            else f"the reference was cut to ARGUS_ECHO_MISO_REF_MAX_SECONDS ({REF_MAX_SECONDS:g} s)"
         )
         if not STT_URL:
             return JSONResponse(
@@ -2837,7 +2838,7 @@ async def clone_voice(
         logger.warning(
             "clone_stt_suite_fallback_ignored",
             companion_id=companion_id,
-            reason="MISO_STT_URL is unset; ARGUS_WHISPER_URL is not an opt-in for reference clips",
+            reason="ARGUS_ECHO_MISO_STT_URL is unset; ARGUS_WHISPER_URL is not an opt-in for reference clips",
         )
 
     speaker = DEFAULT_SPEAKER
@@ -2858,7 +2859,7 @@ async def clone_voice(
         "num_clips": num_clips,
         "total_seconds": total_seconds,
         "has_transcript": bool(ref_text),
-        # "request" (the caller's reference_text), "stt" (machine-made via MISO_STT_URL) or null.
+        # "request" (the caller's reference_text), "stt" (machine-made via ARGUS_ECHO_MISO_STT_URL) or null.
         "reference_text_source": ref_text_source,
         **({"reference_text_stt": stt_info} if stt_info else {}),
         # Why the caller's reference_text was replaced by STT's.
@@ -3375,7 +3376,7 @@ async def list_speakers():
 
 # What shapes the audio besides the weights and the code: two builds of one revision can install different
 # libraries (#32), so /health names them. Read once (importlib.metadata, and torch for CUDA and cuDNN).
-RUNTIME_PACKAGES = ("moshi", "transformers", "torchaudio", "numpy")
+RUNTIME_PACKAGES = ("moshi", "tokenizers", "torchaudio", "numpy")
 
 
 @functools.lru_cache(maxsize=1)

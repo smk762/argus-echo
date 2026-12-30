@@ -285,7 +285,7 @@ def _engine_server_sources() -> list[Path]:
 
 
 def test_no_engine_takes_the_stt_url_from_a_request_field() -> None:
-    # Miso's MISO_STT_URL is env only: a caller must not redirect clone clips (or any other STT hop) by naming a URL.
+    # Miso's ARGUS_ECHO_MISO_STT_URL is env only: a caller must not redirect clone clips (or any other STT hop) by naming a URL.
     offenders = []
     for path in _engine_server_sources():
         hits = _request_stt_url_reads(path.read_text())
@@ -2537,14 +2537,14 @@ def test_a_peak_comment_only_applies_to_the_resident_it_precedes() -> None:
 
 def test_the_miso_cpu_idle_docs_keep_the_never_unload_sentinel() -> None:
     doc = (ROOT / "docs" / "miso-config.md").read_text()
-    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
+    paragraph = re.search(r"With `ARGUS_ECHO_MISO_DEVICE=cpu`.*?(?=\n## )", doc, re.S)
     assert paragraph, "miso-config.md has no CPU-only idle paragraph"
     text = paragraph.group(0)
     assert "-1" in text and "never unloads" in text, text
 
 
 def _miso_cpu_idle_qualifies_sum(doc: str) -> bool:
-    paragraph = re.search(r"With `MISO_DEVICE=cpu`.*?(?=\n## |\Z)", doc, re.S)
+    paragraph = re.search(r"With `ARGUS_ECHO_MISO_DEVICE=cpu`.*?(?=\n## |\Z)", doc, re.S)
     if not paragraph:
         return False
     flat = " ".join(paragraph.group(0).split())
@@ -2567,10 +2567,10 @@ def test_the_miso_cpu_idle_docs_qualify_the_added_together_sum() -> None:
     doc = (ROOT / "docs" / "miso-config.md").read_text()
     assert _miso_cpu_idle_qualifies_sum(doc), doc
     assert not _miso_cpu_idle_qualifies_sum(
-        "With `MISO_DEVICE=cpu` a negative value never unloads. -1 + 300 = 299 s added together.\n## Next"
+        "With `ARGUS_ECHO_MISO_DEVICE=cpu` a negative value never unloads. -1 + 300 = 299 s added together.\n## Next"
     )
     assert not _miso_cpu_idle_qualifies_sum(
-        "With `MISO_DEVICE=cpu` a negative value never unloads: a negative value is never added. "
+        "With `ARGUS_ECHO_MISO_DEVICE=cpu` a negative value never unloads: a negative value is never added. "
         "Its timeout is 300 s added together.\n## Next"
     )
 

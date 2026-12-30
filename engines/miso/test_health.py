@@ -78,7 +78,7 @@ class HealthTest(unittest.TestCase):
     def test_health_reports_the_runtime_libraries(self):
         """#32: the library versions that shape the audio (null for one that isn't installed)."""
         runtime = TestClient(srv.app).get("/health").json()["image"]["runtime"]
-        expected = {"python", "torch", "cuda", "cudnn", "moshi", "transformers", "torchaudio", "numpy"}
+        expected = {"python", "torch", "cuda", "cudnn", "moshi", "tokenizers", "torchaudio", "numpy"}
         self.assertEqual(set(runtime), expected)
         self.assertTrue(runtime["python"])
 

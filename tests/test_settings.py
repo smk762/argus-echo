@@ -25,6 +25,8 @@ RENAMED = {
 WHISPER = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_WHISPER_")}
 # Grok's had one: GROK_* in both.
 GROK = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_GROK_") and s.name not in RENAMED}
+# Miso's had one, MISO_*, and Miso reads one older name for its STT URL by itself (stt_opt_in.py).
+MISO = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_MISO_")}
 # XTTS's had one, XTTS_*; Qwen's had two, as Whisper's did: QWEN_* in .env and TTS_* in the container.
 XTTS = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_XTTS_")}
 QWEN = {s.name: s.aliases[0] for s in SETTINGS if s.name.startswith("ARGUS_ECHO_QWEN_")}
@@ -91,7 +93,41 @@ QWEN_ENGINE_ONLY = {
         "ANALYZE_THRESHOLD",
     )
 }
-ENGINE_ONLY = WHISPER_ENGINE_ONLY | GROK_ENGINE_ONLY | XTTS_ENGINE_ONLY | QWEN_ENGINE_ONLY
+MISO_ENGINE_ONLY = {
+    f"ARGUS_ECHO_MISO_{name}"
+    for name in (
+        "DEVICE",
+        "OOM_RETRY_AFTER_S",
+        "PUBLIC_HOST",
+        "TEMPERATURE",
+        "TOPK",
+        "DEFAULT_SPEAKER",
+        "NUM_SPEAKERS",
+        "MAX_AUDIO_MS",
+        "MIN_WORDS_PER_S",
+        "LENGTH_PAD_S",
+        "FADE_IN_MS",
+        "FADE_OUT_MS",
+        "STREAM_FIRST_FRAMES",
+        "STREAM_DECODE_FRAMES",
+        "CONTEXT_MAX_SEGMENTS",
+        "CONTEXT_MAX_SECONDS",
+        "REF_MAX_SECONDS",
+        "PREPROCESS",
+        "ANALYZE_THRESHOLD",
+        "MAX_CLIP_MB",
+        "MAX_ARCHIVE_MB",
+        "MAX_CLIPS",
+        "GEN_TIMEOUT_PAD_S",
+        "GEN_TIMEOUT_FACTOR",
+        "LOCK_WAIT_S",
+        "STREAM_STALL_S",
+        "STREAM_CHUNK_TIMEOUT_S",
+        "STUCK_AFTER_S",
+        "STUCK_EXIT",
+    )
+}
+ENGINE_ONLY = MISO_ENGINE_ONLY | WHISPER_ENGINE_ONLY | GROK_ENGINE_ONLY | XTTS_ENGINE_ONLY | QWEN_ENGINE_ONLY
 # Read by the docker compose command or compose.suite.yaml, or only by a server started by hand.
 NOT_IN_COMPOSE = {
     "COMPOSE_FILE",
@@ -161,7 +197,10 @@ def test_env_example_is_the_one_the_settings_render() -> None:
 
 
 def test_every_host_variable_of_compose_is_declared() -> None:
-    assert set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK | XTTS | QWEN | WYOMING).values()) == PEER_URLS
+    assert (
+        set(COMPOSE) - set(BY_NAME) - set((RENAMED | WHISPER | GROK | XTTS | QWEN | WYOMING | MISO).values())
+        == PEER_URLS
+    )
     assert set(BY_NAME) - set(COMPOSE) == NOT_IN_COMPOSE
 
 
@@ -218,9 +257,9 @@ def test_the_host_variable_scan_reads_nested_and_passed_through_names() -> None:
 
 def test_the_renamed_settings_keep_their_old_names() -> None:
     assert {s.name: s.aliases for s in SETTINGS if s.aliases} == {
-        new: (old,) for new, old in (RENAMED | WHISPER | GROK | XTTS | QWEN | WYOMING).items()
+        new: (old,) for new, old in (RENAMED | WHISPER | GROK | XTTS | QWEN | WYOMING | MISO).items()
     }
-    for engine in (WHISPER, GROK, XTTS, QWEN, WYOMING):
+    for engine in (WHISPER, GROK, XTTS, QWEN, WYOMING, MISO):
         assert engine and all(new == f"ARGUS_ECHO_{old}" for new, old in engine.items())
 
 
@@ -247,7 +286,7 @@ def test_every_engine_declares_its_access_settings() -> None:
     bridge = {s.name for s in _load(ROOT / "engines/wyoming/declared.py") if "_WYOMING_" in s.name}
     assert bridge
     assert {path.parent.name: {s.name for s in _load(path)} for path in DECLARED} == {
-        "miso": caller | clone,
+        "miso": caller | clone | set(MISO) | MISO_ENGINE_ONLY,
         "xtts": caller | clone | set(XTTS) | XTTS_ENGINE_ONLY,
         "qwen": caller | clone | set(QWEN) | QWEN_ENGINE_ONLY,
         "grok": caller | clone | {"ARGUS_ECHO_GROK_SYNTHESIS_INSECURE"} | set(GROK) | GROK_ENGINE_ONLY,
@@ -288,6 +327,20 @@ def test_compose_hands_grok_each_setting_under_both_names() -> None:
             assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
 
 
+def test_compose_hands_miso_each_setting_under_both_names() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    for new, old in MISO.items():
+        if new in {"ARGUS_ECHO_MISO_STT_URL", "ARGUS_ECHO_MISO_STT_TOKEN"}:
+            # Passed only when set. The old name carries `off` to an older image; blank there is unset.
+            assert len(re.findall(rf"^      {new}:(?:\s+#.*)?$", compose, re.M)) == 1, new
+            value, names = re.escape(f"${{{new}:-${{{old}:-}}}}"), (old,)
+        else:
+            default = BY_NAME[new].default or "http://localhost:${MISO_PORT:-8140}"
+            value, names = re.escape(f"${{{new}:-${{{old}:-{default}}}}}"), (new, old)
+        for name in names:
+            assert len(re.findall(rf"^      {name}: {value}(?:\s+#.*)?$", compose, re.M)) == 1, name
+
+
 def test_compose_hands_a_bridge_each_setting_under_both_names() -> None:
     # An older image that missed TTS_URL would send Home Assistant's text, and the bridge's token, to another engine.
     compose = (ROOT / "compose.yaml").read_text()
@@ -320,6 +373,8 @@ def _dockerfile_setting_names(dockerfile: str, names: set[str]) -> set[str]:
         ("grok", "grok_server.py"),
         ("xtts", "xtts_server.py"),
         ("qwen", "tts_server.py"),
+        ("miso", "miso_server.py"),
+        ("miso", "stt_opt_in.py"),
         ("wyoming", "tts_bridge.py"),
         ("wyoming", "asr_bridge.py"),
     ],

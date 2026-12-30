@@ -195,7 +195,7 @@ class Weights(BaseModel):
 class SynthesiseResponse(BaseModel):
     """The body of a ``POST /synthesise`` answer. ``checkpoint`` and ``weights_fingerprint`` name the weights that
     generated the utterance, read under its model lease (XTTS, Qwen; Miso reports none). Every TTS engine returns
-    ``engine``, ``model`` (Qwen's slot, XTTS's checkpoint or ``xtts-v2``, Miso's ``MISO_MODEL``, Grok's voice id),
+    ``engine``, ``model`` (Qwen's slot, XTTS's checkpoint or ``xtts-v2``, Miso's ``ARGUS_ECHO_MISO_MODEL``, Grok's voice id),
     ``clone`` (the ``voice_clone_id``, or ``None``) and ``renderer`` (``local`` or ``xai``) so a client can label
     generated speech. Pin these, not a ``/health`` read, since another client can load other weights between."""
 

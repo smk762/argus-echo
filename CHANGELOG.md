@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+Only Miso changes; the other engines are as in 0.6.0.
+
+**Before upgrading Miso:**
+
+1. If you turned off `MISO_PREPROCESS` or `MISO_STUCK_EXIT` by leaving it blank, set `0`. Blank now means the default.
+2. If `MISO_TTS_TOKENIZER` names a tokenizer of your own, check that it has `tokenizer.json` and
+   `tokenizer_config.json`. The default has both.
+
+The old setting names still work; rename them when it suits.
+
+### Changed
+
+- Miso's settings are named `ARGUS_ECHO_MISO_<NAME>` (smk762/argus-cortex#409), the last of echo's to move. The old
+  `MISO_<NAME>` still works and logs a warning; the new name wins when both are set. Compose passes both, so an older image
+  still gets its settings; a new one logs that it ignores each old one. `off` in `ARGUS_ECHO_MISO_STT_URL` or
+  `MISO_STT_URL` still refuses to send reference clips anywhere, even while `MISO_WHISPER_URL` is set. `stt_source` in
+  `/health` names the variable that opted in, so it can now be the new name. `MISO_PORT`, `MISO_DATA_DIR`,
+  `MISO_NO_CUDA_GRAPH`, `MISO_S3_*` and `MISO_TTS_TOKENIZER*` keep their names.
+- Miso starts with the default, and logs a warning, when a number setting isn't a number; it used to stop at startup, and
+  still does for `ARGUS_ECHO_MISO_NUM_SPEAKERS`. A blank setting now means the default: a blank `MISO_PREPROCESS` or
+  `MISO_STUCK_EXIT` used to turn it off; use `0`.
+
+### Security
+
+- Miso's image has pyarrow 27.0.0. 24.0.0 bundles a Brotli decoder that can write out of bounds. pyarrow comes in through
+  torchtune's `datasets`; Miso's own code doesn't use it.
+- Miso no longer installs transformers. Versions before 5.25.0 have a flaw in its `serve` command, which Miso never ran;
+  Miso used the package only to load its text tokenizer, and now does that with `tokenizers`. The token ids are the
+  same. `/health` lists `tokenizers` in place of `transformers` under `image.runtime`. **Migration:** a tokenizer of your
+  own in `MISO_TTS_TOKENIZER` needs `tokenizer.json` and `tokenizer_config.json`; the default has both.
+
 ## [0.6.0] - 2026-12-30
 
 **Before upgrading** (each item is explained below; coming from 0.4.0 or older, follow the 0.5.0 list first):

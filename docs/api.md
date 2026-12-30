@@ -74,7 +74,7 @@ the weights that generated this utterance: `checkpoint` (the name loaded with `/
 and `weights_fingerprint` (see [Weights fingerprint](#weights-fingerprint)). Qwen also adds `model`, the slot that
 spoke it: `base` for a `voice_clone_id`, `custom_voice` for a built-in `speaker` and a `voice_description`; its
 `checkpoint` and `weights_fingerprint` are that slot's. Every TTS engine also returns `engine`, `model`
-(Qwen's slot, XTTS's checkpoint or `xtts-v2`, Miso's `MISO_MODEL`, Grok's voice id), `clone` (the
+(Qwen's slot, XTTS's checkpoint or `xtts-v2`, Miso's `ARGUS_ECHO_MISO_MODEL`, Grok's voice id), `clone` (the
 `voice_clone_id`, or `null`) and `renderer` (`local` on Miso, XTTS and Qwen; `xai` on Grok, where a third party
 rendered the audio).
 
@@ -100,7 +100,7 @@ weights generating the stream, with the other headers, before the first byte:
 | --- | --- | --- |
 | `X-Echo-Checkpoint` | XTTS, Qwen | The checkpoint name, percent-encoded (`forge/run%207`); empty for stock weights |
 | `X-Echo-Weights` | XTTS, Qwen | The [weights fingerprint](#weights-fingerprint) |
-| `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id. Percent-encoded |
+| `X-Echo-Model` | every TTS engine | Qwen: `base` or `custom_voice`, as `model` above. Miso: `ARGUS_ECHO_MISO_MODEL`. XTTS: the checkpoint, or `xtts-v2` for stock. Grok: the voice id. Percent-encoded |
 | `X-Echo-Engine` | every TTS engine | `miso`, `xtts-v2`, `qwen-tts` or `grok` |
 | `X-Echo-Clone` | every TTS engine | The `voice_clone_id` that spoke it, as the request sent it (full key or bare id), percent-encoded; empty when none was used |
 | `X-Echo-Renderer` | every TTS engine | `local` on Miso, XTTS and Qwen; `xai` on Grok (a third party rendered the audio) |
@@ -219,7 +219,7 @@ On XTTS and Qwen, `GET /speakers` loads the model if it is not loaded.
 Miso needs it), `companion_id` (`^[A-Za-z0-9_-]{1,64}$`) and optional `consent_id` (the consent record id
 mask recorded; stored in the clone's `meta.json`, or on Grok in `GROK_DATA_DIR/consent.json` against xAI's
 voice id). `ARGUS_ECHO_REQUIRE_CONSENT=1` refuses a clone, or an imported archive, that names none. Miso fills an empty `reference_text` from the
-speech-to-text engine when `MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
+speech-to-text engine when `ARGUS_ECHO_MISO_STT_URL` names one (see [miso-api.md](miso-api.md#post-clone-voice)). A clone is stored as
 `voice_clones/<companion_id>/prompt.safetensors` with a `meta.json`. To speak with it, send the `voice_clone_id` that
 `/clone-voice` (and `/clones/import`, and each entry of `GET /clones`) returns, the full key
 `voice_clones/<companion_id>/prompt.pt`, or the bare `companion_id`: Miso, XTTS and Qwen take both as the same clone,
@@ -300,7 +300,7 @@ Two blocks identify what is running, so a client (argus-proof's run manifest) ca
   library versions that shape the output, read once from the running process: `python`, and on the torch engines
   `torch`, `cuda` and `cudnn` (torch's own build), then each engine's libraries: `coqui-tts`, `transformers`,
   `torchaudio`, `numpy` (XTTS); `qwen-tts`, `transformers`, `accelerate`, `torchaudio`, `numpy` (Qwen); `moshi`,
-  `transformers`, `torchaudio`, `numpy` (Miso); `faster-whisper`, `ctranslate2`, `nvidia-cublas-cu12`,
+  `tokenizers`, `torchaudio`, `numpy` (Miso); `faster-whisper`, `ctranslate2`, `nvidia-cublas-cu12`,
   `nvidia-cudnn-cu12`, `numpy` (Whisper). A library that isn't installed is `null`. Two builds of one revision can
   install different versions, which is why `runtime` is there. The image **digest** is not there: it only exists
   once the image is built, and a running container cannot read it (nor the OCI labels the release sets). Take it
@@ -324,7 +324,7 @@ Two blocks identify what is running, so a client (argus-proof's run manifest) ca
   failed load clears them, and so does a failed Qwen move between devices, which frees the models: nothing is
   loaded, so nothing is reported.
 
-Each engine loads its model on first use and leaves the GPU after an idle period (`MISO_KEEP_ALIVE_GPU`,
+Each engine loads its model on first use and leaves the GPU after an idle period (`ARGUS_ECHO_MISO_KEEP_ALIVE_GPU`,
 `ARGUS_ECHO_XTTS_KEEP_ALIVE_GPU`, `ARGUS_ECHO_QWEN_KEEP_ALIVE_GPU`). The admin routes move it on demand:
 
 | Route | Effect |
