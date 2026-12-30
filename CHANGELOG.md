@@ -6,6 +6,9 @@
 
 - Miso's image has pyarrow 27.0.0. 24.0.0 bundles a Brotli decoder that can write out of bounds. pyarrow comes in through
   torchtune's `datasets`; Miso's own code doesn't use it.
+- Miso no longer installs transformers. Versions before 5.25.0 have a flaw in its `serve` command, which Miso never ran;
+  Miso used the package only to load its text tokenizer, and now does that with `tokenizers`. The token ids are the
+  same. `/health` lists `tokenizers` in place of `transformers` under `image.runtime`.
 
 ## [0.6.0] - 2026-12-30
 
