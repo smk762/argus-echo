@@ -108,11 +108,14 @@ def from_environment(setting: Setting) -> str | None:
 def bridge_token(own: Setting) -> tuple[str, bool]:
     """``(token, whether it is the bridge's own)``: *own*, else the engines' caller token. Whitespace in *own* is a
     choice to send none, so it doesn't fall back; an empty value (compose passing an unset one) does."""
-    given = next((raw for name in (own.name, *own.aliases) if (raw := os.environ.get(name, ""))), "")
-    if given and not given.strip():
+    own_value = os.environ.get(own.name, "")
+    if own_value and not own_value.strip():
         return "", True
+    given = next((raw for name in (own.name, *own.aliases) if (raw := os.environ.get(name, "")).strip()), "")
     if token := from_environment(own):
-        return token, True
+        return (token if token.strip() else given), True
+    if given:
+        return given, True
     return API_TOKEN.get() or "", False
 
 
