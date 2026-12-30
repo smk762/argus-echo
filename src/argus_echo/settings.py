@@ -8,13 +8,14 @@ compose's (tests/test_settings.py compares the two). No engine imports this modu
 it reads in its own ``engines/<engine>/declared.py``, and the same test holds the shared ones to this list.
 
 Echo's own variables are being renamed ``ARGUS_ECHO_<NAME>``, with the old names still read. Done so far: who may call
-an engine, clone consent (the "Access" section), and Whisper's settings, whose old name is ``WHISPER_*`` here and
-``STT_*`` in the engine. ``MISO_*``, ``XTTS_*``, ``QWEN_*``, ``GROK_*`` and ``WYOMING_*`` still have their old names.
+an engine, clone consent (the "Access" section), Whisper's settings, whose old name is ``WHISPER_*`` here and
+``STT_*`` in the engine, and Grok's. ``MISO_*``, ``XTTS_*``, ``QWEN_*`` and ``WYOMING_*`` still have their old names.
 What keeps its name for good:
 
 * third-party names (``HF_*``, ``S3_*``, ``XAI_API_KEY``, ``NVIDIA_VISIBLE_DEVICES``, ``COMPOSE_*``);
 * cortex's (``ARGUS_ADMIN_TOKEN``, ``ARGUS_GPU_*``, ``ARGUS_PLAIN_HTTP_KEY_HOSTS``);
-* what only compose reads (``ECHO_BIND``, ``WYOMING_BIND``, ``ECHO_TAG``, ``ECHO_GPU_TENANT``, the ports, ``ARGUS_SUITE_DIR``).
+* what only compose reads (``ECHO_BIND``, ``WYOMING_BIND``, ``ECHO_TAG``, ``ECHO_GPU_TENANT``, the ports, ``GROK_DATA_DIR``,
+  ``ARGUS_SUITE_DIR``).
 """
 
 from __future__ import annotations
@@ -468,45 +469,63 @@ _GROK_SETTINGS = (
         section=_GROK,
     ),
     Setting(
-        "GROK_API_BASE",
+        "ARGUS_ECHO_GROK_API_BASE",
         "xAI's API; the key is sent here. Plain http is refused unless the host is loopback or in\n"
         "ARGUS_PLAIN_HTTP_KEY_HOSTS (set that in the suite file: compose passes it to Miso only).",
         default="https://api.x.ai/v1",
+        aliases=("GROK_API_BASE",),
         section=_GROK,
     ),
-    Setting("GROK_DEFAULT_VOICE", "Voice for a request that names none.", default="eve", section=_GROK),
     Setting(
-        "GROK_MAX_CHARS",
+        "ARGUS_ECHO_GROK_DEFAULT_VOICE",
+        "Voice for a request that names none.",
+        default="eve",
+        aliases=("GROK_DEFAULT_VOICE",),
+        section=_GROK,
+    ),
+    Setting(
+        "ARGUS_ECHO_GROK_MAX_CHARS",
         "Longest text one request may send (xAI's own cap is 60000): bounds the cost of a single request.",
         default="5000",
+        aliases=("GROK_MAX_CHARS",),
         section=_GROK,
     ),
     Setting(
-        "GROK_DAILY_CHARS",
+        "ARGUS_ECHO_GROK_DAILY_CHARS",
         "Most characters sent to xAI per UTC day, one total shared by every consumer (not per caller); past it synthesis\n"
         "answers 429 until midnight UTC. The count is kept in GROK_DATA_DIR and survives a restart. 250000 is about $3.75\n"
         "a day. 0 means no limit.",
         default="250000",
+        aliases=("GROK_DAILY_CHARS",),
         section=_GROK,
     ),
-    Setting("GROK_CONCURRENCY", "xAI calls in flight at once.", default="8", section=_GROK),
     Setting(
-        "GROK_TEXT_NORMALIZATION",
+        "ARGUS_ECHO_GROK_CONCURRENCY",
+        "xAI calls in flight at once.",
+        default="8",
+        aliases=("GROK_CONCURRENCY",),
+        section=_GROK,
+    ),
+    Setting(
+        "ARGUS_ECHO_GROK_TEXT_NORMALIZATION",
         "1 asks xAI to speak numbers and abbreviations as words by default.",
         default="0",
+        aliases=("GROK_TEXT_NORMALIZATION",),
         section=_GROK,
     ),
     Setting(
-        "GROK_STREAM_LATENCY",
+        "ARGUS_ECHO_GROK_STREAM_LATENCY",
         "xAI's optimize_streaming_latency for /synthesise/stream: 0 best quality, 2 fastest first audio.",
         default="1",
+        aliases=("GROK_STREAM_LATENCY",),
         section=_GROK,
     ),
     Setting(
-        "GROK_PUBLIC_URL",
+        "ARGUS_ECHO_GROK_PUBLIC_URL",
         "Base of the audio_url /synthesise returns: the URL clients use to reach this engine. Unset, compose uses\n"
         "http://localhost:$GROK_PORT.",
         example="http://localhost:8145",
+        aliases=("GROK_PUBLIC_URL",),
         section=_GROK,
     ),
     Setting(
@@ -516,15 +535,17 @@ _GROK_SETTINGS = (
         section=_GROK,
     ),
     Setting(
-        "GROK_MEDIA_TTL_S",
-        "Seconds a stored WAV is kept; 0 keeps them. Not 0 with GROK_MEDIA_MAX_FILES=0.",
+        "ARGUS_ECHO_GROK_MEDIA_TTL_S",
+        "Seconds a stored WAV is kept; 0 keeps them. Not 0 with ARGUS_ECHO_GROK_MEDIA_MAX_FILES=0.",
         default="86400",
+        aliases=("GROK_MEDIA_TTL_S",),
         section=_GROK,
     ),
     Setting(
-        "GROK_MEDIA_MAX_FILES",
-        "Most WAVs kept, oldest removed first; 0 means no limit. Not 0 with GROK_MEDIA_TTL_S=0.",
+        "ARGUS_ECHO_GROK_MEDIA_MAX_FILES",
+        "Most WAVs kept, oldest removed first; 0 means no limit. Not 0 with ARGUS_ECHO_GROK_MEDIA_TTL_S=0.",
         default="500",
+        aliases=("GROK_MEDIA_MAX_FILES",),
         section=_GROK,
     ),
 )

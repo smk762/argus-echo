@@ -7,7 +7,7 @@ Synthesis and the clone routes (POST, DELETE) need a consumer's bearer token (AR
 
   POST   /synthesise          — xAI renders the utterance; stored as a WAV under GROK_DATA_DIR, served at /media/{name}
   POST   /synthesise/stream   — xAI's PCM (s16le) relayed as the contract's 24 kHz mono pcm_f32le, as it arrives
-  GET    /speakers            — xAI's built-in voices (GET /v1/tts/voices), cached GROK_VOICES_TTL_S
+  GET    /speakers            — xAI's built-in voices (GET /v1/tts/voices), cached ARGUS_ECHO_GROK_VOICES_TTL_S
   GET    /clones              — the team's custom voices (GET /v1/custom-voices), console-created ones included
   POST   /clone-voice         — POST /v1/custom-voices (one clip, at most 120 s). xAI gates it to Enterprise teams:
                                 anything else is a 403 that says to create the voice in the xAI console
@@ -24,7 +24,7 @@ xAI assigns a custom voice its own id (8 lowercase characters), so a clone's ``c
 /clone-voice answers with it, /clones lists it as both ``companion_id`` and ``voice_clone_id``, and a synthesis
 request passes it as ``voice_clone_id``. The ``companion_id`` sent to /clone-voice becomes the voice's name.
 
-The API key is sent only to GROK_API_BASE, in the Authorization header, over https (plain http only to loopback or a
+The API key is sent only to ARGUS_ECHO_GROK_API_BASE, in the Authorization header, over https (plain http only to loopback or a
 host in ARGUS_PLAIN_HTTP_KEY_HOSTS; otherwise every call to xAI is a 503 that says so), and never logged or echoed: errors carry
 xAI's status and a truncated message body, never request headers.
 
@@ -36,27 +36,27 @@ Env vars:
   ARGUS_ECHO_CLONE_INSECURE — "1" opens the clone routes while no token is set; never synthesis
   ARGUS_ECHO_GROK_SYNTHESIS_INSECURE — "1" opens /synthesise and /synthesise/stream while no token
                             is set (xAI bills each call)
-  GROK_API_BASE           — default https://api.x.ai/v1
-  GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
-  GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
-  GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
+  ARGUS_ECHO_GROK_API_BASE           — default https://api.x.ai/v1
+  ARGUS_ECHO_GROK_DEFAULT_VOICE      — voice used when a request names none (default eve)
+  ARGUS_ECHO_GROK_MAX_CHARS          — longest `text` accepted (default 5000; xAI's own cap is 60000). Caps the bill per request
+  ARGUS_ECHO_GROK_DAILY_CHARS        — most characters sent to xAI per UTC day, one total shared by every consumer (not per
                             caller) and by every process that shares GROK_DATA_DIR; past it synthesis is 429 until
                             midnight UTC (default 250000, about $3.75 a day; 0 means no limit). Stored under
                             GROK_DATA_DIR, keyed by the UTC date, so a restart does not clear it
-  GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
-  GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
-  GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
-  GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
-  GROK_QUEUE_TIMEOUT_S    — how long a request waits for a slot before 503 (default 30)
-  GROK_TEXT_NORMALIZATION — "1" asks xAI to speak numbers and abbreviations as words by default (default 0)
-  GROK_STREAM_LATENCY     — xAI's optimize_streaming_latency for /synthesise/stream, 0-2 (default 1)
-  GROK_VOICES_TTL_S       — seconds the built-in voice list is cached (default 3600)
-  GROK_MAX_CLIP_MB        — /clone-voice upload cap (default 25)
+  ARGUS_ECHO_GROK_MAX_AUDIO_S        — most audio /synthesise buffers from xAI before it gives up with 502 (default 1800)
+  ARGUS_ECHO_GROK_TIMEOUT_S          — seconds for one xAI call (default 120)
+  ARGUS_ECHO_GROK_KEEPALIVE_S        — seconds an idle connection to xAI is kept for the next request (default 300)
+  ARGUS_ECHO_GROK_CONCURRENCY        — xAI calls in flight at once (default 8; xAI allows 50 requests/s per team)
+  ARGUS_ECHO_GROK_QUEUE_TIMEOUT_S    — how long a request waits for a slot before 503 (default 30)
+  ARGUS_ECHO_GROK_TEXT_NORMALIZATION — "1" asks xAI to speak numbers and abbreviations as words by default (default 0)
+  ARGUS_ECHO_GROK_STREAM_LATENCY     — xAI's optimize_streaming_latency for /synthesise/stream, 0-2 (default 1)
+  ARGUS_ECHO_GROK_VOICES_TTL_S       — seconds the built-in voice list is cached (default 3600)
+  ARGUS_ECHO_GROK_MAX_CLIP_MB        — /clone-voice upload cap (default 25)
   ARGUS_ECHO_REQUIRE_CONSENT — "1" refuses /clone-voice without a consent_id (default off)
   GROK_DATA_DIR           — where /synthesise keeps WAVs, owners.json and consent.json (default ./grok-data)
-  GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
-  GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
-  GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit).
+  ARGUS_ECHO_GROK_PUBLIC_URL         — base of the audio_url /synthesise returns (default http://localhost:8145)
+  ARGUS_ECHO_GROK_MEDIA_TTL_S        — seconds a stored WAV is kept (default 86400; 0 keeps them)
+  ARGUS_ECHO_GROK_MEDIA_MAX_FILES    — most WAVs kept, oldest removed first (default 500; 0 means no limit).
                             Not both 0: the engine then refuses to start
   ECHO_VERSION / ECHO_REVISION — the image's release and git revision (build args), reported in /health as ``image``
 """
@@ -82,6 +82,7 @@ from typing import Any
 from urllib.parse import quote
 
 import anyio
+import declared
 import httpx
 import numpy as np
 import structlog
@@ -110,27 +111,28 @@ logger = structlog.get_logger()
 suite_settings.apply()
 
 
-API_BASE = os.getenv("GROK_API_BASE", "https://api.x.ai/v1").rstrip("/")
-DEFAULT_VOICE = os.getenv("GROK_DEFAULT_VOICE", "eve").strip() or "eve"
-MAX_CHARS = suite_settings.get_int("GROK_MAX_CHARS", 5000)
-DAILY_CHARS = max(0, suite_settings.get_int("GROK_DAILY_CHARS", 250_000))  # 0: no limit
-TIMEOUT_S = suite_settings.get_float("GROK_TIMEOUT_S", 120)
-KEEPALIVE_S = suite_settings.get_float("GROK_KEEPALIVE_S", 300)
-CONCURRENCY = max(1, suite_settings.get_int("GROK_CONCURRENCY", 8))
-QUEUE_TIMEOUT_S = suite_settings.get_float("GROK_QUEUE_TIMEOUT_S", 30)
-TEXT_NORMALIZATION = os.getenv("GROK_TEXT_NORMALIZATION", "0") == "1"
-STREAM_LATENCY = min(2, max(0, suite_settings.get_int("GROK_STREAM_LATENCY", 1)))  # in xAI's range, 0-2
-VOICES_TTL_S = suite_settings.get_float("GROK_VOICES_TTL_S", 3600)
-MAX_CLIP_BYTES = int(suite_settings.get_float("GROK_MAX_CLIP_MB", 25) * 1024 * 1024)
+API_BASE = (declared.API_BASE.get() or "").rstrip("/")
+DEFAULT_VOICE = declared.DEFAULT_VOICE.get() or "eve"
+MAX_CHARS = suite_settings.get_int(declared.MAX_CHARS, 5000)
+DAILY_CHARS = max(0, suite_settings.get_int(declared.DAILY_CHARS, 250_000))  # 0: no limit
+TIMEOUT_S = suite_settings.get_float(declared.TIMEOUT_S, 120)
+KEEPALIVE_S = suite_settings.get_float(declared.KEEPALIVE_S, 300)
+CONCURRENCY = max(1, suite_settings.get_int(declared.CONCURRENCY, 8))
+QUEUE_TIMEOUT_S = suite_settings.get_float(declared.QUEUE_TIMEOUT_S, 30)
+TEXT_NORMALIZATION = declared.TEXT_NORMALIZATION.get() == "1"
+STREAM_LATENCY = min(2, max(0, suite_settings.get_int(declared.STREAM_LATENCY, 1)))  # in xAI's range, 0-2
+VOICES_TTL_S = suite_settings.get_float(declared.VOICES_TTL_S, 3600)
+MAX_CLIP_BYTES = int(suite_settings.get_float(declared.MAX_CLIP_MB, 25) * 1024 * 1024)
 DATA_DIR = Path(os.getenv("GROK_DATA_DIR", os.path.join(os.getcwd(), "grok-data"))).resolve()
-PUBLIC_URL = os.getenv("GROK_PUBLIC_URL", "http://localhost:8145").strip().rstrip("/")
-MEDIA_TTL_S = suite_settings.get_float("GROK_MEDIA_TTL_S", 86400)
-MEDIA_MAX_FILES = suite_settings.get_int("GROK_MEDIA_MAX_FILES", 500)
+PUBLIC_URL = (declared.PUBLIC_URL.get() or "").rstrip("/")
+MEDIA_TTL_S = suite_settings.get_float(declared.MEDIA_TTL_S, 86400)
+MEDIA_MAX_FILES = suite_settings.get_int(declared.MEDIA_MAX_FILES, 500)
 if MEDIA_TTL_S <= 0 and MEDIA_MAX_FILES <= 0:
     # Nothing would ever delete a WAV, so any caller who may synthesise could fill the volume, and a full volume stops
     # the daily count (and with it all synthesis) too.
     raise RuntimeError(
-        "GROK_MEDIA_TTL_S and GROK_MEDIA_MAX_FILES are both 0 or less, so stored WAVs would grow until the volume fills; "
+        f"{declared.MEDIA_TTL_S.name} and {declared.MEDIA_MAX_FILES.name} are both 0 or less, so stored WAVs would grow "
+        "until the volume fills; "
         "set at least one of them above 0"
     )
 ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
@@ -139,7 +141,7 @@ ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 CAPABILITIES = ["tts"]
 SAMPLE_RATE = 24000  # the contract's stream rate; xAI renders at it, so nothing is resampled
 # /synthesise holds the whole reply in memory to write a WAV: bound it (int16 mono), as CONCURRENCY multiplies it.
-MAX_PCM_BYTES = int(suite_settings.get_float("GROK_MAX_AUDIO_S", 1800) * SAMPLE_RATE * 2)
+MAX_PCM_BYTES = int(suite_settings.get_float(declared.MAX_AUDIO_S, 1800) * SAMPLE_RATE * 2)
 SPEED_MIN, SPEED_MAX = 0.7, 1.5  # xAI's range, and the tts contract's
 STREAM_LATENCY_MIN, STREAM_LATENCY_MAX = 0, 2  # xAI's range: 0 best quality, 2 fastest first audio
 CLONE_PAGES = 20  # at most this many /v1/custom-voices pages (xAI caps a team at 30 voices by default)
@@ -253,18 +255,18 @@ class StreamAborted(RuntimeError):
 
 
 def _plain_http_refusal() -> str | None:
-    """Why the key may not be sent to GROK_API_BASE (argus-cortex's rule: never in the clear off this machine, unless
+    """Why the key may not be sent to ARGUS_ECHO_GROK_API_BASE (argus-cortex's rule: never in the clear off this machine, unless
     the host is listed), or None when it may."""
     if host := plaintext_credential_host(API_BASE):
         return (
-            f"GROK_API_BASE is plain http to {host}, which would send XAI_API_KEY in the clear: use https, or add the "
+            f"{declared.API_BASE.name} is plain http to {host}, which would send XAI_API_KEY in the clear: use https, or add the "
             f"host to {PLAIN_HTTP_KEY_HOSTS_VAR}"
         )
     return None
 
 
 def _auth() -> dict[str, str]:
-    """The Authorization header for GROK_API_BASE, read per request so a new key needs no restart. 503 when the key is
+    """The Authorization header for ARGUS_ECHO_GROK_API_BASE, read per request so a new key needs no restart. 503 when the key is
     unset or would cross the network in the clear."""
     key = os.environ.get("XAI_API_KEY", "").strip()
     if not key:
@@ -287,7 +289,7 @@ _unstarted_closes_lock = threading.Lock()
 
 
 def _client() -> httpx.AsyncClient:
-    """The engine's one xAI client. Its pool keeps connections open for GROK_KEEPALIVE_S, so a request reuses one
+    """The engine's one xAI client. Its pool keeps connections open for ARGUS_ECHO_GROK_KEEPALIVE_S, so a request reuses one
     instead of paying for a DNS lookup and a TLS handshake. Rebuilt if the event loop or the transport changes (tests).
     The client that was just replaced is closed, or its transport dropped if that loop is already gone, so the pool
     is not left to GC. The key is not on the client: each request sends it (``_auth``), so the pool never outlives
@@ -565,7 +567,7 @@ def _error(exc: ApiError) -> JSONResponse:
 # ── Daily budget ──────────────────────────────────────────────────────────────
 
 # Every character is billed and a consumer's token can leak or loop, so the engine bounds what a day can cost itself:
-# GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
+# ARGUS_ECHO_GROK_MAX_CHARS limits one request, this limits their sum. The total is the engine's, not a per-consumer allowance:
 # one caller can spend all of it, and every process that shares GROK_DATA_DIR shares that total. The file is the
 # count: each charge and refund reads it, checks and writes it back under an exclusive lock on daily-chars/.lock, so
 # neither two requests nor two processes can both take the last of it. That waits for the lock and the disk, so the
@@ -671,7 +673,7 @@ def _budget_unrecorded(reason: str, chars: int, exc: OSError) -> None:
 
 
 def _charge(chars: int) -> int:
-    """Count *chars* against GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends. Returns the day
+    """Count *chars* against ARGUS_ECHO_GROK_DAILY_CHARS, or refuse with a 429 that says when the day ends. Returns the day
     (since the epoch, UTC) it was charged to, for _refund.
 
     The new total is stored before this returns, so a crash cannot drop a charge that was allowed through.
@@ -685,7 +687,7 @@ def _charge(chars: int) -> int:
                 logger.warning("grok_daily_budget_spent", limit=DAILY_CHARS, spent=spent, asked=chars)
                 raise ApiError(
                     429,
-                    f"this engine's daily budget of {DAILY_CHARS} characters (GROK_DAILY_CHARS) is spent "
+                    f"this engine's daily budget of {DAILY_CHARS} characters ({declared.DAILY_CHARS.name}) is spent "
                     f"({spent} used, {chars} asked); it resets at midnight UTC",
                     retry_after=int(86400 - time.time() % 86400) + 1,
                 )
@@ -1015,7 +1017,7 @@ def _store_wav(name: str, pcm: bytes) -> None:
 
 
 def _prune_media() -> None:
-    """Drop WAVs older than GROK_MEDIA_TTL_S, then the oldest beyond GROK_MEDIA_MAX_FILES."""
+    """Drop WAVs older than ARGUS_ECHO_GROK_MEDIA_TTL_S, then the oldest beyond ARGUS_ECHO_GROK_MEDIA_MAX_FILES."""
     files = []
     for path in DATA_DIR.glob("*.wav"):
         try:

@@ -114,7 +114,7 @@ Generated audio is served without a token too: Miso's local store and Grok answe
 URL for anyone who has it. The URL carries a random name, and Miso serves generated audio only, never a clone's files.
 A Wyoming bridge has no authentication either: one given a consumer's token (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN`,
 `WYOMING_QWEN_TOKEN`) lets whoever reaches its port speak in that consumer's clones, and the Grok one always holds a consumer's token, so whoever reaches its port
-can spend your xAI credit, up to `GROK_DAILY_CHARS` a day ([docs/grok.md](docs/grok.md)).
+can spend your xAI credit, up to `ARGUS_ECHO_GROK_DAILY_CHARS` a day ([docs/grok.md](docs/grok.md)).
 Clone a real person's voice only with their consent. Details: [docs/api.md#security](docs/api.md#security).
 
 ## Documentation
