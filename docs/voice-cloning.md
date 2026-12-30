@@ -119,7 +119,7 @@ For Qwen, replace `xtts` with `qwen`. For Miso, replace it with `miso` and `pyth
 ## Home Assistant
 
 The Wyoming bridges (one CPU image, [engines/wyoming/](../engines/wyoming/)) put echo's engines in Home Assistant's
-voice pipeline. Each is a Compose profile; run it next to its engine (or point its `WYOMING_*_ENGINE_URL` at an
+voice pipeline. Each is a Compose profile; run it next to its engine (or point its `ARGUS_ECHO_WYOMING_*_ENGINE_URL` at an
 engine on another host) and add it under **Settings → Devices & Services → Wyoming Protocol** with this host's
 address and the port:
 
@@ -132,13 +132,13 @@ address and the port:
 
 - **Text to speech** advertises the engine's default speaker and each stored clone as
   `clone:<companion_id>`. A clone with an owner is offered only when the bridge holds a token
-  (`WYOMING_XTTS_TOKEN`, `WYOMING_MISO_TOKEN` or `WYOMING_QWEN_TOKEN`, and that token's consumer must be the owner). Audio is streamed at the engine's `X-Sample-Rate`.
+  (`ARGUS_ECHO_WYOMING_XTTS_TOKEN`, `ARGUS_ECHO_WYOMING_MISO_TOKEN` or `ARGUS_ECHO_WYOMING_QWEN_TOKEN`, and that token's consumer must be the owner). Audio is streamed at the engine's `X-Sample-Rate`.
 - **Qwen sends its audio as one chunk at the end**: it renders the whole clip first, so the first audio arrives
   only when the utterance is done, where XTTS and Miso start within a sentence. The
-  bridge offers one built-in speaker, `WYOMING_QWEN_SPEAKER` (default `ryan`).
+  bridge offers one built-in speaker, `ARGUS_ECHO_WYOMING_QWEN_SPEAKER` (default `ryan`).
 - **Speech to text** buffers each utterance from `AudioStart` to `AudioStop` (Home Assistant does the endpointing),
   converts it to 16 kHz mono 16-bit, and posts one WAV to `/transcribe` with the language from the pipeline
-  (`en-US` becomes `en`; one Whisper lacks, or none, means detect; `WYOMING_WHISPER_LANGUAGE` sets a default).
+  (`en-US` becomes `en`; one Whisper lacks, or none, means detect; `ARGUS_ECHO_WYOMING_WHISPER_LANGUAGE` sets a default).
   A failure (engine down, busy, a rejected clip) is logged by the bridge and answered with an empty transcript.
-  Utterances are capped at 300 s (`WYOMING_ASR_MAX_SECONDS`), and the bridge waits up to
-  `WYOMING_WHISPER_TIMEOUT` (120 s) for the transcript, which covers loading the model on first use.
+  Utterances are capped at 300 s (`ARGUS_ECHO_WYOMING_ASR_MAX_SECONDS`), and the bridge waits up to
+  `ARGUS_ECHO_WYOMING_WHISPER_TIMEOUT` (120 s) for the transcript, which covers loading the model on first use.

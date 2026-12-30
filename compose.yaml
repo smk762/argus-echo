@@ -383,6 +383,7 @@ services:
   # *_ENGINE_URL elsewhere to bridge an engine on another host. Unset, the engine's suite-wide URL is used when
   # this shell or .env sets it (ARGUS_XTTS_URL, ARGUS_MISO_URL, ARGUS_TTS_URL for Qwen, ARGUS_GROK_URL, ARGUS_WHISPER_URL), else the
   # engine in this compose project. The bridges serve Wyoming, not HTTP, so they carry no argus.peer label.
+  # Each setting is passed under its new name and its old one, for an image built before the rename.
   wyoming-xtts:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-xtts]
     build:
@@ -393,9 +394,11 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_XTTS_PORT:-10240}:10200"
     environment:
-      TTS_URL: ${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}
-      TTS_TOKEN: ${WYOMING_XTTS_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}  # e.g. xtts:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_XTTS_ENGINE_URL:-${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_XTTS_ENGINE_URL:-${WYOMING_XTTS_ENGINE_URL:-${ARGUS_XTTS_URL:-http://xtts:8031}}}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_XTTS_TOKEN:-${WYOMING_XTTS_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_XTTS_TOKEN:-${WYOMING_XTTS_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_XTTS_PLAIN_HTTP_HOSTS:-${WYOMING_XTTS_PLAIN_HTTP_HOSTS:-}}  # e.g. xtts:8031; empty: https or loopback only
 
   wyoming-miso:  # nosemgrep: service-peer-label  a Wyoming bridge: serves Wyoming TTS (TCP), not HTTP, no /health
     profiles: [wyoming-miso]
@@ -407,13 +410,20 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_MISO_PORT:-10241}:10200"
     environment:
-      TTS_URL: ${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}
-      TTS_TOKEN: ${WYOMING_MISO_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}  # e.g. miso:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_MISO_ENGINE_URL:-${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_MISO_ENGINE_URL:-${WYOMING_MISO_ENGINE_URL:-${ARGUS_MISO_URL:-http://miso:8031}}}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_MISO_TOKEN:-${WYOMING_MISO_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_MISO_TOKEN:-${WYOMING_MISO_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_MISO_PLAIN_HTTP_HOSTS:-${WYOMING_MISO_PLAIN_HTTP_HOSTS:-}}  # e.g. miso:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_NAME: miso
       WYOMING_TTS_PROGRAM_NAME: miso
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
       WYOMING_TTS_PROGRAM_DESC: Miso TTS 8B (voice cloning)
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
       WYOMING_TTS_ATTRIBUTION_NAME: Miso Labs
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/MisoLabs/MisoTTS
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/MisoLabs/MisoTTS
+      ARGUS_ECHO_WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGE: en
 
   # Qwen renders the whole clip before sending it, so first audio arrives only when
@@ -429,14 +439,22 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_QWEN_PORT:-10242}:10200"
     environment:
-      TTS_URL: ${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}
-      TTS_TOKEN: ${WYOMING_QWEN_TOKEN:-}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}  # e.g. qwen:8031; empty: https or loopback only
-      XTTS_DEFAULT_SPEAKER: ${WYOMING_QWEN_SPEAKER:-ryan}
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_QWEN_ENGINE_URL:-${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_QWEN_ENGINE_URL:-${WYOMING_QWEN_ENGINE_URL:-${ARGUS_TTS_URL:-http://qwen:8031}}}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_QWEN_TOKEN:-${WYOMING_QWEN_TOKEN:-}}  # a consumer's token; never falls back to ARGUS_ECHO_API_TOKEN
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_QWEN_TOKEN:-${WYOMING_QWEN_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_QWEN_PLAIN_HTTP_HOSTS:-${WYOMING_QWEN_PLAIN_HTTP_HOSTS:-}}  # e.g. qwen:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_TTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_QWEN_SPEAKER:-${WYOMING_QWEN_SPEAKER:-ryan}}
+      XTTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_QWEN_SPEAKER:-${WYOMING_QWEN_SPEAKER:-ryan}}
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_NAME: qwen
       WYOMING_TTS_PROGRAM_NAME: qwen
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_DESC: Qwen3-TTS (built-in speakers)
       WYOMING_TTS_PROGRAM_DESC: Qwen3-TTS (built-in speakers)
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_NAME: Qwen
       WYOMING_TTS_ATTRIBUTION_NAME: Qwen
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
       WYOMING_TTS_ATTRIBUTION_URL: https://huggingface.co/Qwen
+      ARGUS_ECHO_WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGE: en
 
   # Grok's /speakers calls xAI, not a model, so the bridge lists every built-in voice.
@@ -452,20 +470,29 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_GROK_PORT:-10244}:10200"
     environment:
-      TTS_URL: ${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}
+      ARGUS_ECHO_WYOMING_TTS_URL: ${ARGUS_ECHO_WYOMING_GROK_ENGINE_URL:-${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}}
+      TTS_URL: ${ARGUS_ECHO_WYOMING_GROK_ENGINE_URL:-${WYOMING_GROK_ENGINE_URL:-${ARGUS_GROK_URL:-http://grok:8031}}}
       # Grok's synthesis needs a consumer's token: give the bridge one of ARGUS_ECHO_CLONE_TOKENS' (e.g. the token of a
       # `wyoming:<token>` pair). It is not sent over plain http to a host this list doesn't name. The list is the
       # bridge's own (not the host's ARGUS_PLAIN_HTTP_KEY_HOSTS, which names other services' hosts and would
       # drop this one): empty by default so plain-http transmission is an explicit opt-in (e.g. grok:8031 on an
       # isolated Compose network).
-      TTS_TOKEN: ${WYOMING_GROK_TOKEN:-}
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}
-      XTTS_DEFAULT_SPEAKER: ${WYOMING_GROK_SPEAKER:-eve}
+      ARGUS_ECHO_WYOMING_TTS_TOKEN: ${ARGUS_ECHO_WYOMING_GROK_TOKEN:-${WYOMING_GROK_TOKEN:-}}
+      TTS_TOKEN: ${ARGUS_ECHO_WYOMING_GROK_TOKEN:-${WYOMING_GROK_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_GROK_PLAIN_HTTP_HOSTS:-${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}}
+      ARGUS_ECHO_WYOMING_TTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_GROK_SPEAKER:-${WYOMING_GROK_SPEAKER:-eve}}
+      XTTS_DEFAULT_SPEAKER: ${ARGUS_ECHO_WYOMING_GROK_SPEAKER:-${WYOMING_GROK_SPEAKER:-eve}}
+      ARGUS_ECHO_WYOMING_TTS_LIST_SPEAKERS: "1"
       WYOMING_TTS_LIST_SPEAKERS: "1"
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_NAME: grok
       WYOMING_TTS_PROGRAM_NAME: grok
+      ARGUS_ECHO_WYOMING_TTS_PROGRAM_DESC: Grok Voice (xAI, hosted)
       WYOMING_TTS_PROGRAM_DESC: Grok Voice (xAI, hosted)
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_NAME: xAI
       WYOMING_TTS_ATTRIBUTION_NAME: xAI
+      ARGUS_ECHO_WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
       WYOMING_TTS_ATTRIBUTION_URL: https://docs.x.ai/developers/model-capabilities/audio/text-to-speech
+      ARGUS_ECHO_WYOMING_TTS_LANGUAGE: en
       WYOMING_TTS_LANGUAGE: en
 
   # Wyoming ASR bridge (CPU, same image): buffers each utterance and posts it to the
@@ -481,9 +508,13 @@ services:
     ports:
       - "${WYOMING_BIND:-127.0.0.1}:${WYOMING_WHISPER_PORT:-10243}:10300"
     environment:
-      STT_URL: ${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}
-      STT_TOKEN: ${WYOMING_WHISPER_TOKEN:-}  # never falls back to ARGUS_ECHO_API_TOKEN
-      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-}  # e.g. whisper:8031; empty: https or loopback only
+      ARGUS_ECHO_WYOMING_ASR_URL: ${ARGUS_ECHO_WYOMING_WHISPER_ENGINE_URL:-${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}}
+      STT_URL: ${ARGUS_ECHO_WYOMING_WHISPER_ENGINE_URL:-${WYOMING_WHISPER_ENGINE_URL:-${ARGUS_WHISPER_URL:-http://whisper:8031}}}
+      ARGUS_ECHO_WYOMING_ASR_TOKEN: ${ARGUS_ECHO_WYOMING_WHISPER_TOKEN:-${WYOMING_WHISPER_TOKEN:-}}  # never falls back to ARGUS_ECHO_API_TOKEN
+      STT_TOKEN: ${ARGUS_ECHO_WYOMING_WHISPER_TOKEN:-${WYOMING_WHISPER_TOKEN:-}}
+      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${ARGUS_ECHO_WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-${WYOMING_WHISPER_PLAIN_HTTP_HOSTS:-}}  # e.g. whisper:8031; empty: https or loopback only
       # Blank: the language Home Assistant sends, else detect.
-      WYOMING_ASR_LANGUAGE: ${WYOMING_WHISPER_LANGUAGE:-}
-      WYOMING_ASR_TIMEOUT: ${WYOMING_WHISPER_TIMEOUT:-120}
+      ARGUS_ECHO_WYOMING_ASR_LANGUAGE: ${ARGUS_ECHO_WYOMING_WHISPER_LANGUAGE:-${WYOMING_WHISPER_LANGUAGE:-}}
+      WYOMING_ASR_LANGUAGE: ${ARGUS_ECHO_WYOMING_WHISPER_LANGUAGE:-${WYOMING_WHISPER_LANGUAGE:-}}
+      ARGUS_ECHO_WYOMING_ASR_TIMEOUT: ${ARGUS_ECHO_WYOMING_WHISPER_TIMEOUT:-${WYOMING_WHISPER_TIMEOUT:-120}}
+      WYOMING_ASR_TIMEOUT: ${ARGUS_ECHO_WYOMING_WHISPER_TIMEOUT:-${WYOMING_WHISPER_TIMEOUT:-120}}

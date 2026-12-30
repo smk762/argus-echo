@@ -2028,10 +2028,10 @@ def _plain_http_key_host_defaults(text: str) -> list[str]:
         value = (match.groupdict().get("value") or "").strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1].strip()
+        # Unwrap ${NEW:-${OLD:-default}} to the innermost default: anything left is a host compose supplies itself.
+        while interp := re.fullmatch(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?::?-(.*))?\})", value):
+            value = (interp.group(1) or "").strip()
         if not value:
-            continue
-        interp = re.fullmatch(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\})", value)
-        if interp is not None and not (interp.group(3) or "").strip():
             continue
         bad.append(f"line {number}: {raw.strip()}")
     return bad
@@ -2045,9 +2045,10 @@ def test_env_example_does_not_enable_plain_http_grok_token_by_default() -> None:
         if not stripped or "=" not in stripped:
             continue
         key, value = stripped.split("=", 1)
-        if key.strip() in {"WYOMING_GROK_PLAIN_HTTP_HOSTS", "ARGUS_PLAIN_HTTP_KEY_HOSTS"}:
+        key = key.strip().removeprefix("ARGUS_ECHO_")
+        if key in {"WYOMING_GROK_PLAIN_HTTP_HOSTS", "ARGUS_PLAIN_HTTP_KEY_HOSTS"}:
             assert value.strip() == "", f".env.example pre-populates {key}={value!r}"
-        assert not key.strip().startswith("WYOMING_") or not key.strip().endswith("_ENGINE_URL"), (
+        assert not key.startswith("WYOMING_") or not key.endswith("_ENGINE_URL"), (
             f".env.example hard-sets {key}, masking the ARGUS_*_URL fallback"
         )
     # compose.yaml's ${VAR:-default} overrides an empty .env value, so wyoming-grok must not supply a host default.
@@ -2066,6 +2067,9 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         '      ARGUS_PLAIN_HTTP_KEY_HOSTS: "grok:8031"\n',
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS=${WYOMING_GROK_PLAIN_HTTP_HOSTS:-grok:8031}\n",
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS=grok:8031\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-${WYOMING_GROK_PLAIN_HTTP_HOSTS:-grok:8031}}\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-}${OLD_HOSTS:-grok:8031}\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-${OLD_HOSTS:-},grok:8031}\n",
     ):
         assert _plain_http_key_host_defaults(bad), bad
     for ok in (
@@ -2077,6 +2081,7 @@ def test_the_plain_http_host_default_scan_bites() -> None:
         "      ARGUS_PLAIN_HTTP_KEY_HOSTS:\n",
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS\n",
         "      - ARGUS_PLAIN_HTTP_KEY_HOSTS=${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}\n",
+        "      ARGUS_PLAIN_HTTP_KEY_HOSTS: ${NEW_HOSTS:-${WYOMING_GROK_PLAIN_HTTP_HOSTS:-}}\n",
     ):
         assert _plain_http_key_host_defaults(ok) == [], ok
 

@@ -6,15 +6,15 @@ raw mono float32 PCM, 24 kHz on XTTS and Miso). The float samples are converted 
 and re-emitted as Wyoming AudioChunks so Home Assistant can consume them as a
 normal `tts` engine.
 
-The bridge is engine-agnostic: it targets whatever sidecar ``TTS_URL`` (or the
-legacy ``XTTS_URL``) points at, and the advertised program name/attribution are
+The bridge is engine-agnostic: it targets whatever sidecar ``ARGUS_ECHO_WYOMING_TTS_URL``
+points at, and the advertised program name/attribution are
 configurable, so one module powers the `wyoming-xtts`, `wyoming-miso` and `wyoming-qwen`
 services. Every engine streams float32 PCM; the rate is read from X-Sample-Rate.
-``TTS_TOKEN``, when set, is sent as the synthesis request's bearer token: Grok
+``ARGUS_ECHO_WYOMING_TTS_TOKEN``, when set, is sent as the synthesis request's bearer token: Grok
 needs one for any voice, the other engines for a clone with an ``owner``.
 
 Voices advertised in the Wyoming `info` response:
-  * one built-in studio speaker (``XTTS_DEFAULT_SPEAKER``)
+  * one built-in studio speaker (``ARGUS_ECHO_WYOMING_TTS_DEFAULT_SPEAKER``)
   * every stored clone from ``GET /clones`` as ``clone:<companion_id>``, except an owned one when no token is sent
     (the engine would refuse to speak in it)
 
@@ -32,9 +32,11 @@ import re
 from functools import partial
 from typing import Any
 
+import declared
 import httpx
 import numpy as np
-from declared import API_TOKEN, bearer_headers, serves_only_this_host
+from argus_cortex.settings import get_float
+from declared import API_TOKEN, bearer_headers, bridge_token, from_environment, serves_only_this_host
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.event import Event
 from wyoming.info import Attribution, Describe, Info, TtsProgram, TtsVoice
@@ -43,26 +45,25 @@ from wyoming.tts import Synthesize
 
 # Engine identity (advertised to Home Assistant). Defaults describe XTTS; the
 # compose wyoming-miso service overrides them via env.
-PROGRAM_NAME = os.getenv("WYOMING_TTS_PROGRAM_NAME", "xtts").strip() or "xtts"
-PROGRAM_DESC = os.getenv("WYOMING_TTS_PROGRAM_DESC", "XTTS-v2 (zero-shot voice cloning + streaming)")
-ATTRIBUTION_NAME = os.getenv("WYOMING_TTS_ATTRIBUTION_NAME", "Coqui XTTS-v2")
-ATTRIBUTION_URL = os.getenv("WYOMING_TTS_ATTRIBUTION_URL", "https://github.com/coqui-ai/TTS")
+PROGRAM_NAME = declared.TTS_PROGRAM_NAME.get() or "xtts"
+PROGRAM_DESC = declared.TTS_PROGRAM_DESC.get() or ""
+ATTRIBUTION_NAME = declared.TTS_ATTRIBUTION_NAME.get() or ""
+ATTRIBUTION_URL = declared.TTS_ATTRIBUTION_URL.get() or ""
 
 _LOGGER = logging.getLogger(f"wyoming_{PROGRAM_NAME}")
 
-# Upstream sidecar URL. Prefer the engine-neutral TTS_URL; fall back to the
-# legacy XTTS_URL for back-compat with the original wyoming-xtts config.
-XTTS_URL = (os.getenv("TTS_URL") or os.getenv("XTTS_URL") or "http://xtts:8031").rstrip("/")
+# Upstream sidecar URL. TTS_URL and XTTS_URL are its old names.
+XTTS_URL = (from_environment(declared.TTS_URL) or "").rstrip("/")
 # Bearer token for the engine's synthesis route: one of its consumers' ARGUS_ECHO_CLONE_TOKENS tokens (Grok asks for one
 # always, the other engines for a clone that consumer owns), or ARGUS_ECHO_API_TOKEN when set. Unset: no header is sent.
-TTS_TOKEN = (os.getenv("TTS_TOKEN") or API_TOKEN.get() or "").strip()
-DEFAULT_SPEAKER = os.getenv("XTTS_DEFAULT_SPEAKER", "Claribel Dervla")
-DEFAULT_VOICE = os.getenv("WYOMING_TTS_DEFAULT_VOICE", "").strip()
-DEFAULT_LANGUAGE = os.getenv("WYOMING_TTS_LANGUAGE", "en").strip() or "en"
-REQUEST_TIMEOUT = float(os.getenv("WYOMING_TTS_TIMEOUT", "300"))
+TTS_TOKEN, _OWN_TOKEN = bridge_token(declared.TTS_TOKEN)
+DEFAULT_SPEAKER = from_environment(declared.TTS_DEFAULT_SPEAKER) or ""
+DEFAULT_VOICE = declared.TTS_DEFAULT_VOICE.get() or ""
+DEFAULT_LANGUAGE = declared.TTS_LANGUAGE.get() or "en"
+REQUEST_TIMEOUT = get_float(declared.TTS_TIMEOUT, 300)
 # Advertise all built-in studio speakers (off by default — fetching them wakes
 # the XTTS GPU; clones + the default speaker are always advertised regardless).
-LIST_SPEAKERS = os.getenv("WYOMING_TTS_LIST_SPEAKERS", "0").strip().lower() in (
+LIST_SPEAKERS = (declared.TTS_LIST_SPEAKERS.get() or "0").lower() in (
     "1",
     "true",
     "yes",
@@ -74,7 +75,7 @@ SAMPLE_RATE = 24000
 SAMPLE_WIDTH = 2
 CHANNELS = 1
 
-# Languages advertised per voice: WYOMING_TTS_LANGUAGES (comma-separated) when set,
+# Languages advertised per voice: ARGUS_ECHO_WYOMING_TTS_LANGUAGES (comma-separated) when set,
 # else the engine's own list from GET /health `languages`, else (an engine from before
 # /health listed them, or one that can't be reached yet) XTTS-v2's.
 _XTTS_LANGS = [
@@ -96,7 +97,7 @@ _XTTS_LANGS = [
     "ko",
     "hi",
 ]
-_ENV_LANGS = [code.strip() for code in os.getenv("WYOMING_TTS_LANGUAGES", "").split(",") if code.strip()]
+_ENV_LANGS = [code.strip() for code in (declared.TTS_LANGUAGES.get() or "").split(",") if code.strip()]
 SUPPORTED_LANGS = _ENV_LANGS or _XTTS_LANGS
 # The last list the engine's /health gave; kept when a later read fails (a 503 while loading).
 _HEALTH_LANGS: list[str] = []
@@ -379,7 +380,7 @@ def _auth_headers() -> dict[str, str]:
     is neither loopback nor in ``ARGUS_PLAIN_HTTP_KEY_HOSTS`` (argus-cortex's rule): the engine then answers 401 (Grok) or 422 (an owned clone)."""
     global _token_refusal_logged
     headers, _token_refusal_logged = bearer_headers(
-        TTS_TOKEN, XTTS_URL, token_var="TTS_TOKEN", logger=_LOGGER, already_logged=_token_refusal_logged
+        TTS_TOKEN, XTTS_URL, token_var=declared.TTS_TOKEN.name, logger=_LOGGER, already_logged=_token_refusal_logged
     )
     return headers
 
@@ -396,13 +397,14 @@ def _stream_rate(headers: Any) -> int:
 def _token_for(uri: str) -> str:
     """The token to use when listening on ``uri``. Wyoming has no authentication, so whoever reaches the port spends
     it: the suite's caller token, which this bridge was not given but found, is only for a port no other host reaches."""
-    if os.getenv("TTS_TOKEN") or not TTS_TOKEN or serves_only_this_host(uri):
+    if _OWN_TOKEN or not TTS_TOKEN or serves_only_this_host(uri):
         return TTS_TOKEN
     _LOGGER.warning(
         "not sending %s to the engine: this bridge has no authentication and %s may be reached from other hosts. "
-        "Set TTS_TOKEN to give the bridge a token, or listen on 127.0.0.1",
+        "Set %s to give the bridge a token, or listen on 127.0.0.1",
         API_TOKEN.name,
         uri,
+        declared.TTS_TOKEN.name,
     )
     return ""
 
@@ -410,7 +412,7 @@ def _token_for(uri: str) -> str:
 async def main() -> None:
     global TTS_TOKEN
     parser = argparse.ArgumentParser(description=f"Wyoming TTS bridge for {PROGRAM_NAME}")
-    parser.add_argument("--uri", default=os.getenv("WYOMING_URI", "tcp://0.0.0.0:10200"))
+    parser.add_argument("--uri", default=declared.URI.get() or "tcp://0.0.0.0:10200")
     parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = parser.parse_args()
 

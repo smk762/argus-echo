@@ -9,6 +9,7 @@ import pytest
 
 ENGINE = os.path.join(os.path.dirname(__file__), "..")
 BRIDGES = [("tts_bridge", "TTS_TOKEN"), ("asr_bridge", "STT_TOKEN")]
+NEW = {"TTS_TOKEN": "ARGUS_ECHO_WYOMING_TTS_TOKEN", "STT_TOKEN": "ARGUS_ECHO_WYOMING_ASR_TOKEN"}
 
 
 def _token(module, attribute, **env):
@@ -27,6 +28,14 @@ def test_the_caller_token_is_the_fallback_under_either_name(module, own):
     assert _token(module, own, ECHO_API_TOKEN="old") == "old"
     assert _token(module, own, ECHO_API_TOKEN="old", ARGUS_ECHO_API_TOKEN="new") == "new"
     assert _token(module, own, ARGUS_ECHO_API_TOKEN="new", **{own: "its-own"}) == "its-own"
+    assert _token(module, own, ARGUS_ECHO_API_TOKEN="new", **{own: "old", NEW[own]: "its-own"}) == "its-own"
+
+
+@pytest.mark.parametrize(("module", "own"), BRIDGES)
+def test_a_whitespace_token_sends_none_and_an_empty_one_falls_back(module, own):
+    for name in (own, NEW[own]):
+        assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{name: " "}) == "", name
+        assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{name: ""}) == "caller", name
 
 
 def _served_token(module, attribute, uri, **env):
@@ -59,5 +68,6 @@ def test_the_caller_token_is_not_spent_for_a_port_other_hosts_reach(module, own)
     for uri in ("tcp://127.0.0.1:10200", "tcp://[::1]:10200", "unix:///tmp/bridge.sock", "stdio://"):
         assert _served_token(module, own, uri, ARGUS_ECHO_API_TOKEN="suite-secret") == ("'suite-secret'", False), uri
     # A token given to the bridge itself is the operator's choice, wherever it listens.
-    env = {"ARGUS_ECHO_API_TOKEN": "suite-secret", own: "its-own"}
-    assert _served_token(module, own, "tcp://0.0.0.0:10200", **env) == ("'its-own'", False)
+    for name in (own, NEW[own]):
+        env = {"ARGUS_ECHO_API_TOKEN": "suite-secret", name: "its-own"}
+        assert _served_token(module, own, "tcp://0.0.0.0:10200", **env) == ("'its-own'", False), name

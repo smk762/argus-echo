@@ -23,7 +23,7 @@ RUN groupadd --gid 1000 echo \
 ENV PYTHONUNBUFFERED=1
 # 10200: the TTS bridge (the default command). 10300: the ASR bridge, run with
 #   command: ["python", "asr_bridge.py"]
-# which forwards to a speech-to-text engine's POST /transcribe (STT_URL).
+# which forwards to a speech-to-text engine's POST /transcribe (ARGUS_ECHO_WYOMING_ASR_URL).
 EXPOSE 10200 10300
 
 ENV HOME=/home/echo
