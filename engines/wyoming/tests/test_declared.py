@@ -33,9 +33,22 @@ def test_the_caller_token_is_the_fallback_under_either_name(module, own):
 
 @pytest.mark.parametrize(("module", "own"), BRIDGES)
 def test_a_whitespace_token_sends_none_and_an_empty_one_falls_back(module, own):
-    for name in (own, NEW[own]):
-        assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{name: " "}) == "", name
-        assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{name: ""}) == "caller", name
+    assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{NEW[own]: " "}) == ""
+    assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{NEW[own]: ""}) == "caller"
+    assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{own: " "}) == "caller"
+    assert _token(module, own, ARGUS_ECHO_API_TOKEN="caller", **{own: ""}) == "caller"
+
+
+def test_a_whitespace_alias_does_not_shadow_a_later_alias(monkeypatch):
+    from types import SimpleNamespace
+
+    import declared
+
+    monkeypatch.setenv("FIRST", " ")
+    monkeypatch.setenv("SECOND", "legacy")
+    monkeypatch.setenv("ARGUS_ECHO_API_TOKEN", "caller")
+    own = SimpleNamespace(name="OWN", aliases=("FIRST", "SECOND"), source=lambda: None, get=lambda: None, default=None)
+    assert declared.bridge_token(own) == ("legacy", True)
 
 
 def _served_token(module, attribute, uri, **env):

@@ -100,7 +100,7 @@ services:
       # suite-file ARGUS_ECHO_MISO_STT_URL can still fill an unset container variable. `off` keeps transcription off.
       ARGUS_ECHO_MISO_STT_URL:
       MISO_STT_URL: ${ARGUS_ECHO_MISO_STT_URL:-${MISO_STT_URL:-}}  # old name; blank is unset, so the suite file still counts
-      ARGUS_ECHO_MISO_STT_TOKEN:  # optional bearer for that engine; falls back to ARGUS_ECHO_API_TOKEN
+      ARGUS_ECHO_MISO_STT_TOKEN:  # optional bearer for that engine; unset, none is sent (never ARGUS_ECHO_API_TOKEN)
       MISO_STT_TOKEN: ${ARGUS_ECHO_MISO_STT_TOKEN:-${MISO_STT_TOKEN:-}}  # old name
       ARGUS_ECHO_MISO_STT_TIMEOUT_S: ${ARGUS_ECHO_MISO_STT_TIMEOUT_S:-${MISO_STT_TIMEOUT_S:-60}}
       MISO_STT_TIMEOUT_S: ${ARGUS_ECHO_MISO_STT_TIMEOUT_S:-${MISO_STT_TIMEOUT_S:-60}}  # old name

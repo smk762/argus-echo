@@ -328,7 +328,11 @@ _MISO_SETTINGS = (
         "http://whisper:8031 (the whisper profile). Empty or `off`: no transcription. The suite-wide ARGUS_WHISPER_URL\n"
         "is not used; set this (or the oldest name, MISO_WHISPER_URL) to opt in.",
     ),
-    _miso("STT_TOKEN", "Bearer for ARGUS_ECHO_MISO_STT_URL. Unset: ARGUS_ECHO_API_TOKEN.", secret=True),
+    _miso(
+        "STT_TOKEN",
+        "Bearer for ARGUS_ECHO_MISO_STT_URL. Unset: none is sent, not even ARGUS_ECHO_API_TOKEN.",
+        secret=True,
+    ),
     _miso("STT_TIMEOUT_S", "Seconds to wait for that transcript.", default="60"),
 )
 
