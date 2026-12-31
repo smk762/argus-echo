@@ -2642,6 +2642,25 @@ def test_wyoming_bridges_do_not_inherit_the_operator_token() -> None:
         assert re.search(r"\$\{WYOMING_BIND:-127\.0\.0\.1\}", block), bridge
 
 
+def test_the_xtts_checkpoint_docs_warn_that_loading_one_unpickles_it() -> None:
+    """The section said a legacy model.pth "loads as it is" with no word that a checkpoint from elsewhere can run code."""
+    doc = (ROOT / "docs" / "xtts.md").read_text()
+    section = re.search(r"^## Fine-tuned checkpoints\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
+    assert section, "xtts.md has no Fine-tuned checkpoints section"
+    warning = re.search(r"^> \*\*Security.*?(?=\n\n|\Z)", section["body"], re.M | re.S)
+    assert warning, "the Fine-tuned checkpoints section has no security warning"
+    text = " ".join(warning.group(0).replace("\n> ", " ").split())
+    for needed in (
+        "source you trust",
+        "`model.pth`",
+        "`speakers_xtts.pth`",
+        "run code",
+        "sha256sum",
+        "Before `/admin/load`",
+    ):
+        assert needed in text, (needed, text)
+
+
 def test_stock_model_downloads_are_pinned_to_a_hub_commit() -> None:
     qwen = (ENGINES / "qwen" / "Dockerfile").read_text()
     assert "revision=revs[0]" in qwen and "revision=revs[1]" in qwen

@@ -96,11 +96,13 @@ Other files (training logs, other `checkpoint_*.pth`) are ignored and not hashed
 legacy `model.pth` that pickles its `XttsConfig` object loads as it is: the engine reads it without coqui's in-place
 rewrite.
 
-> **Security:** `model.pth` (including legacy checkpoints that pickle `XttsConfig`) is unpickled when loaded by
-> PyTorch/`coqui-tts`, which can execute arbitrary code in the engine process. Only place checkpoints from a trusted
-> source under `XTTS_CHECKPOINT_ROOT` (the read-only mount and `ARGUS_ADMIN_TOKEN` gate do not prevent code execution
-> from a malicious `model.pth`). Before loading an externally produced checkpoint, verify its `sha256` against a known
-> digest (for example `sha256sum model.pth`) and confirm the loaded hashes reported in `/health` `weights.files`.
+> **Security: load checkpoints only from a source you trust.** `model.pth` and `speakers_xtts.pth` are pickles, and
+> loading one can run code in the engine process. coqui-tts reads them with `torch.load(weights_only=True)`, which
+> narrows what a pickle can do, but the torch this image pins has a known bypass
+> ([ADR 0005](adr/0005-pin-every-image-install-to-exact-versions.md)). The read-only mount and the admin token don't
+> help once a malicious file is under `XTTS_CHECKPOINT_ROOT`, and there is no safetensors alternative for XTTS here.
+> Before `/admin/load`, compare `sha256sum model.pth speakers_xtts.pth` with the digests from whoever trained the
+> checkpoint. The hashes in `/health` `weights.files` come too late for that: they appear after the load.
 
 `/health` `weights.files` lists the sha256 of `config.json`, `model.pth`, `vocab.json` and `speakers_xtts.pth` (when
 present) as the load read them. The stock model is hashed the same way on its first load (about 1.8 GB, a few
