@@ -242,7 +242,7 @@ itself; XTTS checks the prompt metadata. See [qwen.md](qwen.md#clones). See
 
 `GET /health` is argus-cortex's `ResidentHealth`, which argus-iris reads: top-level `model_state` (`unloaded`,
 `loading`, `cpu`, `gpu`, `error`), `busy`, `idle_s`, and a `gpu` memory block, plus `engine`, `model`,
-`device` and `capabilities`. `engine` is exactly one of `miso`, `xtts-v2`, `qwen-tts` or `whisper`, and clients
+`device` and `capabilities`. `engine` is exactly one of `miso`, `xtts-v2`, `qwen-tts`, `grok` or `whisper`, and clients
 may key on it. `capabilities` lists the contracts the engine serves (`["tts"]` or `["stt"]`; `argus-echo check`
 runs only those suites). Every echo engine names its capabilities. For one that doesn't (an older or third-party
 engine: the key is missing, empty or not a list of strings, or `/health` can't be read), `check` **falls back** to
@@ -272,7 +272,7 @@ The same `200` body is argus-cortex's `ServiceHealth`, the shape every Argus ser
 | `status` | `ok`, or `degraded` when a required check failed. Both are `200` |
 | `checks` | `{"model": {"ok", "detail", "latency_ms", "required"}}`: `ok` is false while `model_state` is `error` (the last load failed; the next request tries again) |
 | `started_at` | When the process started (UTC) |
-| `peer` | The container's `argus.peer` label (`miso`, `xtts`, `tts` for Qwen, `whisper`), which compose passes as `ARGUS_PEER`; `null` when it was not told |
+| `peer` | The container's `argus.peer` label (`miso`, `xtts`, `tts` for Qwen, `grok`, `whisper`), which compose passes as `ARGUS_PEER`; `null` when it was not told |
 | `capabilities` | As above |
 | `wire`, `read_only` | `{}` and `false`: echo's contracts carry no version number, and no engine has a read-only mode |
 
