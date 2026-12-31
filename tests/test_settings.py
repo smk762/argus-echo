@@ -274,11 +274,22 @@ def test_an_engines_own_copy_matches(path: Path) -> None:
         ours = BY_NAME[setting.name]
         if setting.name in WHISPER | QWEN:
             old = _in_container(ours.aliases[0])
-            assert (setting.aliases, setting.default) == ((old,), ours.default), setting
+            assert (setting.aliases, setting.default, setting.secret) == ((old,), ours.default, ours.secret), setting
             continue
         # Compose works Grok's public URL out from GROK_PORT, so .env.example shows it as an example, not a default.
         default = ours.example if setting.name == "ARGUS_ECHO_GROK_PUBLIC_URL" else ours.default
         assert (setting.aliases, setting.default, setting.secret) == (ours.aliases, default, ours.secret), setting
+
+
+def test_whisper_and_qwen_copy_check_catches_secret_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "ARGUS_ECHO_WHISPER_FAKE_SECRET"
+    ours = Setting(name, "Synthetic secret setting.", aliases=("WHISPER_FAKE_SECRET",), secret=True)
+    copy = Setting(name, "Synthetic secret setting.", aliases=("STT_FAKE_SECRET",), secret=False)
+    monkeypatch.setitem(BY_NAME, name, ours)
+    monkeypatch.setitem(WHISPER, name, "WHISPER_FAKE_SECRET")
+    monkeypatch.setattr(__import__(__name__), "_load", lambda _p: (copy,))
+    with pytest.raises(AssertionError):
+        test_an_engines_own_copy_matches(ROOT / "engines/whisper/declared.py")
 
 
 def test_every_engine_declares_its_access_settings() -> None:
