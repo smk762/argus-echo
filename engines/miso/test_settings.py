@@ -139,6 +139,6 @@ def test_the_settings_read_later_work_under_both_names(monkeypatch, prefix):
     assert miso_server._default_public_url() == "https://front.example"
     monkeypatch.setattr(miso_server, "STT_URL", "https://stt.example")
     monkeypatch.setenv("ARGUS_ECHO_API_TOKEN", "caller")
-    assert miso_server._stt_auth_headers() == {"Authorization": "Bearer caller"}
+    assert miso_server._stt_auth_headers() == {}
     monkeypatch.setenv(prefix + "STT_TOKEN", "its-own")
     assert miso_server._stt_auth_headers() == {"Authorization": "Bearer its-own"}
