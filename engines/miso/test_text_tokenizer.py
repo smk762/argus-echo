@@ -66,6 +66,28 @@ class TextTokenizerTest(unittest.TestCase):
             )
             self.assertEqual({c.args[0] for c in fetch.call_args_list}, {name})
 
+    def test_default_mirror_spellings_keep_the_commit_pin(self):
+        _write(self.dir)
+
+        def download(_repo, filename, revision=None):
+            return os.path.join(self.dir, filename)
+
+        for name in (
+            "",
+            "  unsloth/Llama-3.2-1B  ",
+            "unsloth/llama-3.2-1b",
+            "https://huggingface.co/unsloth/Llama-3.2-1B",
+            "https://huggingface.co/unsloth/llama-3.2-1b/",
+        ):
+            with mock.patch.object(generator, "hf_hub_download", side_effect=download) as fetch:
+                self._load(name)
+            self.assertEqual(
+                [c.kwargs["revision"] for c in fetch.call_args_list],
+                ["9535bd9b1d1dea6acafbdc4813b728796aeb28da"] * 2,
+                name,
+            )
+            self.assertEqual({c.args[0] for c in fetch.call_args_list}, {"unsloth/Llama-3.2-1B"}, name)
+
 
 if __name__ == "__main__":
     unittest.main()

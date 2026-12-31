@@ -337,15 +337,16 @@ such a clone from an engine running this version, whose download produces
 default.
 
 Response `200`: the new metadata (with `"imported": true`) plus `duration`.
-`413` if the archive is over `ARGUS_ECHO_MISO_MAX_ARCHIVE_MB` (64 MB by default), or the
-body over that + 1 MB (refused before it is written to disk). `409` if the
+`413` if the uploaded archive is over `ARGUS_ECHO_MISO_MAX_ARCHIVE_MB` (64 MB by default), or the HTTP request
+body is over that + 1 MB (refused at the upload boundary before it is written to disk). `409` if the
 target id already has a clone and `replace` is not `true`; `404` if another
 consumer owns it, whatever `replace` says. `422`
 for a bad zip, a missing or malformed `prompt.safetensors` (including a
 non-integer `speaker`, a non-positive or non-integer `sample_rate`, non-string
 metadata, a missing or empty `ref_audio`, or metadata or `meta.json` that names
-another engine), an archive with only a legacy `prompt.pt`, or a
-`prompt.safetensors` or `meta.json` that is too large.
+another engine), an archive with only a legacy `prompt.pt`, or an uncompressed
+`prompt.safetensors` (> 64 MB) or `meta.json` (> 1 MB) member inside an archive whose HTTP upload body was within the
+`413` limit (rejected as an invalid archive payload during zip validation, not as an oversized HTTP body).
 
 ## GET /speakers
 

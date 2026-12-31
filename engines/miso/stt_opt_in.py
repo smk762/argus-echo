@@ -24,7 +24,10 @@ def stt_opt_in() -> str | None:
     """
     own = STT_URL.get()
     if own:
-        return None if own.lower() == _OFF else (STT_URL.source() or "").partition(":")[2]
+        if own.lower() == _OFF:
+            return None
+        _, sep, var = (STT_URL.source() or "").partition(":")
+        return var if sep and var else None
     # nosemgrep: peer-url-fallback -- no suite-wide fallback on purpose: ARGUS_WHISPER_URL is not consent to upload clips
     oldest = get(_OLDEST)
     if oldest and oldest.lower() != _OFF:

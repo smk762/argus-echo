@@ -215,6 +215,20 @@ class MigrateTest(unittest.TestCase):
             self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
             self.assertEqual(self.storage.get("voice_clones/old/prompt.pt"), self.old)
 
+    def test_a_wrapped_import_error_leaves_both_files(self):
+        newer = srv._prompt_to_safetensors({"ref_audio": AUDIO * 0.5, "ref_text": "new", "speaker": 0})
+        self.storage.put("voice_clones/old/prompt.safetensors", newer)
+        os.utime(self.storage._path("voice_clones/old/prompt.pt"), (1, 1))
+        real_load = safetensors.torch.load
+        with (
+            mock.patch.object(safetensors.torch, "load", side_effect=_fails_once(ImportError("missing package"), real_load)),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(migrate_clones.main([TRUSTED]), 1)
+        self.assertIn("missing package", err.getvalue())
+        self.assertEqual(self.storage.get("voice_clones/old/prompt.safetensors"), newer)
+        self.assertEqual(self.storage.get("voice_clones/old/prompt.pt"), self.old)
+
     def test_two_files_with_the_same_date_are_both_left(self):
         # A copy or a restore can give both one date. Picking either could delete the clone.
         self.storage.put("voice_clones/old/prompt.safetensors", srv._prompt_to_safetensors({"ref_audio": AUDIO, "ref_text": "new", "speaker": 0}))
