@@ -2723,6 +2723,8 @@ async def clone_voice(
     `reference_text_source: "stt"`. A `reference_text` that no longer matches the
     stored audio (a clip failed preprocessing, or the cap cut the reference) is
     replaced the same way, or refused with 422 when ARGUS_ECHO_MISO_STT_URL is unset.
+    404 when another consumer owns `companion_id`: deliberately the answer a missing
+    clone gets on the other clone routes, not a 403 (docs/api.md, Clone owners).
     """
     consent_id, consent_error = _consent_from_form(consent_id)
     if consent_error:

@@ -2584,6 +2584,18 @@ def test_the_miso_clone_voice_status_lists_the_reference_text_mismatch_422() -> 
     assert "reference_text" in status.group(0) and "422" in status.group(0), status.group(0)
 
 
+def test_the_miso_clone_voice_status_lists_the_other_owner_404() -> None:
+    """The route answers 404, not 403, for another consumer's clone; undocumented, it read as a wrong status code."""
+    doc = (ROOT / "docs" / "miso-api.md").read_text()
+    section = re.search(r"^## POST /clone-voice\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)
+    assert section, "miso-api.md has no POST /clone-voice section"
+    status = re.search(r"^Status:.*?(?=\n\n|\Z)", section["body"], re.M | re.S)
+    assert status, "clone-voice has no Status paragraph"
+    entry = re.search(r"`404`[^;]*", status.group(0))
+    assert entry, status.group(0)
+    assert "another consumer owns" in entry.group(0) and "api.md#clone-owners" in entry.group(0), entry.group(0)
+
+
 def test_the_miso_download_section_documents_auth_and_ownership() -> None:
     doc = (ROOT / "docs" / "miso-api.md").read_text()
     section = re.search(r"^## GET /clones/\{companion_id\}/download\n(?P<body>.*?)(?=^## |\Z)", doc, re.M | re.S)

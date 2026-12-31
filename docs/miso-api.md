@@ -246,7 +246,10 @@ failed preprocessing, nor one that starts past `ARGUS_ECHO_MISO_REF_MAX_SECONDS`
 Status: `422` with no clips, more than `ARGUS_ECHO_MISO_MAX_CLIPS` (10), no usable audio after
 preprocessing, under 2 s of speech (6 s or more is recommended), or a
 `reference_text` that no longer matches the stored audio when `ARGUS_ECHO_MISO_STT_URL` is
-unset; `503` (`Model still loading`) only while another request is loading the model (`/clone-voice` does not load the model itself). When the transcript comes from `ARGUS_ECHO_MISO_STT_URL` and that fails, the
+unset; `404` (`Voice clone not found: <companion_id>`) when another consumer owns `companion_id`: deliberately the
+answer a missing clone gets on the other clone routes, and never `403`. Nothing is stored and the owner stays
+([owners](api.md#clone-owners)). A `companion_id` with no clone is created, so on this route `404` always means
+another owner: use a different id; `503` (`Model still loading`) only while another request is loading the model (`/clone-voice` does not load the model itself). When the transcript comes from `ARGUS_ECHO_MISO_STT_URL` and that fails, the
 clone is refused and nothing is stored: `503` (STT busy, loading or unreachable;
 `Retry-After` passed on, else 5), `504` (no answer within `ARGUS_ECHO_MISO_STT_TIMEOUT_S` for a
 clip) or `502` (any other STT error, an answer without `text`, or an empty transcript
