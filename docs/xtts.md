@@ -96,6 +96,12 @@ Other files (training logs, other `checkpoint_*.pth`) are ignored and not hashed
 legacy `model.pth` that pickles its `XttsConfig` object loads as it is: the engine reads it without coqui's in-place
 rewrite.
 
+> **Security:** `model.pth` (including legacy checkpoints that pickle `XttsConfig`) is unpickled when loaded by
+> PyTorch/`coqui-tts`, which can execute arbitrary code in the engine process. Only place checkpoints from a trusted
+> source under `XTTS_CHECKPOINT_ROOT` (the read-only mount and `ARGUS_ADMIN_TOKEN` gate do not prevent code execution
+> from a malicious `model.pth`). Before loading an externally produced checkpoint, verify its `sha256` against a known
+> digest (for example `sha256sum model.pth`) and confirm the loaded hashes reported in `/health` `weights.files`.
+
 `/health` `weights.files` lists the sha256 of `config.json`, `model.pth`, `vocab.json` and `speakers_xtts.pth` (when
 present) as the load read them. The stock model is hashed the same way on its first load (about 1.8 GB, a few
 seconds once per process). `weights.fingerprint` combines those hashes; `/synthesise` (`engine`, `model`, `clone`, `renderer`, `checkpoint`, `weights_fingerprint`) and `/synthesise/stream` (`X-Echo-Engine`, `X-Echo-Model`, `X-Echo-Clone`, `X-Echo-Renderer`, `X-Echo-Checkpoint`, `X-Echo-Weights`) report provenance per utterance, which is what to pin. See [api.md#weights-fingerprint](api.md#weights-fingerprint).
