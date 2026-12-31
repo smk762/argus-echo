@@ -63,7 +63,7 @@ Run one test: `uv run --no-sync pytest tests/test_x.py::test_name -q`.
   through its `declared.py`, never `os.environ`. `src/argus_echo/settings.py` lists every variable `.env` may set and
   generates `.env.example`: edit it, then run `python -m argus_cortex.settings --env-example argus_echo.settings:SETTINGS`.
 - **Some names stay.** Grok's key keeps xAI's own name, `XAI_API_KEY`. What an image bakes in or compose mounts keeps its name for good: `MISO_DATA_DIR`, `MISO_TTS_TOKENIZER*`, `XTTS_MODEL`, `XTTS_WEIGHTS_DIR`, `XTTS_CHECKPOINT_ROOT`, and Qwen's `TTS_MODEL_SIZE` and `TTS_CHECKPOINT_ROOT` (`QWEN_MODEL_SIZE` and `QWEN_CHECKPOINT_ROOT` in `.env`).
-- **whisper, wyoming, grok and qwen are held to the root ruff config** (full rules, `make lint` and their CI jobs run `ruff check` and `ruff format --check`); keep them clean. miso and xtts are linted for errors only (ruff E9/F63/F7/F82) and excluded from the root config until each is cleaned up (#8). A new engine starts under the full rules: don't add it to the exclude list or to `engines.yml`'s errors-only list.
+- **whisper, wyoming, grok, qwen and xtts are held to the root ruff config** (full rules, `make lint` and their CI jobs run `ruff check` and `ruff format --check`); keep them clean. miso is linted for errors only (ruff E9/F63/F7/F82) and excluded from the root config until it is cleaned up (#8). A new engine starts under the full rules: don't add it to the exclude list or to `engines.yml`'s errors-only list.
 
 ## Branches
 

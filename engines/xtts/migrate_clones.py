@@ -90,9 +90,13 @@ def pick(key: str, target: str, stored: bytes) -> tuple[bool, bool, str]:
             f"one that is not the clone ({key} or {target}) and run this again"
         )
     newer = pickled > saved
-    return newer, True, (
-        f"; both files were there, and {'prompt.pt' if newer else 'prompt.safetensors'} is the clone by its date "
-        f"(prompt.pt {when(pickled)}, prompt.safetensors {when(saved)})"
+    return (
+        newer,
+        True,
+        (
+            f"; both files were there, and {'prompt.pt' if newer else 'prompt.safetensors'} is the clone by its date "
+            f"(prompt.pt {when(pickled)}, prompt.safetensors {when(saved)})"
+        ),
     )
 
 

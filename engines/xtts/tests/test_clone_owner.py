@@ -280,7 +280,10 @@ def test_only_the_owner_synthesises_in_an_owned_clones_voice(env, spoken, path):
     refused = "Voice clone not found: voice_clones/alice/prompt.pt"
     for token in (None, COMPOSER, "not-a-token-0123456789"):
         assert _speak(env, path, token) == refused
-    assert _speak(env, path, None, "voice_clones/nobody/prompt.pt") == "Voice clone not found: voice_clones/nobody/prompt.pt"
+    assert (
+        _speak(env, path, None, "voice_clones/nobody/prompt.pt")
+        == "Voice clone not found: voice_clones/nobody/prompt.pt"
+    )
     assert spoken == []
     assert _speak(env, path, MASK) == "reached generation"
     # Cached by its owner's request, it is still the owner's alone.
@@ -339,7 +342,10 @@ def test_the_owner_check_and_the_load_hold_the_clones_write_lock(env, monkeypatc
             return real(*args)
 
         monkeypatch.setattr(xs, name, recording)
-    assert set(xs._load_clone_for("voice_clones/alice/prompt.pt", "argus-mask")) == {"gpt_cond_latent", "speaker_embedding"}
+    assert set(xs._load_clone_for("voice_clones/alice/prompt.pt", "argus-mask")) == {
+        "gpt_cond_latent",
+        "speaker_embedding",
+    }
     assert held == [True, True]
 
 
@@ -421,4 +427,3 @@ def test_prompt_object_maps_bare_voice_clone_id_and_refuses_mangled_keys(env):
     for bad in ("voice_clones/alice", "alice/prompt.pt", "../alice", "voice_clones/alice/meta.json", ""):
         with pytest.raises(ValueError, match="Voice clone not found"):
             xs._prompt_object(bad)
-

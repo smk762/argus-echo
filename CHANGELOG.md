@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **XTTS is held to the root ruff rules** (check and format), like whisper, wyoming, grok and qwen (#8).
+
 ### Security
 
 - The Wyoming bridges listen on `127.0.0.1` by default, not on every address. Wyoming has no authentication, so any host

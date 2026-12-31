@@ -70,13 +70,16 @@ Env vars:
 """
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import gc
+import hashlib
 import io
 import json
 import math
 import os
+import random
 import re
 import sys
 import tempfile
@@ -85,16 +88,15 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
-import hashlib
-import random
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 from urllib.parse import quote, urlsplit
 
 import declared
 import structlog
+from argus_cortex import ModelState, clamp01
+from argus_cortex import settings as suite_settings
 from argus_cortex.auth import (
     ConsumerCall,
     ConsumerTokens,
@@ -104,8 +106,9 @@ from argus_cortex.auth import (
     published_on_loopback,
 )
 from argus_cortex.consent import consent_id_from
-from argus_cortex.gpu import aregistered, coordinator_from_env
 from argus_cortex.fs import PathRefused, safe_join, slug_id
+from argus_cortex.gpu import aregistered, coordinator_from_env
+
 # sha256 memoized by resolved path and stat fingerprint (LRU, 256 paths): a reload of unchanged files (after an
 # idle unload) is not hashed again.
 from argus_cortex.hashing import sha256_cached as _sha256
@@ -113,13 +116,11 @@ from argus_cortex.limits import read_member, safetensors_metadata
 from argus_cortex.server import BodyCap, UnreadyHealth, api_token
 from argus_cortex.service import DependencyCheck, install_health
 from argus_cortex.store import is_s3_not_found, s3_public_url
-from argus_cortex import ModelState, clamp01
-from argus_cortex import settings as suite_settings
 from declared import API_TOKEN, CLONE_INSECURE, CLONE_TOKENS, REQUIRE_CONSENT
-from starlette.requests import Request
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.requests import Request
 
 logger = structlog.get_logger(__name__)
 
@@ -145,8 +146,8 @@ GENERATION_THREADS: int = max(1, suite_settings.get_int(declared.GENERATION_THRE
 # Fine-tuned checkpoints POST /admin/load may load, one directory each (see _resolve_checkpoint).
 CHECKPOINT_ROOT: str = os.getenv("XTTS_CHECKPOINT_ROOT", "").strip()
 # The image's identity, baked in at build time (release.yml); None for a local build.
-ECHO_VERSION: Optional[str] = os.getenv("ECHO_VERSION", "").strip() or None
-ECHO_REVISION: Optional[str] = os.getenv("ECHO_REVISION", "").strip() or None
+ECHO_VERSION: str | None = os.getenv("ECHO_VERSION", "").strip() or None
+ECHO_REVISION: str | None = os.getenv("ECHO_REVISION", "").strip() or None
 
 # Reference-clip preprocessing (applied at clone time, before latents).
 PREPROCESS: bool = declared.PREPROCESS.get() == "1"
@@ -191,14 +192,35 @@ SAMPLE_RATE = 24000  # XTTS-v2 output sample rate
 # XTTS-v2 supported languages → our public ISO codes accepted on the wire.
 # Qwen used "zh"; XTTS expects "zh-cn", so we normalise.
 ISO_TO_XTTS: dict[str, str] = {
-    "en": "en", "es": "es", "fr": "fr", "de": "de", "it": "it",
-    "pt": "pt", "pl": "pl", "tr": "tr", "ru": "ru", "nl": "nl",
-    "cs": "cs", "ar": "ar", "ja": "ja", "hu": "hu", "ko": "ko",
-    "hi": "hi", "zh": "zh-cn", "zh-cn": "zh-cn",
+    "en": "en",
+    "es": "es",
+    "fr": "fr",
+    "de": "de",
+    "it": "it",
+    "pt": "pt",
+    "pl": "pl",
+    "tr": "tr",
+    "ru": "ru",
+    "nl": "nl",
+    "cs": "cs",
+    "ar": "ar",
+    "ja": "ja",
+    "hu": "hu",
+    "ko": "ko",
+    "hi": "hi",
+    "zh": "zh-cn",
+    "zh-cn": "zh-cn",
     # tolerate full names from older callers
-    "english": "en", "spanish": "es", "french": "fr", "german": "de",
-    "italian": "it", "portuguese": "pt", "russian": "ru", "japanese": "ja",
-    "korean": "ko", "chinese": "zh-cn",
+    "english": "en",
+    "spanish": "es",
+    "french": "fr",
+    "german": "de",
+    "italian": "it",
+    "portuguese": "pt",
+    "russian": "ru",
+    "japanese": "ja",
+    "korean": "ko",
+    "chinese": "zh-cn",
 }
 
 # The optional /synthesise fields XTTS applies, listed in /health as `honoured_fields`; it accepts and ignores the
@@ -206,8 +228,8 @@ ISO_TO_XTTS: dict[str, str] = {
 HONOURED_FIELDS = ["voice_clone_id", "speaker", "language", "speed", "device", "seed"]
 
 _CLONE_CACHE_MAX = 50
-_STREAM_QUEUE_MAX = 64      # buffered PCM chunks per stream (backpressure bound)
-_STREAM_PUT_POLL_S = 0.5    # producer/consumer poll slice for disconnect checks
+_STREAM_QUEUE_MAX = 64  # buffered PCM chunks per stream (backpressure bound)
+_STREAM_PUT_POLL_S = 0.5  # producer/consumer poll slice for disconnect checks
 _STREAM_STALL_TIMEOUT_S = 300.0  # give up on a consumer that takes nothing this long
 
 # ── GPU memory lifecycle ─────────────────────────────────────────────────────
@@ -291,9 +313,7 @@ def _resolve_checkpoint(name: str) -> Path:
     base = root.resolve()
     missing = [f for f in CHECKPOINT_REQUIRED if not (path / f).is_file()]
     if missing:
-        raise CheckpointRefused(
-            422, f"checkpoint {name!r} is not an XTTS checkpoint: missing {', '.join(missing)}"
-        )
+        raise CheckpointRefused(422, f"checkpoint {name!r} is not an XTTS checkpoint: missing {', '.join(missing)}")
     for f in CHECKPOINT_REQUIRED + CHECKPOINT_OPTIONAL:
         if (path / f).exists() and not (path / f).resolve().is_relative_to(base):
             raise CheckpointRefused(400, f"checkpoint {name!r}: {f} links outside XTTS_CHECKPOINT_ROOT")
@@ -302,7 +322,7 @@ def _resolve_checkpoint(name: str) -> Path:
     except (OSError, ValueError) as exc:
         raise CheckpointRefused(422, f"checkpoint {name!r}: config.json is not JSON ({exc})") from None
     if not isinstance(config, dict) or config.get("model") != "xtts":
-        raise CheckpointRefused(422, f"checkpoint {name!r}: config.json is not an XTTS config (model != \"xtts\")")
+        raise CheckpointRefused(422, f'checkpoint {name!r}: config.json is not an XTTS config (model != "xtts")')
     return path
 
 
@@ -327,18 +347,17 @@ def _keep_model_file(model) -> None:
 def _weight_files(paths: dict[str, Path]) -> list[dict]:
     """``[{name, sha256, bytes}]`` for the files a load read. Blocking: called in the load's worker thread."""
     return [
-        {"name": name, "sha256": _sha256(path), "bytes": path.stat().st_size}
-        for name, path in sorted(paths.items())
+        {"name": name, "sha256": _sha256(path), "bytes": path.stat().st_size} for name, path in sorted(paths.items())
     ]
 
 
-def _fingerprint(files: Optional[list[dict]]) -> Optional[str]:
+def _fingerprint(files: list[dict] | None) -> str | None:
     """One sha256 for a loaded weight set, recomputable from ``/health``'s ``weights.files`` (docs/api.md, "Weights
     fingerprint"): one line ``<name>:<sha256>`` per file, the lines sorted byte-wise as UTF-8, each ending in ``\\n``
     (the last one too), sha256 of those bytes, lowercase hex. Identical to the Qwen engine's."""
     if files is None:
         return None
-    lines = sorted((f"{f['name']}:{f['sha256']}\n".encode() for f in files))
+    lines = sorted(f"{f['name']}:{f['sha256']}\n".encode() for f in files)
     return hashlib.sha256(b"".join(lines)).hexdigest()
 
 
@@ -377,7 +396,7 @@ class _RngGate:
         self._exclusive = False
         self._waiting = 0
 
-    def enter_shared(self, timeout: Optional[float] = None) -> None:
+    def enter_shared(self, timeout: float | None = None) -> None:
         with self._cond:
             if not self._cond.wait_for(lambda: not self._exclusive and not self._waiting, timeout):
                 raise RngBusy(f"waited {timeout:g}s for a seeded generation to finish")
@@ -388,7 +407,7 @@ class _RngGate:
             self._shared -= 1
             self._cond.notify_all()
 
-    def enter_exclusive(self, timeout: Optional[float] = None) -> None:
+    def enter_exclusive(self, timeout: float | None = None) -> None:
         with self._cond:
             self._waiting += 1
             try:
@@ -406,7 +425,7 @@ class _RngGate:
             self._cond.notify_all()
 
     @contextlib.contextmanager
-    def shared(self, timeout: Optional[float] = None):
+    def shared(self, timeout: float | None = None):
         self.enter_shared(timeout)
         try:
             yield
@@ -414,7 +433,7 @@ class _RngGate:
             self.leave_shared()
 
     @contextlib.contextmanager
-    def exclusive(self, timeout: Optional[float] = None):
+    def exclusive(self, timeout: float | None = None):
         self.enter_exclusive(timeout)
         try:
             yield
@@ -428,11 +447,11 @@ _rng_gate = _RngGate()
 _GENERATION_POOL = ThreadPoolExecutor(max_workers=GENERATION_THREADS, thread_name_prefix="xtts-gen")
 
 
-def _rng_timeout() -> Optional[float]:
+def _rng_timeout() -> float | None:
     return RNG_WAIT_S if RNG_WAIT_S > 0 else None
 
 
-def _stream_stall_timeout(seed: Optional[int]) -> float:
+def _stream_stall_timeout(seed: int | None) -> float:
     """Seconds a stream waits for its client to take a chunk. A seeded stream holds the sampler, so a client that
     takes nothing for the sampler wait (``_rng_timeout``) ends it rather than keeping every other generation waiting
     for the full stall timeout. Capped by the value checked, not by RNG_WAIT_S read a second time."""
@@ -459,7 +478,7 @@ def _seed_rngs(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-def _enter_sampling(seed: Optional[int]):
+def _enter_sampling(seed: int | None):
     """Enter the gate for one generation (in a generation thread): seeded and alone, or unseeded and shared.
     Returns the call that leaves it. RngBusy after ``ARGUS_ECHO_XTTS_RNG_WAIT_S``. See _RngGate."""
     if seed is None:
@@ -475,7 +494,7 @@ def _enter_sampling(seed: Optional[int]):
 
 
 @contextlib.contextmanager
-def _sampling(seed: Optional[int]):
+def _sampling(seed: int | None):
     """Around one generation (in its generation thread). See _enter_sampling."""
     leave = _enter_sampling(seed)
     try:
@@ -496,10 +515,8 @@ async def _to_the_end(fut):
         return await asyncio.shield(fut)
     except asyncio.CancelledError:
         while not fut.done():
-            try:
-                await asyncio.wait({fut})
-            except asyncio.CancelledError:
-                pass  # cancelled again: the thread still holds the model and the files
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({fut})  # cancelled again: the thread still holds the model and the files
         if not fut.cancelled() and fut.exception() is not None:
             exc = fut.exception()
             logger.warning("xtts_cancelled_work_failed", error=str(exc), exc_info=exc)
@@ -519,7 +536,7 @@ async def _in_generation_thread(fn, *args):
     return await _to_the_end(loop.run_in_executor(_GENERATION_POOL, functools.partial(ctx.run, fn, *args)))
 
 
-async def _enter_sampling_async(seed: Optional[int]):
+async def _enter_sampling_async(seed: int | None):
     """_enter_sampling from the event loop, waiting on a generation thread. A caller cancelled while it waits
     leaves the gate as soon as the wait ends, so a gate entered for nobody is never held."""
     fut = asyncio.get_running_loop().run_in_executor(_GENERATION_POOL, _enter_sampling, seed)
@@ -537,9 +554,7 @@ async def _enter_sampling_async(seed: Optional[int]):
 
 def _rng_busy_response(exc: RngBusy) -> JSONResponse:
     logger.warning("xtts_rng_busy", reason=str(exc))
-    return JSONResponse(
-        status_code=503, content={"error": f"busy: {exc}"}, headers={"Retry-After": "5"}
-    )
+    return JSONResponse(status_code=503, content={"error": f"busy: {exc}"}, headers={"Retry-After": "5"})
 
 
 class XTTSModelManager:
@@ -549,22 +564,22 @@ class XTTSModelManager:
         self.keep_alive_gpu = KEEP_ALIVE_GPU
         self.keep_alive_cpu = KEEP_ALIVE_CPU
         self._state = ModelState.UNLOADED
-        self._error: Optional[str] = None
+        self._error: str | None = None
         self._model = None
         self._config = None
         self._last_used: float = 0.0
         self._active = 0  # leases held by in-flight work (see lease())
         self._lock = asyncio.Lock()
-        self._evict_task: Optional[asyncio.Task] = None
+        self._evict_task: asyncio.Task | None = None
         # A load or GPU<->CPU move runs as its own task that sets the resulting
         # state itself, awaited through asyncio.shield: a cancelled caller (client
         # gone, timeout) can't strand the state in LOADING or naming the old device.
-        self._transition: Optional[asyncio.Task] = None
+        self._transition: asyncio.Task | None = None
         # The weights a load reads: None for the stock model, else (name, directory) of a checkpoint that
         # /admin/load selected. /admin/load and /admin/unload change it, and so does a load of it that fails (the
         # stock weights are selected again, so a broken checkpoint isn't retried by every request); an idle unload
         # keeps it, so the next load reads the same weights.
-        self._checkpoint: Optional[tuple[str, Path]] = None
+        self._checkpoint: tuple[str, Path] | None = None
         # After a promotion runs out of memory, no request tries another until this (time.monotonic()) passes: each
         # would move ~2 GB toward the GPU and back under _lock. /admin/wake (ensure_gpu) still tries.
         self._gpu_refused_until: float = 0.0
@@ -572,10 +587,10 @@ class XTTSModelManager:
         # [{name, sha256, bytes}] of the files the last load of the selected weights read; None until one has.
         # Their fingerprint (_fingerprint), computed with them. Evicting to the CPU and promoting again moves the same
         # weights, so it keeps both; only a load (re)sets them.
-        self._weight_files: Optional[list[dict]] = None
-        self._weights_fingerprint: Optional[str] = None
+        self._weight_files: list[dict] | None = None
+        self._weights_fingerprint: str | None = None
 
-    def _set_weight_files(self, files: Optional[list[dict]]) -> None:
+    def _set_weight_files(self, files: list[dict] | None) -> None:
         self._weight_files = files
         self._weights_fingerprint = _fingerprint(files)
 
@@ -609,7 +624,7 @@ class XTTSModelManager:
     def is_ready(self) -> bool:
         return self._state in (ModelState.CPU, ModelState.GPU)
 
-    def _stock_paths(self) -> tuple[str, Optional[str], str]:
+    def _stock_paths(self) -> tuple[str, str | None, str]:
         """``(checkpoint_dir, checkpoint_path, config_path)`` of the stock model, downloaded if it isn't cached."""
         # The image sets this to the directory it checked against xtts_v2.sha256. Loading those files
         # skips the registry download, which fetches whatever is currently served under XTTS_MODEL.
@@ -663,7 +678,9 @@ class XTTSModelManager:
         for name in ("vocab.json",) + CHECKPOINT_OPTIONAL:
             if os.path.isfile(os.path.join(checkpoint_dir, name)):
                 read[name] = Path(checkpoint_dir, name)
-        stamps = {name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()}
+        stamps = {
+            name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()
+        }
         files = _weight_files(read)
         config = XttsConfig()
         config.load_json(str(config_path))
@@ -676,7 +693,9 @@ class XTTSModelManager:
             use_deepspeed=USE_DEEPSPEED,
         )
         model.eval()
-        after = {name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()}
+        after = {
+            name: (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for name, path in read.items()
+        }
         if after != stamps:
             raise RuntimeError("checkpoint files changed while they were being loaded")
         self._config = config
@@ -784,7 +803,9 @@ class XTTSModelManager:
         freed. Its failure is not ours: the state it left (ERROR) says so."""
         task = self._transition
         if task is not None and not task.done():
-            with contextlib.suppress(Exception):  # only waiting for the orphaned task; its own handler records any failure
+            with contextlib.suppress(
+                Exception
+            ):  # only waiting for the orphaned task; its own handler records any failure
                 await asyncio.shield(task)
 
     async def _ensure_gpu_locked(self, retry_now: bool = False) -> None:
@@ -866,7 +887,7 @@ class XTTSModelManager:
     def active(self) -> int:
         return self._active
 
-    async def acquire(self, device: Optional[str] = None) -> str:
+    async def acquire(self, device: str | None = None) -> str:
         """Take a lease: until the matching ``release()`` the model is neither
         moved nor unloaded. Returns where it runs (``cpu`` or ``ARGUS_ECHO_XTTS_DEVICE``).
 
@@ -915,7 +936,7 @@ class XTTSModelManager:
         self._last_used = time.time()
 
     @asynccontextmanager
-    async def lease(self, device: Optional[str] = None):
+    async def lease(self, device: str | None = None):
         """``acquire()``/``release()`` around the body; yields where the model runs."""
         ran_on = await self.acquire(device)
         try:
@@ -978,7 +999,7 @@ class XTTSModelManager:
         self._config = None
         _release_cuda_cache()
 
-    async def load_weights(self, checkpoint: Optional[tuple[str, Path]]) -> bool:
+    async def load_weights(self, checkpoint: tuple[str, Path] | None) -> bool:
         """``/admin/load``: replace whatever is loaded by *checkpoint* (``(name, directory)``; None = stock), loaded
         to the CPU now and hashed. False while a lease is held (busy): nothing changes.
 
@@ -1023,10 +1044,9 @@ class XTTSModelManager:
                     await asyncio.sleep(self.keep_alive_gpu)
                     if time.time() - self._last_used < self.keep_alive_gpu:
                         return
-                if self._state == ModelState.GPU and DEVICE != "cpu":
-                    # A held lease defers this; release() re-arms the timer.
-                    if not await self.demote_to_cpu():
-                        return
+                # A held lease defers this; release() re-arms the timer.
+                if self._state == ModelState.GPU and DEVICE != "cpu" and not await self.demote_to_cpu():
+                    return
             elif self._state != ModelState.CPU:
                 return
             if self._active > 0 or self._state not in (ModelState.CPU, ModelState.GPU):
@@ -1286,7 +1306,7 @@ def _audio_duration(path: str) -> float | None:
 # Set by a CUDA error that is not an out-of-memory (device-side assert, illegal
 # memory access…). Those leave the process's CUDA context unusable, so every
 # later request fails too: /health answers 503 from then on, until a restart.
-_gpu_fault: Optional[str] = None
+_gpu_fault: str | None = None
 
 
 def _is_oom(exc: BaseException) -> bool:
@@ -1319,7 +1339,7 @@ def _is_gpu_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _GPU_ERROR_MARKERS)
 
 
-def _note_gpu_fault(exc: Optional[BaseException]) -> None:
+def _note_gpu_fault(exc: BaseException | None) -> None:
     """Mark the worker as needing a restart (``/health`` 503 ``gpu_error``) if a move died on a CUDA error that is not
     an out-of-memory. A move runs in a lease or on the idle timer, where no route turns its error into that answer."""
     global _gpu_fault
@@ -1328,7 +1348,7 @@ def _note_gpu_fault(exc: Optional[BaseException]) -> None:
         logger.error("xtts_gpu_fault", error=_gpu_fault)
 
 
-def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]:
+def _gpu_error_response(exc: RuntimeError, event: str) -> JSONResponse | None:
     """The response for a RuntimeError out of the model, or None if it is not a GPU error.
 
     Only a real out-of-memory is the retryable 503 "GPU OOM". Any other CUDA
@@ -1349,9 +1369,7 @@ def _gpu_error_response(exc: RuntimeError, event: str) -> Optional[JSONResponse]
 def _normalise_language(raw: str) -> str:
     lang = ISO_TO_XTTS.get((raw or "en").lower())
     if lang is None:
-        raise ValueError(
-            f"Unsupported language: {raw!r}. Supported: {sorted(set(ISO_TO_XTTS.values()))}"
-        )
+        raise ValueError(f"Unsupported language: {raw!r}. Supported: {sorted(set(ISO_TO_XTTS.values()))}")
     return lang
 
 
@@ -1401,15 +1419,18 @@ async def lifespan(app: FastAPI):
 
 
 # Routes that already take ARGUS_ADMIN_TOKEN or ARGUS_ECHO_CLONE_TOKENS keep that check.
-_CALLER_EXEMPT = frozenset({
-    "/admin/evict",
-    "/admin/unload",
-    "/admin/wake",
-    "/admin/load",
-    "/clone-voice",
-    "/clones/import",
-    "/clones/{companion_id}",
-})
+_CALLER_EXEMPT = frozenset(
+    {
+        "/admin/evict",
+        "/admin/unload",
+        "/admin/wake",
+        "/admin/load",
+        "/clone-voice",
+        "/clones/import",
+        "/clones/{companion_id}",
+    }
+)
+
 
 def _listen_host() -> str:
     """The address this server listens on. Unset is every interface, as in the image."""
@@ -1452,7 +1473,9 @@ _require_caller = api_token(
 )
 
 
-app = FastAPI(title="Voice Stack — XTTS-v2", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)])
+app = FastAPI(
+    title="Voice Stack — XTTS-v2", version="1.0.0", lifespan=lifespan, dependencies=[Depends(_require_caller)]
+)
 
 # Request body caps per upload route: FastAPI parses a body (multipart spooled to
 # disk) before any dependency runs, so without this a caller with no token can
@@ -1464,7 +1487,6 @@ _UPLOAD_BODY_CAPS = {
     "/clones/import": lambda: _MAX_ARCHIVE_BYTES + _FORM_SLACK,
 }
 app.add_middleware(BodyCap, path_caps=_UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
-
 
 
 @app.exception_handler(GpuUnavailable)
@@ -1484,24 +1506,24 @@ async def _gpu_unavailable(_request, exc: GpuUnavailable) -> JSONResponse:
 
 class SynthesiseRequest(BaseModel):
     text: str
-    voice_clone_id: Optional[str] = None
-    speaker: Optional[str] = None
-    voice_description: Optional[str] = None  # unused by XTTS; accepted for compat
-    instruction: Optional[str] = None        # unused by XTTS; accepted for compat
-    emotion: str = "neutral"                  # unused by XTTS; accepted for compat
+    voice_clone_id: str | None = None
+    speaker: str | None = None
+    voice_description: str | None = None  # unused by XTTS; accepted for compat
+    instruction: str | None = None  # unused by XTTS; accepted for compat
+    emotion: str = "neutral"  # unused by XTTS; accepted for compat
     language: str = Field(default="en")
-    speed: Optional[float] = None
+    speed: float | None = None
     # "cpu": don't promote to the GPU (a client sends it when argus-iris refuses its GPU lease).
-    device: Optional[Literal["cpu"]] = None
+    device: Literal["cpu"] | None = None
     # Seeds the sampler for this request (python, numpy, torch CPU and CUDA). Same seed, text, voice, device and
     # weights: the same audio, within the limits docs/api.md states.
-    seed: Optional[int] = Field(default=None, ge=0, le=SEED_MAX)
+    seed: int | None = Field(default=None, ge=0, le=SEED_MAX)
 
 
 # ── Synthesis helpers ──────────────────────────────────────────────────────────
 
 
-def _run_inference(text: str, language: str, gpt, spk, speed: float, seed: Optional[int] = None):
+def _run_inference(text: str, language: str, gpt, spk, speed: float, seed: int | None = None):
     with _sampling(seed):
         out = _mgr.model.inference(
             text,
@@ -1953,8 +1975,8 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
     eps = 1e-9
     snr_db = None
     if noise is not None and noise.numel() > int(0.2 * sr):
-        speech_rms = float(torch.sqrt(torch.mean(speech ** 2)).item())
-        noise_rms = float(torch.sqrt(torch.mean(noise ** 2)).item())
+        speech_rms = float(torch.sqrt(torch.mean(speech**2)).item())
+        noise_rms = float(torch.sqrt(torch.mean(noise**2)).item())
         report["noise_floor_dbfs"] = round(20.0 * math.log10(noise_rms + eps), 1)
         if speech_rms > 0:
             snr_db = 20.0 * math.log10((speech_rms + eps) / (noise_rms + eps))
@@ -1968,8 +1990,11 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
             sp = speech.numpy().astype(np.float32)
             if noise is not None and noise.numel() > int(0.2 * sr):
                 den = nr.reduce_noise(
-                    y=sp, sr=sr, y_noise=noise.numpy().astype(np.float32),
-                    stationary=True, prop_decrease=PREPROCESS_DENOISE_PROP,
+                    y=sp,
+                    sr=sr,
+                    y_noise=noise.numpy().astype(np.float32),
+                    stationary=True,
+                    prop_decrease=PREPROCESS_DENOISE_PROP,
                 )
                 report["applied"].append(f"denoise(seeded,{PREPROCESS_DENOISE_PROP})")
             else:
@@ -1993,19 +2018,17 @@ def _preprocess_clip(in_path: str) -> tuple[str, dict]:
 
     audio_np = _normalise_loudness(audio_np, sr, report)
 
-    out = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    out.close()
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as out:
+        out_name = out.name
     try:
-        sf.write(out.name, audio_np, sr, subtype="PCM_16")
+        sf.write(out_name, audio_np, sr, subtype="PCM_16")
     except BaseException:
         # The caller never gets this path, so a failed write must not leave the file behind.
-        try:
-            os.unlink(out.name)
-        except OSError:
-            pass
+        with suppress(OSError):
+            os.unlink(out_name)
         raise
     report["sample_rate"] = sr
-    return out.name, report
+    return out_name, report
 
 
 def _conditioning_latents(paths: list[str]):
@@ -2078,8 +2101,8 @@ def _quick_clip_metrics(path: str) -> dict:
             if noise_segs:
                 noise = torch.cat(noise_segs)
                 if noise.numel() > int(0.2 * 16000):
-                    nrms = float(torch.sqrt(torch.mean(noise ** 2)).item())
-                    srms = float(torch.sqrt(torch.mean(speech ** 2)).item())
+                    nrms = float(torch.sqrt(torch.mean(noise**2)).item())
+                    srms = float(torch.sqrt(torch.mean(speech**2)).item())
                     m["noise_floor_dbfs"] = round(20.0 * math.log10(nrms + 1e-9), 1)
                     if srms > 0:
                         m["snr_db"] = round(20.0 * math.log10((srms + 1e-9) / (nrms + 1e-9)), 1)
@@ -2103,9 +2126,9 @@ def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
 
     model = _mgr.model
     items: list[dict] = []
-    embeddings: list[Optional["torch.Tensor"]] = []
+    embeddings: list[torch.Tensor | None] = []
 
-    for path, name in zip(raw_paths, names):
+    for path, name in zip(raw_paths, names, strict=True):
         item: dict = {"name": name, "flags": []}
         try:
             item.update(_quick_clip_metrics(path))
@@ -2133,10 +2156,9 @@ def _analyze_clips(raw_paths: list[str], names: list[str]) -> dict:
         centroid = torch.stack(valid).mean(dim=0)
         centroid = centroid / (centroid.norm() + 1e-9)
 
-    for item, emb in zip(items, embeddings):
+    for item, emb in zip(items, embeddings, strict=True):
         item["consistency"] = (
-            round(float(torch.dot(emb, centroid).item()), 3)
-            if (emb is not None and centroid is not None) else None
+            round(float(torch.dot(emb, centroid).item()), 3) if (emb is not None and centroid is not None) else None
         )
 
     _score_clips(items)
@@ -2252,10 +2274,8 @@ async def analyze_clips(audio: list[UploadFile] = File(...)):
         raise
     finally:
         for path in raw_paths:
-            try:
+            with suppress(OSError):
                 os.unlink(path)
-            except OSError:
-                pass
 
     return result
 
@@ -2353,7 +2373,6 @@ def _owned_by_another(companion_id: str, consumer: str | None) -> bool:
     return owner is not None and owner != consumer
 
 
-
 # ── Clone consent: optional record id, required when ARGUS_ECHO_REQUIRE_CONSENT is set
 # Mask records a real person's release (argus_cortex.consent). /clone-voice accepts that record's id as the form field
 # `consent_id` and stores it with the clone. Echo does not look the record up. Off by default.
@@ -2369,8 +2388,6 @@ def _consent_from_form(raw: str) -> tuple[str | None, str | None]:
         return consent_id_from(raw, required_by=REQUIRE_CONSENT.name if _require_consent() else None), None
     except ValueError as exc:
         return None, str(exc)
-
-
 
 
 @app.post("/clone-voice", dependencies=[Depends(_clone_consumer)])
@@ -2434,7 +2451,7 @@ async def clone_voice(
             return JSONResponse(status_code=404, content={"error": f"Voice clone not found: {companion_id}"})
         total_duration = 0.0
         unmeasured = False  # some clip going to the model has no known duration
-        for clip, raw_path in zip(clips, raw_paths):
+        for clip, raw_path in zip(clips, raw_paths, strict=True):
             if PREPROCESS:
                 try:
                     proc_path, report = await asyncio.to_thread(_preprocess_clip, raw_path)
@@ -2478,9 +2495,7 @@ async def clone_voice(
 
         try:
             async with _mgr.lease():
-                gpt_cond_latent, speaker_embedding = await _thread(
-                    _conditioning_latents, latent_paths
-                )
+                gpt_cond_latent, speaker_embedding = await _thread(_conditioning_latents, latent_paths)
         except GpuUnavailable:
             raise  # the app's handler: 503 with Retry-After
         except RuntimeError as exc:
@@ -2490,10 +2505,8 @@ async def clone_voice(
             raise
     finally:
         for path in raw_paths + proc_paths:
-            try:
+            with suppress(OSError):
                 os.unlink(path)
-            except OSError:
-                pass
 
     prompt = {
         "gpt_cond_latent": gpt_cond_latent.detach().cpu(),
@@ -2659,8 +2672,9 @@ def _prompt_from_safetensors(data: bytes) -> dict:
     gpt, spk = latents["gpt_cond_latent"], latents["speaker_embedding"]
     if spk.shape != (1, _SPEAKER_EMBEDDING_DIM, 1):
         raise ValueError(f"prompt.safetensors speaker_embedding must be shaped (1, {_SPEAKER_EMBEDDING_DIM}, 1)")
-    if not (gpt.ndim == 3 and gpt.shape[0] == 1 and gpt.shape[2] == _GPT_LATENT_DIM
-            and gpt.shape[1] <= _MAX_GPT_LATENT_LEN):
+    if not (
+        gpt.ndim == 3 and gpt.shape[0] == 1 and gpt.shape[2] == _GPT_LATENT_DIM and gpt.shape[1] <= _MAX_GPT_LATENT_LEN
+    ):
         raise ValueError(
             f"prompt.safetensors gpt_cond_latent must be shaped (1, T, {_GPT_LATENT_DIM}) "
             f"with T at most {_MAX_GPT_LATENT_LEN}"
@@ -2671,6 +2685,7 @@ def _prompt_from_safetensors(data: bytes) -> dict:
 def _build_clone_zip(companion_id: str) -> bytes:
     """Bundle a stored clone as prompt.safetensors (+ meta.json if present), its prompt validated on the way."""
     import zipfile
+
     from botocore.exceptions import ClientError
 
     client = _get_s3_client()
@@ -2787,6 +2802,7 @@ async def delete_clone(companion_id: str, consumer: str | None = Depends(_clone_
     if not _COMPANION_ID_RE.fullmatch(companion_id):
         return JSONResponse(status_code=422, content={"error": _COMPANION_ID_ERROR})
     try:
+
         def _delete() -> int:
             with _clone_write_lock(companion_id):
                 if _owned_by_another(companion_id, consumer):
@@ -2839,6 +2855,7 @@ def _import_clone(
     names = z.namelist()
     if len(names) > _MAX_ARCHIVE_ENTRIES:
         raise ValueError(f"Archive has more than {_MAX_ARCHIVE_ENTRIES} entries")
+
     def _member(basename: str):
         return next((n for n in names if n.rsplit("/", 1)[-1] == basename), None)
 
@@ -2959,10 +2976,7 @@ async def list_speakers():
     async with _mgr.lease():
         names = _list_speakers()
     supported_langs = sorted(set(ISO_TO_XTTS.values()))
-    speakers = [
-        {"id": name, "name": name, "language": "en", "languages": supported_langs}
-        for name in names
-    ]
+    speakers = [{"id": name, "name": name, "language": "en", "languages": supported_langs} for name in names]
     return {"speakers": speakers}
 
 
@@ -2988,7 +3002,7 @@ async def _health_fields() -> dict:
     }
 
 
-async def _health_unready() -> Optional[dict]:
+async def _health_unready() -> dict | None:
     """The body of a ``503`` from ``/health``, or None while the engine serves: ``{"status": "loading"}`` while the
     model loads, and the engine's fields with ``"status": "gpu_error"`` after a fatal CUDA error (that fails the
     container healthcheck, so the worker is recycled; argus-proof reads it as "needs a restart"). These are the
@@ -3054,12 +3068,14 @@ _require_admin = admin_bearer(listen_host=_listen_host)
 if not os.environ.get("ARGUS_ADMIN_TOKEN", "").strip():
     logger.warning(
         "admin_token_unset",
-        admin_routes="open (ARGUS_ADMIN_INSECURE)" if admin_insecure_refusal(_listen_host()) is None else "refused with 503",
+        admin_routes="open (ARGUS_ADMIN_INSECURE)"
+        if admin_insecure_refusal(_listen_host()) is None
+        else "refused with 503",
         hint="set ARGUS_ADMIN_TOKEN to the suite's shared value",
     )
 
 
-def _free_vram_mb() -> Optional[int]:
+def _free_vram_mb() -> int | None:
     """Device-wide free VRAM, only when this process already holds a CUDA
     context: creating one just to answer /health would cost VRAM itself."""
     torch = sys.modules.get("torch")
@@ -3072,7 +3088,7 @@ def _free_vram_mb() -> Optional[int]:
 def _resident_gpu() -> dict:
     """``gpu`` block for /health and the admin responses."""
     torch = sys.modules.get("torch")
-    context: Optional[bool]
+    context: bool | None
     try:
         context = torch is not None and torch.cuda.is_initialized()
         mem = _gpu_memory_info() if context else None
@@ -3091,7 +3107,7 @@ def _resident_gpu() -> dict:
     }
 
 
-def _idle_s() -> Optional[float]:
+def _idle_s() -> float | None:
     """Seconds since work last finished; None while busy or never used."""
     last_used = _mgr._last_used
     if not last_used or _mgr.active:
@@ -3132,7 +3148,7 @@ async def admin_unload():
 
 class LoadRequest(BaseModel):
     # A directory name under XTTS_CHECKPOINT_ROOT (may be nested: "forge/run-7"); null loads the stock weights.
-    checkpoint: Optional[str] = Field(...)
+    checkpoint: str | None = Field(...)
 
 
 def _image() -> dict:

@@ -157,7 +157,9 @@ def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch, tmp_path):
         def __reduce__(self):
             return (os.system, (f"touch '{marker}'",))
 
-    archive = _zip({"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})})  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
+    archive = _zip(
+        {"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})}
+    )  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
 
     # weights_only=True refuses this os.system gadget on its own, so a missing marker would not tell "never
     # deserialized" from "deserialized by the loader the advisory bypasses". Every way to an unpickler fails the
@@ -219,11 +221,17 @@ def test_a_stored_prompt_that_is_not_an_xtts_clone_is_refused(env):
         (_prompt(arrays={"gpt_cond_latent": np.zeros((0,), np.float32), "speaker_embedding": SPK}), "non-empty"),
         (_prompt(arrays={"gpt_cond_latent": np.full((2,), np.nan, np.float32), "speaker_embedding": SPK}), "finite"),
         (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": SPK.reshape(512)}), "speaker_embedding"),
-        (_prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": np.ones((1, 256, 1), np.float32)}), "(1, 512, 1)"),
+        (
+            _prompt(arrays={"gpt_cond_latent": GPT, "speaker_embedding": np.ones((1, 256, 1), np.float32)}),
+            "(1, 512, 1)",
+        ),
         (_prompt(arrays={"gpt_cond_latent": GPT[0], "speaker_embedding": SPK}), "gpt_cond_latent"),
         (_prompt(arrays={"gpt_cond_latent": GPT[..., :512].copy(), "speaker_embedding": SPK}), "(1, T, 1024)"),
         (_prompt(arrays={"gpt_cond_latent": np.ones((2, 32, 1024), np.float32), "speaker_embedding": SPK}), "(1, T"),
-        (_prompt(arrays={"gpt_cond_latent": np.ones((1, 1025, 1024), np.float32), "speaker_embedding": SPK}), "at most"),
+        (
+            _prompt(arrays={"gpt_cond_latent": np.ones((1, 1025, 1024), np.float32), "speaker_embedding": SPK}),
+            "at most",
+        ),
     ],
 )
 def test_bad_prompts_are_422_and_store_nothing(env, prompt, needle):
@@ -294,7 +302,9 @@ def test_an_unexpected_failure_keeps_its_text_out_of_the_response(env, monkeypat
 
 
 def test_a_whole_float_clip_count_is_kept(env):
-    r = _import(env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"num_clips": 5.0})}), companion_id="bob")
+    r = _import(
+        env, _zip({"prompt.safetensors": _prompt(), "meta.json": json.dumps({"num_clips": 5.0})}), companion_id="bob"
+    )
     assert r.status_code == 200, r.text
     assert (r.json()["num_clips"], type(r.json()["num_clips"])) == (5, int)
 
@@ -339,7 +349,7 @@ def test_concurrent_imports_of_one_id_do_not_interleave(env, monkeypatch, replac
     b.join(10)
     assert results == {"A": "A", "B": "B" if replace else "exists"}
     owners = ["A", "A", "B", "B"] if replace else ["A", "A"]
-    assert uploads == [(n, f) for n, f in zip(owners, ["meta.json", "prompt.safetensors"] * 2)]
+    assert uploads == [(n, f) for n, f in zip(owners, ["meta.json", "prompt.safetensors"] * 2, strict=False)]
 
 
 def test_refuse_unmigrated_ignores_non_botocore_exceptions(env):
