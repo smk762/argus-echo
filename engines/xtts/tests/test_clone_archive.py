@@ -157,9 +157,9 @@ def test_a_legacy_prompt_pt_is_refused_unread(env, monkeypatch, tmp_path):
         def __reduce__(self):
             return (os.system, (f"touch '{marker}'",))
 
-    archive = _zip(
-        {"prompt.pt": pickle.dumps(Evil()), "meta.json": json.dumps({"name": "x"})}
-    )  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle -- the hostile upload itself; the test proves it is refused unread
+    # The hostile upload itself; the test proves it is refused unread.
+    hostile = pickle.dumps(Evil())  # nosemgrep: python.lang.security.deserialization.pickle.avoid-pickle
+    archive = _zip({"prompt.pt": hostile, "meta.json": json.dumps({"name": "x"})})
 
     # weights_only=True refuses this os.system gadget on its own, so a missing marker would not tell "never
     # deserialized" from "deserialized by the loader the advisory bypasses". Every way to an unpickler fails the

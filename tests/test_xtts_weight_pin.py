@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import re
+import shlex
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -18,17 +19,47 @@ WEIGHTS = ("config.json", "model.pth", "vocab.json", "speakers_xtts.pth")
 
 def _bake_checks_weights(run: str) -> bool:
     """The bake RUN downloads one revision, then runs the verifier so a mismatch fails the build."""
-    download = run.find("snapshot_download")
-    verify = run.find("verify_xtts_weights.py")
-    if download < 0 or verify < 0 or verify < download:
+    body = re.sub(r"^RUN\s+", "", run.strip())
+    try:
+        lexer = shlex.shlex(body, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
         return False
-    invoked = re.search(r"&&\s*python\s+\S*verify_xtts_weights\.py\b", run)
-    if not invoked:
+
+    download_idx = next((i for i, tok in enumerate(tokens) if "snapshot_download" in tok), None)
+    if download_idx is None:
         return False
-    # A `||` before the verifier can skip it when the download succeeds; one after it can hide its failure.
-    if "||" in run[download:] or ";" in run[invoked.end() :]:
+
+    # From the download through the end of the RUN, only `&&` chaining is allowed: `;`, `||`, `|`, `&`, or subshells
+    # can skip the verifier or hide a non-zero exit code under `/bin/sh -c`.
+    tail = tokens[download_idx:]
+    disallowed = {";", "||", "|", "&", "(", ")"}
+    if any(tok in disallowed for tok in tail):
         return False
-    return "xtts_v2.sha256" in run and "XTTS_WEIGHTS_DIR" in run
+
+    # Split the &&-chain into individual commands.
+    commands: list[list[str]] = [[]]
+    for tok in tail:
+        if tok == "&&":
+            commands.append([])
+        else:
+            commands[-1].append(tok)
+    if any(not cmd for cmd in commands):
+        return False
+
+    for cmd in commands[1:]:
+        if cmd[0] in {"exit", "return"}:
+            return False
+        if (
+            len(cmd) >= 2
+            and cmd[0] in {"python", "python3"}
+            and re.fullmatch(r"\S*verify_xtts_weights\.py", cmd[1])
+            and any("xtts_v2.sha256" in arg for arg in cmd[2:])
+            and any("XTTS_WEIGHTS_DIR" in arg for arg in cmd[2:])
+        ):
+            return True
+    return False
 
 
 def _verifier():
@@ -77,12 +108,17 @@ def test_the_weight_pin_check_requires_the_verifier_to_run_and_fail_the_build() 
         good + " || :;",
         good + "; echo done",
         good + "; cat /dev/null",
+        good + " | tee /tmp/verify.log",
+        good + " &",
     ):
         assert not _bake_checks_weights(masked), masked
     download, verifier = good.split(" && ")
     for skipped in (
         f"{download} || {verifier}",
         f"{download} || (echo retrying && {verifier})",
+        f"{download}; echo ok && {verifier}",
+        f"{download} && exit 0 && {verifier}",
+        f"{download} && echo xtts_v2.sha256 XTTS_WEIGHTS_DIR && python /tmp/verify_xtts_weights.py",
     ):
         assert not _bake_checks_weights(skipped), skipped
     before = (
