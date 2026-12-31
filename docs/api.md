@@ -242,7 +242,7 @@ itself; XTTS checks the prompt metadata. See [qwen.md](qwen.md#clones). See
 
 `GET /health` is argus-cortex's `ResidentHealth`, which argus-iris reads: top-level `model_state` (`unloaded`,
 `loading`, `cpu`, `gpu`, `error`), `busy`, `idle_s`, and a `gpu` memory block, plus `engine`, `model`,
-`device` and `capabilities`. `engine` is exactly one of `miso`, `xtts-v2`, `qwen-tts` or `whisper`, and clients
+`device` and `capabilities`. `engine` is exactly one of `miso`, `xtts-v2`, `qwen-tts`, `grok` or `whisper`, and clients
 may key on it. `capabilities` lists the contracts the engine serves (`["tts"]` or `["stt"]`; `argus-echo check`
 runs only those suites). Every echo engine names its capabilities. For one that doesn't (an older or third-party
 engine: the key is missing, empty or not a list of strings, or `/health` can't be read), `check` **falls back** to
@@ -272,7 +272,7 @@ The same `200` body is argus-cortex's `ServiceHealth`, the shape every Argus ser
 | `status` | `ok`, or `degraded` when a required check failed. Both are `200` |
 | `checks` | `{"model": {"ok", "detail", "latency_ms", "required"}}`: `ok` is false while `model_state` is `error` (the last load failed; the next request tries again) |
 | `started_at` | When the process started (UTC) |
-| `peer` | The container's `argus.peer` label (`miso`, `xtts`, `tts` for Qwen, `whisper`), which compose passes as `ARGUS_PEER`; `null` when it was not told |
+| `peer` | The container's `argus.peer` label (`miso`, `xtts`, `tts` for Qwen, `grok`, `whisper`), which compose passes as `ARGUS_PEER`; `null` when it was not told |
 | `capabilities` | As above |
 | `wire`, `read_only` | `{}` and `false`: echo's contracts carry no version number, and no engine has a read-only mode |
 
@@ -508,24 +508,29 @@ deprecation warning, and the new one wins when both are set. A caller that reads
 
 ### Clone owners
 
-An owned clone is its owner's (Miso, XTTS and Qwen; #141). Another caller gets `404 Voice clone not found` from
-its download, from `DELETE`, and from anything that would overwrite it:
-`/clone-voice` under its id (with or without Qwen's `replace`) and `/clones/import` onto it, `replace=true` or
-not. Nothing is written, and the owner stays. "Another caller" includes an anonymous one under
-`ARGUS_ECHO_CLONE_INSECURE=1`, which names no consumer. A clone with no recorded owner (`owner` missing or `null`: made
-before owners were recorded, or under `ARGUS_ECHO_CLONE_INSECURE=1`) stays open to every caller, and re-creating or
-importing it records the caller as its owner. That is deliberate: such a clone has nobody to ask, so the first
-consumer to re-create it adopts it. The check runs under the clone's write lock, so it holds for the
-write it guards. Synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs
+Every TTS engine records the calling consumer as a clone's `owner` and enforces the same rule for **owned** clones (#141):
+only the recorded owner may download (`GET /clones/{id}/download`), delete (`DELETE /clones/{id}`), or overwrite it
+(`/clone-voice` under its id, with or without Qwen's `replace`, or `/clones/import` onto it, `replace=true` or not).
+Another caller — including an anonymous one under `ARGUS_ECHO_CLONE_INSECURE=1`, which names no consumer — gets
+`404 Voice clone not found`; nothing is written and the owner stays. On local engines (Miso, XTTS and Qwen), the check
+runs under the clone's write lock, and synthesis in an owned clone's voice (`/synthesise`, `/synthesise/stream`) needs
 the owner's bearer too; anyone else gets the `422` of a missing clone. A Wyoming bridge that offers an owned clone needs
-its owner's token (`ARGUS_ECHO_WYOMING_XTTS_TOKEN`, `ARGUS_ECHO_WYOMING_MISO_TOKEN` or `ARGUS_ECHO_WYOMING_QWEN_TOKEN` in compose). Grok keeps no clone archive, so it records the
-consumer that made each voice through `/clone-voice` in `GROK_DATA_DIR/owners.json`, and `DELETE /clones/{voice_id}`
-answers `404` to every other caller under the same rule. Unlike the other engines' clones, a Grok voice with no
-recorded owner (one made in the xAI console) is not open: no consumer's token deletes it, because xAI's delete
-can't be undone and a lost `owners.json` would otherwise open every voice the team has.
-xAI assigns every new voice its own id, so Grok's `/clone-voice` never overwrites one. Unchanged for now: `GET /clones`
-lists every clone, and Grok synthesis takes any `voice_clone_id`. A per-user login (argus-cortex#327)
-revisits these.
+its owner's token (`ARGUS_ECHO_WYOMING_XTTS_TOKEN`, `ARGUS_ECHO_WYOMING_MISO_TOKEN` or `ARGUS_ECHO_WYOMING_QWEN_TOKEN` in compose).
+Grok keeps no clone archive: it records the consumer that made each voice through `/clone-voice` in
+`GROK_DATA_DIR/owners.json`, enforces owner-only `DELETE /clones/{voice_id}` (`404` to every other caller), and xAI
+assigns every new voice its own id so Grok's `/clone-voice` never overwrites an existing one.
+
+The policy for **unowned** clones (`owner` missing or `null`) differs by engine kind:
+
+- **Local engines (Miso, XTTS and Qwen):** an unowned clone (made before owners were recorded, or under
+  `ARGUS_ECHO_CLONE_INSECURE=1`) is open to every caller, and re-creating or importing it records the caller as its
+  owner. That is deliberate: such a clone has nobody to ask, so the first consumer to re-create it adopts it.
+- **Hosted engine (Grok):** an unowned voice (for example one made in the xAI console) is closed to every consumer on
+  `DELETE /clones/{voice_id}` (`404`), because xAI's delete cannot be undone and a lost `owners.json` would otherwise
+  open every voice the team has.
+
+Unchanged for now: `GET /clones` lists every clone, and Grok synthesis takes any `voice_clone_id`. A per-user login
+(argus-cortex#327) revisits these.
 
 ## Speech to text
 
