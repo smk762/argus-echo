@@ -81,7 +81,7 @@ def pick(key: str, target: str, stored: bytes) -> tuple[bool, bool, str]:
     try:
         server._prompt_from_safetensors(stored)
     except ValueError as exc:  # what the server raises for a file it can't use
-        if isinstance(exc.__cause__, MemoryError):  # it wraps whatever the parser raised
+        if isinstance(exc.__cause__, (MemoryError, ImportError)):  # it wraps whatever the parser raised
             raise
         return True, False, "; prompt.safetensors was there but can't be read, so the pickle is the clone"
     pickled, saved = modified(key), modified(target)
