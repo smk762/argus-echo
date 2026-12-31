@@ -11,8 +11,8 @@ from starlette.requests import HTTPConnection  # noqa: E402
 CONSENT_REQUIRED = "a consent_id is required while ARGUS_ECHO_REQUIRE_CONSENT is set"
 
 
-def _refuses(dependency) -> bool:
-    """Whether the route guard *dependency* turns away a write that carries no token (401 or 503)."""
+def _refusal(dependency) -> int | None:
+    """The status the route guard *dependency* answers a write that carries no token, or None when it lets it in."""
     scope = {
         "type": "http",
         "http_version": "1.1",
@@ -27,18 +27,39 @@ def _refuses(dependency) -> bool:
     try:
         asyncio.run(dependency(HTTPConnection(scope)))
     except HTTPException as exc:
-        return exc.status_code in (401, 503)
-    return False
+        return exc.status_code
+    return None
 
 
-def test_refuses_only_counts_auth_status_codes():
+def _refuses(dependency) -> bool:
+    """Whether *dependency* turns that write away. argus-cortex's guards do it two ways: 401 when a token is configured
+    and the caller sent none, 503 when none is configured and the route is therefore closed. They never answer 403."""
+    return _refusal(dependency) in (401, 503)
+
+
+def test_refuses_counts_a_missing_token_and_a_closed_route_only():
     async def _fail(status: int):
         raise HTTPException(status_code=status, detail="boom")
 
-    assert _refuses(lambda _conn: _fail(401))
-    assert _refuses(lambda _conn: _fail(503))
-    assert not _refuses(lambda _conn: _fail(404))
-    assert not _refuses(lambda _conn: _fail(500))
+    for status in (401, 503):
+        assert _refuses(lambda _conn: _fail(status)), status
+    for status in (403, 404, 500):
+        assert not _refuses(lambda _conn: _fail(status)), status
+
+
+@pytest.mark.parametrize(
+    ("guard", "variable", "value"),
+    [
+        ("_require_caller", "ARGUS_ECHO_API_TOKEN", "caller-token-0123456789abcdef"),
+        ("_clone_consumer", "ARGUS_ECHO_CLONE_TOKENS", "argus-mask:mask-token-0123456789abcdef"),
+    ],
+)
+def test_a_guard_answers_503_with_no_token_configured_and_401_with_one(monkeypatch, guard, variable, value):
+    monkeypatch.setenv("UVICORN_HOST", "0.0.0.0")
+    monkeypatch.setenv("ARGUS_PUBLISHED_BIND", "0.0.0.0")  # off loopback, so an unset token closes the route
+    assert _refusal(getattr(SERVER, guard)) == 503
+    monkeypatch.setenv(variable, value)
+    assert _refusal(getattr(SERVER, guard)) == 401
 
 
 @pytest.fixture(autouse=True)
