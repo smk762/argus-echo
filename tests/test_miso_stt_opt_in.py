@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -303,6 +304,16 @@ def test_an_explicit_or_unset_miso_stt_url_is_not_a_whisper_copy() -> None:
         "services:\n  miso:\n    environment:\n      MISO_STT_URL:\n        # ARGUS_WHISPER_URL is not consent\n      OTHER: 1\n",
     ):
         _assert_no_whisper_copy(text)
+
+
+def test_stt_opt_in_never_returns_empty_string_when_source_has_no_var_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _opt_in()
+    _clear(monkeypatch)
+    for source in (None, "default", "env:"):
+        fake = types.SimpleNamespace(get=lambda: "http://own:1", source=lambda _s=source: _s)
+        monkeypatch.setattr(mod, "STT_URL", fake)
+        assert mod.stt_opt_in() is None
+        assert mod.stt_url() == ""
 
 
 def test_miso_resolves_stt_through_the_opt_in_and_shows_it() -> None:

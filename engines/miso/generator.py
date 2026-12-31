@@ -48,6 +48,19 @@ class TextTokenizer:
         return self._tokenizer.encode(text).ids
 
 
+_DEFAULT_TOKENIZER = "unsloth/Llama-3.2-1B"
+_DEFAULT_TOKENIZER_REVISION = "9535bd9b1d1dea6acafbdc4813b728796aeb28da"
+
+
+def _is_default_tokenizer(name: str) -> bool:
+    normalized = name.strip().rstrip("/")
+    for prefix in ("https://huggingface.co/", "http://huggingface.co/"):
+        if normalized.lower().startswith(prefix):
+            normalized = normalized[len(prefix) :]
+            break
+    return normalized.lower() == _DEFAULT_TOKENIZER.lower()
+
+
 def load_llama3_tokenizer() -> TextTokenizer:
     """
     ``meta-llama/Llama-3.2-1B`` is gated (manual approval). We default to an
@@ -55,11 +68,12 @@ def load_llama3_tokenizer() -> TextTokenizer:
     vocab). Override with MISO_TTS_TOKENIZER (a Hub repo or a local directory
     holding tokenizer.json and tokenizer_config.json) if you have Meta access.
     """
-    name = os.environ.get("MISO_TTS_TOKENIZER", "unsloth/Llama-3.2-1B")
+    name = os.environ.get("MISO_TTS_TOKENIZER", "").strip() or _DEFAULT_TOKENIZER
     revision = os.environ.get("MISO_TTS_TOKENIZER_REVISION", "").strip()
-    if not revision and name == "unsloth/Llama-3.2-1B":
+    if not revision and _is_default_tokenizer(name):
         # Pin the default mirror to a Hub commit so a later upload cannot change the tokenizer under a running image.
-        revision = "9535bd9b1d1dea6acafbdc4813b728796aeb28da"
+        name = _DEFAULT_TOKENIZER
+        revision = _DEFAULT_TOKENIZER_REVISION
 
     if os.path.isdir(name):
         tokenizer_path = os.path.join(name, "tokenizer.json")
