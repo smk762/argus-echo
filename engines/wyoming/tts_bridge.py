@@ -412,7 +412,8 @@ def _token_for(uri: str) -> str:
 async def main() -> None:
     global TTS_TOKEN
     parser = argparse.ArgumentParser(description=f"Wyoming TTS bridge for {PROGRAM_NAME}")
-    parser.add_argument("--uri", default=declared.URI.get() or "tcp://0.0.0.0:10200")
+    # Wyoming has no authentication: a port other hosts reach, and the token behind it, is an explicit choice.
+    parser.add_argument("--uri", default=declared.URI.get() or "tcp://127.0.0.1:10200")
     parser.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = parser.parse_args()
 

@@ -466,8 +466,10 @@ deprecation warning, and the new one wins when both are set. A caller that reads
   and `wyoming-whisper` sends `ARGUS_ECHO_WYOMING_WHISPER_TOKEN`; none falls back to `ARGUS_ECHO_API_TOKEN`. A bridge run by hand
   does fall back to it (from its environment or the suite file) when `ARGUS_ECHO_WYOMING_TTS_TOKEN` / `ARGUS_ECHO_WYOMING_ASR_TOKEN` is unset or empty
   (a whitespace-only value sends no token and does not fall back), but only while it listens on loopback or a
-  Unix socket: Wyoming has no authentication, so on any other address (`ARGUS_ECHO_WYOMING_URI`'s default, `0.0.0.0`, included)
-  it sends no token and logs why.
+  Unix socket: Wyoming has no authentication, so on any other address it sends no
+  token and logs why. It listens on `127.0.0.1` unless `ARGUS_ECHO_WYOMING_URI` (or `--uri`) says otherwise; compose sets
+  `0.0.0.0` inside each bridge's container, where `WYOMING_BIND` limits who reaches the published port. A bridge's own
+  token is sent whatever it listens on, so firewall a port you open to other hosts.
   `compose.yaml` publishes engine ports on `ECHO_BIND` and Wyoming ports on `WYOMING_BIND`; both default to
   `127.0.0.1`, so by default only the host itself reaches them. Widen `ECHO_BIND` only with `ARGUS_ECHO_API_TOKEN`
   (or `ARGUS_ECHO_CLONE_TOKENS` for TTS consumers) set,

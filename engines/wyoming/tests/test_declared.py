@@ -84,3 +84,33 @@ def test_the_caller_token_is_not_spent_for_a_port_other_hosts_reach(module, own)
     for name in (own, NEW[own]):
         env = {"ARGUS_ECHO_API_TOKEN": "suite-secret", name: "its-own"}
         assert _served_token(module, own, "tcp://0.0.0.0:10200", **env) == ("'its-own'", False), name
+
+
+@pytest.mark.parametrize(("module", "port"), [("tts_bridge", 10200), ("asr_bridge", 10300)])
+def test_a_bridge_listens_on_loopback_unless_told_otherwise(module, port):
+    # Wyoming has no authentication, and the bridge may hold a token: other hosts reach it only by an explicit choice.
+    code = f"""
+import asyncio, sys
+import {module} as bridge
+class Server:
+    @staticmethod
+    def from_uri(uri):
+        print(uri)
+        return Server()
+    async def run(self, handler):
+        pass
+bridge.AsyncServer = Server
+sys.argv = ["bridge"]
+asyncio.run(bridge.main())
+"""
+
+    def listens_on(**env):
+        clean = {k: v for k, v in os.environ.items() if not k.endswith("WYOMING_URI")}
+        out = subprocess.run(
+            [sys.executable, "-c", code], cwd=ENGINE, env={**clean, **env}, capture_output=True, text=True, check=True
+        )
+        return out.stdout.strip()
+
+    assert listens_on() == f"tcp://127.0.0.1:{port}"
+    assert listens_on(ARGUS_ECHO_WYOMING_URI="") == f"tcp://127.0.0.1:{port}"
+    assert listens_on(ARGUS_ECHO_WYOMING_URI="tcp://0.0.0.0:9") == "tcp://0.0.0.0:9"

@@ -4,6 +4,11 @@
 
 ### Security
 
+- The Wyoming bridges listen on `127.0.0.1` by default, not on every address. Wyoming has no authentication, so any host
+  that reached a bridge started by hand could use the engine with the bridge's token. **Migration:** a bridge started by
+  hand that other hosts use, or a container started without echo's `compose.yaml`, needs
+  `ARGUS_ECHO_WYOMING_URI=tcp://0.0.0.0:10200` (`10300` for speech to text); firewall the port. Echo's `compose.yaml` sets
+  it, so update that file together with the image. Its ports are still published on `WYOMING_BIND`, loopback by default.
 - Miso no longer sends `ARGUS_ECHO_API_TOKEN` to the speech-to-text engine in `ARGUS_ECHO_MISO_STT_URL`. That token opens
   echo's own write routes, and the engine can be on any host. Only `ARGUS_ECHO_MISO_STT_TOKEN` is sent; unset, no token is.
   **Migration:** if that engine needs a token, as whisper does when `ARGUS_ECHO_API_TOKEN` is set, set

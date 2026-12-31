@@ -34,7 +34,7 @@ def _bridge(name: str, help: str, default: str | None = None, *old: str, secret:
     )
 
 
-URI = _bridge("URI", "Where the bridge listens. Unset: every address, on 10200 (TTS) or 10300 (ASR).")
+URI = _bridge("URI", "Where the bridge listens. Unset: 127.0.0.1 only, on 10200 (TTS) or 10300 (ASR).")
 
 TTS_URL = _bridge("TTS_URL", "The TTS engine.", "http://xtts:8031", "TTS_URL", "XTTS_URL")
 TTS_TOKEN = _bridge("TTS_TOKEN", "Bearer the TTS bridge sends: a consumer's token.", None, "TTS_TOKEN", secret=True)
