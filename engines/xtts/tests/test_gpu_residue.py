@@ -88,8 +88,14 @@ def test_no_cuda_context_means_nothing_to_release(monkeypatch):
 
 
 def _s3(monkeypatch, **overrides):
-    values = {"S3_ACCESS_KEY_ID": "k", "S3_SECRET_ACCESS_KEY": "s", "S3_ENDPOINT_URL": "https://s3.example",
-              "S3_BUCKET_NAME": "voice-xtts", "S3_PUBLIC_URL": "", **overrides}
+    values = {
+        "S3_ACCESS_KEY_ID": "k",
+        "S3_SECRET_ACCESS_KEY": "s",
+        "S3_ENDPOINT_URL": "https://s3.example",
+        "S3_BUCKET_NAME": "voice-xtts",
+        "S3_PUBLIC_URL": "",
+        **overrides,
+    }
     for name, value in values.items():
         monkeypatch.setattr(xs, name, value)
     xs._require_s3_credentials()

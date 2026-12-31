@@ -21,7 +21,6 @@ import pytest
 import torch
 import xtts_server as xs
 
-
 # ── fake model / manager wiring ───────────────────────────────────────────────
 
 
@@ -117,6 +116,7 @@ def test_negative_gpu_keep_alive_never_unloads(mgr):
 
 def test_evict_arms_the_cpu_stage_with_gpu_pinned(mgr):
     """#52: keep_alive_gpu=-1 (iris owns GPU residency) must not keep an evicted model in RAM."""
+
     async def run():
         mgr.keep_alive_gpu, mgr.keep_alive_cpu = -1, 0.05
         await mgr.ensure_gpu()
@@ -343,7 +343,6 @@ def test_concurrent_streams_do_not_starve_default_executor(monkeypatch, mgr):
         assert await asyncio.gather(*(drain(r) for r in resps)) == [n] * 4
 
     asyncio.run(asyncio.wait_for(run(), 30))
-
 
 
 # ── 7cb28ebefe: a caller cancelled mid-load/move doesn't strand the state ─────
@@ -851,7 +850,10 @@ def test_import_of_a_new_id_still_works(importer):
     r = importer(_archive(meta={"companion_id": "Fresh Voice", "name": "Fresh"}))
     assert r.status_code == 200, r.text
     assert r.json()["companion_id"] == "fresh-voice"
-    assert set(importer.uploads) == {"voice_clones/fresh-voice/prompt.safetensors", "voice_clones/fresh-voice/meta.json"}
+    assert set(importer.uploads) == {
+        "voice_clones/fresh-voice/prompt.safetensors",
+        "voice_clones/fresh-voice/meta.json",
+    }
 
 
 def test_do_move_refuses_state_when_no_model():
@@ -865,4 +867,3 @@ def test_do_move_refuses_state_when_no_model():
         assert m._state == xs.ModelState.UNLOADED
 
     asyncio.run(run())
-

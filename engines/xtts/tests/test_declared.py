@@ -1,8 +1,8 @@
 """Each access setting holds under its ARGUS_ECHO_* name and its old one, from the environment or the suite file."""
 
-import declared
 import asyncio
 
+import declared
 import pytest
 import xtts_server as SERVER
 from starlette.exceptions import HTTPException  # noqa: E402
@@ -42,9 +42,9 @@ def test_refuses_counts_a_missing_token_and_a_closed_route_only():
         raise HTTPException(status_code=status, detail="boom")
 
     for status in (401, 503):
-        assert _refuses(lambda _conn: _fail(status)), status
+        assert _refuses(lambda _conn, status=status: _fail(status)), status
     for status in (403, 404, 500):
-        assert not _refuses(lambda _conn: _fail(status)), status
+        assert not _refuses(lambda _conn, status=status: _fail(status)), status
 
 
 @pytest.mark.parametrize(

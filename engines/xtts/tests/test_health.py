@@ -44,7 +44,7 @@ def test_health_is_service_health_and_keeps_every_earlier_field(client):
     health = ServiceHealth.model_validate(body)
     assert (health.service, health.status, health.capability_names) == ("argus-echo", "ok", ("tts",))
     assert body["checks"]["model"]["ok"] is True
-    assert FIELDS_BEFORE_SERVICE_HEALTH <= set(body)
+    assert set(body) >= FIELDS_BEFORE_SERVICE_HEALTH
     assert body["model_state"] == "unloaded" and body["busy"] is False  # ResidentHealth's fields stay top-level
 
 
@@ -60,7 +60,7 @@ def test_a_gpu_fault_is_still_503_gpu_error_with_every_field(client, monkeypatch
     assert r.status_code == 503
     body = r.json()
     assert (body["status"], body["error"]) == ("gpu_error", "CUDA error: device-side assert triggered")  # argus-proof
-    assert FIELDS_BEFORE_SERVICE_HEALTH <= set(body)
+    assert set(body) >= FIELDS_BEFORE_SERVICE_HEALTH
 
 
 def test_a_gpu_fault_is_still_503_gpu_error_when_the_health_fields_cannot_be_read(client, monkeypatch):

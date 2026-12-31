@@ -32,7 +32,9 @@ class _Evil:
 
 def _pickled(obj) -> bytes:
     buf = io.BytesIO()
-    torch.save(obj, buf)  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- writes the test's inputs, the attack payload among them
+    torch.save(
+        obj, buf
+    )  # nosemgrep: trailofbits.python.pickles-in-pytorch.pickles-in-pytorch -- writes the test's inputs, the attack payload among them
     return buf.getvalue()
 
 
@@ -186,7 +188,9 @@ def test_a_refused_delete_is_reported_and_finished_by_the_next_run(s3, capsys):
 
 def test_the_pickle_stays_when_the_copy_does_not_read_back(s3, monkeypatch):
     real = xs._read_s3_bytes
-    monkeypatch.setattr(xs, "_read_s3_bytes", lambda key: b"short" if key.endswith(".safetensors") and real(key) else real(key))
+    monkeypatch.setattr(
+        xs, "_read_s3_bytes", lambda key: b"short" if key.endswith(".safetensors") and real(key) else real(key)
+    )
     assert migrate_clones.main([TRUSTED]) == 1
     assert KEY in s3.objects
     assert "voice_clones/old/prompt.safetensors" not in s3.objects

@@ -13,9 +13,8 @@ import random
 import numpy as np
 import pytest
 import torch
-from pydantic import ValidationError
-
 import xtts_server as xs
+from pydantic import ValidationError
 
 # numpy's range is [0, SEED_MAX]; one past SEED_MAX is the first seed it refuses.
 OUT_OF_RANGE = [xs.SEED_MAX + 1, 2**32, 2**64 - 1, 2**63, -1, -(xs.SEED_MAX + 1), -(2**63)]

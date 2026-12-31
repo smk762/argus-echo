@@ -293,7 +293,9 @@ SILENT = {"warnings": ["vad_no_speech"], "kept_seconds": 20.0}
 
 @pytest.mark.parametrize("bad", [SILENT, {"kept_seconds": 0.0}, {"kept_seconds": 0.2}])
 def test_a_clip_with_no_speech_is_left_out_of_the_clone(client, monkeypatch, tmp_path, bad):
-    r, reached, stored = _clone_reports(client, monkeypatch, tmp_path, [{}, dict(bad, warnings=list(bad.get("warnings", [])))])
+    r, reached, stored = _clone_reports(
+        client, monkeypatch, tmp_path, [{}, dict(bad, warnings=list(bad.get("warnings", [])))]
+    )
     assert r.status_code == 200, r.text
     assert len(reached) == 1
     body = r.json()

@@ -19,6 +19,7 @@ import xtts_server as xs
 from argus_cortex import hashing as cortex_hashing
 from argus_cortex.hashing import sha256_hex
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 TOKEN = "s3cret"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -319,6 +320,7 @@ def test_hashes_are_computed_once_per_load_not_per_request(client, coqui, mgr, m
     monkeypatch.setattr(xs, "_sha256", lambda p: reads.append(p.name) or real(p))
     opened = []
     real_new = hashlib.sha256
+
     # File hashing calls sha256() with no data; the fingerprint passes its bytes and is not a file read.
     def counting_sha256(*data):
         if not data:
@@ -650,7 +652,7 @@ def test_a_client_gone_before_the_body_is_iterated_frees_the_lease_and_sampler(s
         async def send(message):
             raise OSError("connection reset by peer")  # gone as the 200 went out
 
-        with pytest.raises(Exception):
+        with pytest.raises((ClientDisconnect, OSError)):
             await response(scope, receive, send)
         assert await _until_released(mgr)  # within 2 s, not XTTS_RNG_WAIT_S (60 s)
         n = len(produced)

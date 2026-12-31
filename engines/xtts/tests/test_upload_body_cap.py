@@ -61,9 +61,7 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
         await receive()  # this chunk is over the cap
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    cap = SERVER.BodyCap(
-        early, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload"
-    )
+    cap = SERVER.BodyCap(early, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")
     chunks = [{"type": "http.request", "body": b"x" * 80, "more_body": False}]
 
     async def receive():
@@ -88,9 +86,7 @@ def test_an_over_cap_body_after_a_response_started_closes_without_a_second_start
     assert not any(m.get("more_body") is False for m in sent)
 
 
-@pytest.mark.parametrize(
-    "lengths", [[b"1000", b"1"], [b"1e9"]], ids=["duplicate", "not a number"]
-)
+@pytest.mark.parametrize("lengths", [[b"1000", b"1"], [b"1e9"]], ids=["duplicate", "not a number"])
 def test_an_ambiguous_content_length_closes_the_connection(lengths):
     # The body stays unread, so on a kept-alive connection its bytes could be taken for the next request.
     sent = []
@@ -108,9 +104,9 @@ def test_an_ambiguous_content_length_closes_the_connection(lengths):
         "headers": [(b"content-length", value) for value in lengths],
     }
     asyncio.run(
-        SERVER.BodyCap(
-            app, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload"
-        )(scope, None, send)
+        SERVER.BodyCap(app, path_caps=SERVER._UPLOAD_BODY_CAPS, methods=("POST",), error_key="error", what="upload")(
+            scope, None, send
+        )
     )
     assert sent[0]["status"] == 400
     assert (b"connection", b"close") in sent[0]["headers"]
