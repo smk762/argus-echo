@@ -768,7 +768,7 @@ async def _open_tts(client: httpx.AsyncClient, body: dict) -> httpx.Response:
     day = await _budget_step(_charge, chars)
     try:
         response = await _send_tts(client, body)
-    except BaseException:
+    except Exception:
         await _budget_step(_refund, chars, day)
         raise
     response.extensions["grok_charge"] = (chars, day)
